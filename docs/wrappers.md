@@ -198,7 +198,7 @@ Direct Windows/MSVC backend. This is the wrapper invoked by `cargo-route` when t
 | `--use-native` / `--no-native` | off | Toggle `-C target-cpu=native`. |
 | `--fastlink` / `--no-fastlink` | off | Toggle MSVC `/DEBUG:FASTLINK`. |
 | `--llm-debug` | off | Set `RUST_BACKTRACE=full`, `CARGO_TERM_COLOR=always`, debuginfo=1, verbosity=3. |
-| `--auto-copy` / `--no-auto-copy` | auto | Force/skip local output copy from shared target dir. |
+| `--auto-copy` / `--no-auto-copy` | auto for `build`, `run`, and `install` | Stage or skip outputs from the shared target. `test` and `bench` stage only when explicitly enabled. |
 | `--preflight` | off | Run `cargo check` before build. |
 | `--preflight-mode <check\|clippy\|fmt\|deny\|all>` | check | Preflight type. |
 | `--preflight-ra` | off | Run rust-analyzer diagnostics before build. |
@@ -212,6 +212,14 @@ Direct Windows/MSVC backend. This is the wrapper invoked by `cargo-route` when t
 | `--release-optimized` | off | Add thin LTO + codegen-units=1 for release builds. |
 | `--llm-output` | off | Emit per-line JSON status (alias of `--llm` for compatibility). |
 | `--wrapper-help` | --- | Show wrapper-only help (cargo help is not invoked). |
+
+The [staging tests](../Tests/Invoke-CargoWrapper.Contract.Tests.ps1) exercise the
+[wrapper decision](../Public/Invoke-CargoWrapper.ps1) and its [shared-target
+defaults](../Private/BuildOutput.ps1). The [review register](../Tests/CONTRACT_TEST_REVIEW.csv)
+binds this Pester case group manually. The selector hash covers the LF-normalized
+test file, a NUL, and the full group name with its `<Label>` placeholder. The
+target hash joins the two production files with NUL bytes after prefixing each
+LF-normalized file body with its relative path and a NUL, in path order.
 
 **Env vars consumed:** see [Environment Variable Reference](#environment-variable-reference).
 
