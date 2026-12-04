@@ -213,6 +213,14 @@ Direct Windows/MSVC backend. This is the wrapper invoked by `cargo-route` when t
 | `--llm-output` | off | Emit per-line JSON status (alias of `--llm` for compatibility). |
 | `--wrapper-help` | --- | Show wrapper-only help (cargo help is not invoked). |
 
+The [staging tests](../Tests/Invoke-CargoWrapper.Contract.Tests.ps1) exercise the
+[wrapper decision](../Public/Invoke-CargoWrapper.ps1) and its [shared-target
+defaults](../Private/BuildOutput.ps1). The [review register](../Tests/CONTRACT_TEST_REVIEW.csv)
+binds this Pester case group manually. The selector hash covers the LF-normalized
+test file, a NUL, and the full group name with its `<Label>` placeholder. The
+target hash joins the two production files with NUL bytes after prefixing each
+LF-normalized file body with its relative path and a NUL, in path order.
+
 **Env vars consumed:** see [Environment Variable Reference](#environment-variable-reference).
 
 **Examples:**
