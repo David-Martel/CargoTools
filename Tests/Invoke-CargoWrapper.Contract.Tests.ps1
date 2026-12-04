@@ -14,7 +14,7 @@ BeforeAll {
         'CARGOTOOLS_CONTRACT_LOG', 'CARGOTOOLS_CONTRACT_FIXTURE',
         'CARGOTOOLS_CONTRACT_SHIM', 'CARGOTOOLS_CONTRACT_PWSH',
         'CARGOTOOLS_CONTRACT_FAIL_COMMAND', 'CARGOTOOLS_CONTRACT_EXIT', 'CARGOTOOLS_CONTRACT_ENVLOG',
-        'CARGO_TARGET_DIR', 'CARGO_USE_LLD'
+        'CARGO_TARGET_DIR', 'CARGO_USE_LLD', 'CARGO_AUTO_COPY', 'CARGO_PROFILE'
     )
     foreach ($name in $script:controlledEnvironment) {
         $script:savedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name)
@@ -99,8 +99,50 @@ Describe 'Invoke-CargoWrapper native argv and status contract' {
         Mock Show-SccacheStatus -ModuleName CargoTools {
             & $env:CARGOTOOLS_CONTRACT_PWSH -NoProfile -Command 'exit 0'
         }
-        Mock Test-AutoCopyEnabled -ModuleName CargoTools { $false }
         & (Get-Module CargoTools) { $script:LlmOutputMode = $false }
+    }
+
+    # Protects: test, nextest and benchmark use the shared target by default; callers can request staging.
+    # Detects: a scoped QA command importing unrelated executables, libraries or a deps junction into the checkout.
+    # Needs: the native Cargo shim, an isolated project, and a populated shared target under Pester's TestDrive.
+    # Breadcrumb: Public/Invoke-CargoWrapper.ps1 (AutoCopy), Private/BuildOutput.ps1 (Test-AutoCopyEnabled).
+    It 'respects artifact staging policy for <Label>' -ForEach @(
+        @{ Label = 'test'; CargoArgs = @('test', 'filter'); Stage = $false }
+        @{ Label = 'test with nextest'; CargoArgs = @('test', '--nextest', 'filter'); Stage = $false }
+        @{ Label = 'direct nextest'; CargoArgs = @('nextest', 'run', 'filter'); Stage = $false }
+        @{ Label = 'benchmark'; CargoArgs = @('bench', 'filter'); Stage = $false }
+        @{ Label = 'check'; CargoArgs = @('check'); Stage = $false }
+        @{ Label = 'clippy'; CargoArgs = @('clippy'); Stage = $false }
+        @{ Label = 'flag opt-in'; CargoArgs = @('test', '--auto-copy', 'filter'); Stage = $true }
+        @{ Label = 'env opt-in'; CargoArgs = @('test', 'filter'); Stage = $true }
+        @{ Label = 'build'; CargoArgs = @('build'); Stage = $true }
+        @{ Label = 'build opt-out'; CargoArgs = @('build', '--no-auto-copy'); Stage = $false }
+    ) {
+        $env:CARGOTOOLS_CONTRACT_FAIL_COMMAND = 'never'
+        if ($Label -eq 'env opt-in') { $env:CARGO_AUTO_COPY = '1' }
+        $project = Join-Path $TestDrive ('project-' + $Label.Replace(' ', '-'))
+        $env:CARGO_TARGET_DIR = Join-Path $TestDrive ('shared-' + $Label.Replace(' ', '-'))
+        $sharedDebug = Join-Path $env:CARGO_TARGET_DIR 'debug'
+        New-Item -ItemType Directory -Path $project, "$sharedDebug/deps" | Out-Null
+        '[package]' | Set-Content -LiteralPath "$project/Cargo.toml"
+        $artifactNames = @('unrelated.exe', 'unrelated.dll')
+        foreach ($artifact in $artifactNames) {
+            'shared artifact fixture' | Set-Content -LiteralPath "$sharedDebug/$artifact"
+        }
+
+        Push-Location -LiteralPath $project
+        try {
+            $result = @(Invoke-CargoWrapper -ArgumentList $CargoArgs)
+        } finally {
+            Pop-Location
+        }
+        $result[-1] | Should -Be 0
+        $localDebug = Join-Path $project 'target/debug'
+        (Test-Path -LiteralPath $localDebug) | Should -Be $Stage
+        foreach ($artifact in $artifactNames) {
+            (Test-Path -LiteralPath "$localDebug/$artifact") | Should -Be $Stage
+            (Test-Path -LiteralPath "$sharedDebug/$artifact") | Should -BeTrue
+        }
     }
 
     It 'preserves native autofix argv with <Label> retained options' -ForEach @(

@@ -165,6 +165,7 @@ PowerShell resolves '-p' as an ambiguous prefix of common parameters (-PipelineV
         Write-Host ''
         Write-Host 'Build output auto-copy:' -ForegroundColor Yellow
         Write-Host '  Only used when building against a nonlocal/shared CARGO_TARGET_DIR' -ForegroundColor Gray
+        Write-Host '  Tests and benchmarks require opt-in and otherwise keep outputs in the shared target' -ForegroundColor Gray
         Write-Host '  Enable with: $env:CARGO_AUTO_COPY=1 or --auto-copy' -ForegroundColor Gray
         Write-Host '  --no-auto-copy          Disable local output copy for this run' -ForegroundColor Gray
         Write-Host '  --auto-copy             Force local output copy for this run' -ForegroundColor Gray
@@ -887,7 +888,11 @@ PowerShell resolves '-p' as an ambiguous prefix of common parameters (-PipelineV
                 Show-SccacheStatus -Compact
 
                 # Auto-copy phase
-                $shouldAutoCopy = if ($null -ne $autoCopy) { $autoCopy } else { Test-AutoCopyEnabled -ProjectRoot (Get-Location).Path }
+                $shouldAutoCopy = if ($null -ne $autoCopy) {
+                    $autoCopy
+                } else {
+                    Test-AutoCopyEnabled -ProjectRoot (Get-Location).Path -PrimaryCommand $primaryCmd
+                }
 
                 if ($shouldAutoCopy -and (Test-IsBuildCommand $primaryCmd)) {
                     Write-CargoBuildPhase -Phase 'AutoCopy' -Starting

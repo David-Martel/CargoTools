@@ -318,7 +318,8 @@ function Copy-BuildOutputToLocal {
 
 function Test-AutoCopyEnabled {
     param(
-        [string]$ProjectRoot = (Get-Location).Path
+        [string]$ProjectRoot = (Get-Location).Path,
+        [string]$PrimaryCommand
     )
 
     # Check if auto-copy is disabled via env var
@@ -328,6 +329,10 @@ function Test-AutoCopyEnabled {
     if ($env:CARGO_AUTO_COPY -eq '1' -or $env:CARGO_AUTO_COPY -eq 'true') {
         return $true
     }
+
+    # Tests and benchmarks run their binaries in the shared target. Staging its
+    # whole profile would duplicate unrelated outputs for a scoped QA run.
+    if ($PrimaryCommand -in @('test', 't', 'bench')) { return $false }
 
     if (-not $env:CARGO_TARGET_DIR) {
         return $false

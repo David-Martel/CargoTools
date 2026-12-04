@@ -198,7 +198,7 @@ Direct Windows/MSVC backend. This is the wrapper invoked by `cargo-route` when t
 | `--use-native` / `--no-native` | off | Toggle `-C target-cpu=native`. |
 | `--fastlink` / `--no-fastlink` | off | Toggle MSVC `/DEBUG:FASTLINK`. |
 | `--llm-debug` | off | Set `RUST_BACKTRACE=full`, `CARGO_TERM_COLOR=always`, debuginfo=1, verbosity=3. |
-| `--auto-copy` / `--no-auto-copy` | auto | Force/skip local output copy from shared target dir. |
+| `--auto-copy` / `--no-auto-copy` | auto for `build`, `run`, and `install` | Stage or skip outputs from the shared target. `test` and `bench` stage only when explicitly enabled. |
 | `--preflight` | off | Run `cargo check` before build. |
 | `--preflight-mode <check\|clippy\|fmt\|deny\|all>` | check | Preflight type. |
 | `--preflight-ra` | off | Run rust-analyzer diagnostics before build. |
