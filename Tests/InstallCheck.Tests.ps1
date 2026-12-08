@@ -108,6 +108,55 @@ Describe 'Test-CargoToolsInstall' {
         $result.Text | Should -Match 'per-user module folder'
     }
 
+    # Protects: a synced CargoTools directory without module entry points stays visible without blocking a clean install.
+    # Detects: treating an interrupted OneDrive copy as a module that can shadow the checkout.
+    # Needs: a temporary Git checkout and a staged partial-sync tree on the simulated user module path.
+    # Breadcrumb: tools/Test-CargoToolsInstall.ps1, per-user module scan and session result.
+    It 'warns about incomplete CargoTools files and passes in <Session>' -ForEach @(
+        @{ Session = 'NoProfile' }, @{ Session = 'Desktop' }
+    ) {
+        $install = New-GitInstall
+        $userRoot = New-Root
+        $fragment = Join-Path $userRoot 'CargoTools/Private'
+        [void](New-Item -ItemType Directory -Path $fragment)
+        Set-Content -LiteralPath (Join-Path $fragment 'Environment.ps1') -Value '# partially synced internal helper'
+        $result = Invoke-InstallCheck @($userRoot, $install.Root) -UserRoot $userRoot -Session $Session
+        $result.Code | Should -Be 0 -Because $result.Text
+        $result.Text | Should -Match "\[WARN\] local ${Session}: incomplete CargoTools directory"
+        $result.Text | Should -Match "\[PASS\] local ${Session}: CargoTools "
+    }
+
+    # Protects: an off-path versioned module in the user root remains a duplicate candidate.
+    # Detects: checking entry points only at the CargoTools folder root and missing a later higher-priority module.
+    # Needs: a temporary Git checkout and a user tree with an installable versioned manifest.
+    # Breadcrumb: tools/Test-CargoToolsInstall.ps1, per-user module scan.
+    It 'rejects a versioned CargoTools copy before the user root comes onto PSModulePath' {
+        $install = New-GitInstall
+        $userRoot = New-Root
+        $version = Join-Path $userRoot 'CargoTools/99.0.0'
+        [void](New-Item -ItemType Directory -Path $version)
+        Set-Content -LiteralPath (Join-Path $version 'CargoTools.psm1') -Value 'function Get-FixtureCargoModule { "duplicate" }'
+        New-ModuleManifest -Path (Join-Path $version 'CargoTools.psd1') -RootModule 'CargoTools.psm1' -ModuleVersion '99.0.0'
+        $result = Invoke-InstallCheck @($install.Root) -UserRoot $userRoot
+        $result.Code | Should -Be 1 -Because $result.Text
+        $result.Text | Should -Match 'per-user module folder'
+    }
+
+    # Protects: a broken module entry point cannot be mistaken for harmless synced debris.
+    # Detects: decoding a manifest first and silently skipping a damaged competing entry point on failure.
+    # Needs: a temporary Git checkout and an off-path user tree with an invalid manifest.
+    # Breadcrumb: tools/Test-CargoToolsInstall.ps1, per-user module scan.
+    It 'rejects a malformed named manifest in the user root' {
+        $install = New-GitInstall
+        $userRoot = New-Root
+        $module = Join-Path $userRoot 'CargoTools'
+        [void](New-Item -ItemType Directory -Path $module)
+        Set-Content -LiteralPath (Join-Path $module 'CargoTools.psd1') -Value '@{'
+        $result = Invoke-InstallCheck @($install.Root) -UserRoot $userRoot
+        $result.Code | Should -Be 1 -Because $result.Text
+        $result.Text | Should -Match 'per-user module folder'
+    }
+
     It 'fails when git status cannot read the checkout' {
         # Review of #25 (codex, round 2): a failing `git status` prints nothing, which read as "clean".
         $install = New-GitInstall

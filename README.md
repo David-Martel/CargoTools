@@ -49,9 +49,10 @@ PS C:\> git clone <repo-url> "$HOME\Documents\PowerShell\Modules\CargoTools"
 PS C:\> Import-Module CargoTools -Force
 ```
 
-Update it with `git pull --ff-only`, never by copying files over it. To confirm that every session on the host
-loads that one checkout at `origin/main` (and no stale copy shadows it), run the install check. It exits 1 on any
-failure and compiles nothing:
+Update it with `git pull --ff-only`. Run the [install check](tools/Test-CargoToolsInstall.ps1) to verify that
+every session on the host loads one checkout at `origin/main`. A second named module entry point in a user
+module folder fails the check even when that folder is currently off `PSModulePath`. A partially synced
+folder without an entry point produces a warning. The check compiles nothing.
 
 ```powershell
 PS C:\> .\tools\Test-CargoToolsInstall.ps1 -BuildEnvironment            # pwsh -NoProfile and profile sessions

@@ -10,10 +10,9 @@ PowerShell 5.1, and the same over ssh with -SshTarget) and in each one checks th
   1. exactly one CargoTools module base is on PSModulePath (a second copy can shadow the first), and every session on
      a host selects the same one (a profile or edition-specific path must not pick a different clone). Paths are
      compared after following junctions and symbolic links, so a link to the checkout is that checkout;
-  2. no other CargoTools sits in a per-user module folder (<Documents>\PowerShell\Modules or
-     <Documents>\WindowsPowerShell\Modules). PowerShell adds those folders to PSModulePath on its own, and when
-     Documents is OneDrive-synced another host's clone can arrive there: dtm-work keeps its clone in a Documents
-     that dtm-p1gen7 also syncs;
+  2. no other CargoTools module entry point sits in a per-user module folder (<Documents>\PowerShell\Modules or
+     <Documents>\WindowsPowerShell\Modules). PowerShell can add those folders to PSModulePath after a OneDrive sync.
+     A folder with no named module entry point produces a warning so partial sync content remains visible;
   3. that base is the top level of a git work tree with no uncommitted changes to tracked files;
   4. its HEAD is origin/main, fetched first unless -NoFetch. A failed fetch fails the check, because the cached ref
      cannot show whether HEAD is current;
@@ -72,7 +71,7 @@ param([string]$ArgsJson)
 $ErrorActionPreference = 'Continue'
 $a = $ArgsJson | ConvertFrom-Json
 if ($a.override) { $env:PSModulePath = $a.override.Replace('{edition}', [string]$PSVersionTable.PSEdition) }
-$r = [ordered]@{ machine = [Environment]::MachineName; bases = @(); strays = @(); gitTop = $null; dirty = $null
+$r = [ordered]@{ machine = [Environment]::MachineName; bases = @(); strays = @(); incomplete = @(); gitTop = $null; dirty = $null
     statusFailed = $false; fetchFailed = $false; head = $null; remote = $null; manifestVersion = $null; version = $null
     base = $null; buildEnvironment = $null; error = $null }
 function Resolve-PhysicalPath([string]$Path, [int]$Depth = 0) {
@@ -95,20 +94,38 @@ function Resolve-PhysicalPath([string]$Path, [int]$Depth = 0) {
     }
     return $current
 }
+function Test-NamedModuleEntryPoint([string]$Folder) {
+    # Keep a named entry point suspicious even when its body is invalid or waiting for OneDrive hydration.
+    foreach ($name in 'CargoTools.psd1', 'CargoTools.psm1', 'CargoTools.dll', 'CargoTools.cdxml', 'CargoTools.xaml') {
+        if (Test-Path -LiteralPath (Join-Path $Folder $name) -PathType Leaf -ErrorAction Stop) { return $true }
+    }
+    foreach ($subfolder in Get-ChildItem -LiteralPath $Folder -Directory -Force -ErrorAction Stop) {
+        if (($subfolder.Name -as [version]) -and
+            (Test-Path -LiteralPath (Join-Path $subfolder.FullName 'CargoTools.psd1') -PathType Leaf -ErrorAction Stop)) {
+            return $true
+        }
+    }
+    return $false
+}
 try {
     # One entry per physical directory: a junction to the same checkout is not a second copy.
     $r.bases = @(Get-Module -ListAvailable CargoTools | ForEach-Object { Resolve-PhysicalPath $_.ModuleBase } | Select-Object -Unique)
     $docs = [Environment]::GetFolderPath('MyDocuments')
     $userRoots = if ($a.userRoots) { @($a.userRoots) } else { @((Join-Path $docs 'PowerShell\Modules'), (Join-Path $docs 'WindowsPowerShell\Modules')) }
     $known = @($r.bases)
-    $r.strays = @(foreach ($root in $userRoots) {
+    foreach ($root in $userRoots) {
         $candidate = Join-Path $root 'CargoTools'
-        if (-not (Test-Path -LiteralPath $candidate)) { continue }
+        if (-not (Test-Path -LiteralPath $candidate -PathType Container -ErrorAction Stop)) { continue }
         $container = Resolve-PhysicalPath $candidate
         # A versioned install (CargoTools\0.9.2) reports the version folder as its base, inside this container.
         $isKnown = @($known | Where-Object { $_ -eq $container -or $_.StartsWith($container + '\', [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0
-        if (-not $isKnown) { $candidate }
-    })
+        if ($isKnown) { continue }
+        if (Test-NamedModuleEntryPoint $candidate) {
+            $r.strays += $candidate
+        } else {
+            $r.incomplete += $candidate
+        }
+    }
     if ($r.bases.Count -eq 1) {
         $base = $r.bases[0]
         $r.manifestVersion = [string](Import-PowerShellDataFile (Join-Path $base 'CargoTools.psd1') -ErrorAction Stop).ModuleVersion
@@ -180,6 +197,9 @@ foreach ($run in $runs) {
     $lines = @(& $run.Output | ForEach-Object { [string]$_ })
     $line = $lines | Where-Object { $_ -like 'CARGOTOOLS_PROBE *' } | Select-Object -Last 1
     $result = if ($line) { $line.Substring('CARGOTOOLS_PROBE '.Length) | ConvertFrom-Json } else { $null }
+    foreach ($path in $result.incomplete) {
+        Write-Output "[WARN] $($run.Name): incomplete CargoTools directory '$path' has no named module entry point. Check for a synced copy if a manifest appears."
+    }
     $failure = Get-SessionFailure $result
     if (-not $failure) {
         $chosen = [IO.Path]::GetFullPath($result.base).TrimEnd('\', '/')
