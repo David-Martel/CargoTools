@@ -1,8 +1,13 @@
 # C# accelerators for shell-escaping, argument manipulation, and concurrency.
-# Falls back gracefully if Add-Type fails (e.g., locked assembly in same session).
-if (-not ([System.Management.Automation.PSTypeName]'CargoTools.ShellEscape').Type) {
-    try {
-        Add-Type -TypeDefinition @'
+#
+# Why this is not a bare Add-Type: compiling this source with Roslyn (or csc.exe on Windows PowerShell)
+# took about 0.6 to 0.9 s of CPU on EVERY module import, and the cargo wrappers import the module in a
+# fresh process per command, so every cargo call paid it. The compiled assembly is now cached on disk,
+# keyed by a hash of this source and the PowerShell edition, and later imports load the bytes (about
+# 0.1 s). Loading from bytes leaves no file lock, so a rebuilt cache never blocks another session.
+# Every failure falls back to the old inline Add-Type, so behavior never depends on the cache.
+# Test: Tests/NativeHelperCache.Tests.ps1. Measurements: docs/native-helper-cache.md.
+$script:CargoToolsNativeSource = @'
 using System;
 using System.IO;
 using System.Text;
@@ -142,12 +147,71 @@ namespace CargoTools
         public string LastError { get; set; }
     }
 }
-'@ -Language CSharp -ErrorAction SilentlyContinue
+'@
+
+
+function Import-CargoToolsNativeHelpers {
+    <#
+    .SYNOPSIS
+    Defines the CargoTools C# helper types, from a disk cache when possible.
+    .DESCRIPTION
+    Returns how the types became available, for tests and diagnostics:
+    'present' (already loaded in this session), 'cache' (loaded from a cached assembly),
+    'compiled-cache' (compiled once, cached, then loaded), 'inline' (cache unavailable; compiled in
+    memory as before) or 'unavailable' (no compiler; callers use their PowerShell fallbacks).
+    The cache directory is $env:CARGOTOOLS_NATIVE_CACHE, else $env:LOCALAPPDATA\CargoTools\native.
+    Core and Desktop editions get separate files because a Core-built assembly does not load in
+    Windows PowerShell 5.1.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([string]$Source = $script:CargoToolsNativeSource)
+
+    $typeName = 'CargoTools.ShellEscape'
+    if (([System.Management.Automation.PSTypeName]$typeName).Type) { return 'present' }
+
+    $cacheDir = if ($env:CARGOTOOLS_NATIVE_CACHE) { $env:CARGOTOOLS_NATIVE_CACHE }
+                elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'CargoTools\native' }
+                else { $null }
+    if ($cacheDir) {
+        try {
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            try { $hash = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Source))).Replace('-', '').Substring(0, 16) }
+            finally { $sha.Dispose() }
+            $edition = if ($PSVersionTable.PSEdition -eq 'Core') { 'core' } else { 'desktop' }
+            $dll = Join-Path $cacheDir "CargoTools.Native-$hash-$edition.dll"
+            $how = 'cache'
+            if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) {
+                [void](New-Item -ItemType Directory -Path $cacheDir -Force -ErrorAction Stop)
+                # Unique temp name: concurrent first imports must not write the same file.
+                $tmp = "$dll.$PID.$([guid]::NewGuid().ToString('N')).tmp"
+                try {
+                    Add-Type -TypeDefinition $Source -Language CSharp -OutputAssembly $tmp -OutputType Library -ErrorAction Stop
+                    Move-Item -LiteralPath $tmp -Destination $dll -Force -ErrorAction Stop
+                } finally {
+                    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+                }
+                $how = 'compiled-cache'
+            }
+            # Add-Type -OutputAssembly may already have loaded the types into this session (Windows PowerShell does).
+            if (-not ([System.Management.Automation.PSTypeName]$typeName).Type) {
+                [void][System.Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes($dll))
+            }
+            if (([System.Management.Automation.PSTypeName]$typeName).Type) { return $how }
+        } catch {
+            # Fall through to the in-memory compile below.
+        }
+    }
+    try {
+        Add-Type -TypeDefinition $Source -Language CSharp -ErrorAction Stop
+        return 'inline'
     } catch {
         # Silently continue - PowerShell fallback will be used
+        return 'unavailable'
     }
 }
 
+$script:CargoToolsNativeLoad = Import-CargoToolsNativeHelpers
 function Test-Truthy {
     param([string]$Value)
     if ([string]::IsNullOrWhiteSpace($Value)) { return $false }

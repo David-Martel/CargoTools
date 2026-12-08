@@ -77,7 +77,7 @@ cargo.ps1 -> cargo-route.ps1 -> Invoke-CargoRoute
 - **Shared cache at `T:\RustCache`** (ReFS Dev Drive) with `$LOCALAPPDATA\RustCache` fallback — contains `cargo-home`, `cargo-target`, `sccache`, `rustup`, `ra-cache`
 - **Smart defaults auto-enable tools** — lld-link (external or bundled rust-lld), nextest, Ninja for CMake, MAKEFLAGS for parallel native deps. Users override with `CARGO_USE_*=0`
 - **PATH sanitization** — `Get-SanitizedPath` strips Strawberry Perl and Git mingw64 directories that shadow MSVC cl.exe/link.exe
-- **C# inline types for perf-critical code** — `Add-Type` with `PSTypeName` guard to survive module reloads (types persist in AppDomain)
+- **C# types for perf-critical code** — compiled once into an on-disk assembly cache (`Import-CargoToolsNativeHelpers`, see `docs/native-helper-cache.md`), with an in-memory `Add-Type` fallback; the `PSTypeName` guard survives module reloads (types persist in AppDomain)
 - **Cross-process mutex** for sccache startup — prevents race conditions when multiple LLM agents invoke cargo simultaneously
 - **CARGO_INCREMENTAL=0 enforced with sccache** — `CARGO_INCREMENTAL=1` silently destroys sccache hit rates (sccache#236)
 - **rust-analyzer singleton** — mutex + atomic lock file, memory optimization env vars (`RA_LRU_CAPACITY=64`)
@@ -93,7 +93,7 @@ cargo.ps1 -> cargo-route.ps1 -> Invoke-CargoRoute
 ## Development Gotchas
 
 - **Private function testing**: Access via `& $module { ${function:FunctionName} }` where `$module = Get-Module CargoTools`
-- **C# types persist across reloads**: `Add-Type` types survive `Import-Module -Force`. Guard with `if (-not ([PSTypeName]'CargoTools.ShellEscape').Type)`. If changing C# code, restart the PowerShell session
+- **C# types persist across reloads**: `Add-Type` types survive `Import-Module -Force`. Guard with `if (-not ([PSTypeName]'CargoTools.ShellEscape').Type)`. If changing C# code, restart the PowerShell session (the cache file name carries a hash of the source, so the new code compiles to a new file)
 - **Backtick in double-quoted strings**: PS escapes `` `" `` as closing quote. Rust error messages containing backticks (`` `x` ``) must use single-quoted strings in tests
 - **Named mutexes are re-entrant**: Windows named mutexes allow the same thread to acquire twice. Test cross-process contention using background jobs with signal file coordination
 - **Env var test isolation**: Save env in `BeforeAll`, clear in `BeforeEach`, restore in `AfterAll`. Clear `CARGO_PREFLIGHT_MODE` explicitly — it can override preflight defaults
