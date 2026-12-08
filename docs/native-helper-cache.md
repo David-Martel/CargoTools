@@ -23,8 +23,9 @@ read that file and load it with `Assembly.Load(byte[])`.
   PowerShell 5.1, so each edition gets its own file in the same directory.
 * **No file lock.** Loading from bytes leaves the file closed, so another session can replace or
   delete a cache entry while this one is running. `Add-Type -Path` would hold it open.
-* **Safe under races.** The compile writes to a unique temporary name and then moves it into place,
-  so two sessions that start cold together cannot read a half-written assembly.
+* **Written atomically.** The compile writes to a unique temporary name and then moves it into place,
+  so a second session that starts cold at the same time should never read a half-written assembly. This is
+  by design; no test starts concurrent cold imports.
 * **Never required.** A missing, unwritable, damaged or absent cache falls back to the previous
   in-memory `Add-Type`, and if that fails too, to the PowerShell fallbacks the callers already had.
   `$script:CargoToolsNativeLoad` records which path was taken (`present`, `cache`, `compiled-cache`,
