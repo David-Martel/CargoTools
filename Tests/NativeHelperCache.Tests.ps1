@@ -10,11 +10,13 @@ import). The compiled assembly is now cached on disk. A cache is only safe if (1
 skips the compiler, (2) every way the cache can be missing, unwritable or damaged still ends with
 working helpers, and (3) the cached assembly behaves exactly like the in-memory one. A timing assertion
 would be flaky on a loaded host, so these tests assert the observable cause instead: which path the
-loader took (`$script:CargoToolsNativeLoad`) and whether the compiler assemblies were loaded.
+loader took (`$script:CargoToolsNativeLoad`) and how many times the module called Add-Type, counted by
+a pass-through function the child defines before the import. (Counting loaded Microsoft.CodeAnalysis
+assemblies does not work: PowerShell 7 loads them at startup on some hosts, a GitHub runner among them.)
 
 Each case runs the module in a child PowerShell process, because the helper types live in the process
-and a loaded type cannot be removed. The cold-cache case is the positive control: it must load the
-compiler, otherwise "warm import loaded no compiler" would hold vacuously.
+and a loaded type cannot be removed. The cold-cache case is the positive control: it must call
+Add-Type, otherwise "the warm import called Add-Type zero times" would hold vacuously.
 
 Related: Private/Common.ps1 (Import-CargoToolsNativeHelpers), docs/native-helper-cache.md (measurements).
 #>
@@ -35,10 +37,11 @@ BeforeAll {
         $exe = (Get-Command "$Host_$(if ($Host_ -eq 'powershell') { '.exe' })" -ErrorAction Stop).Source
         $probe = @"
 `$ErrorActionPreference = 'Stop'
+`$global:AddTypeCalls = 0
+function global:Add-Type { `$global:AddTypeCalls++; Microsoft.PowerShell.Utility\Add-Type @args }
 Import-Module '$($script:ModuleManifest)' -Force
 `$module = Get-Module CargoTools
 `$how = & `$module { `$script:CargoToolsNativeLoad }
-`$roslyn = @([AppDomain]::CurrentDomain.GetAssemblies() | Where-Object { `$_.GetName().Name -like 'Microsoft.CodeAnalysis*' }).Count
 `$copyDir = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory(`$copyDir)
 `$src = Join-Path `$copyDir 'a.txt'; [IO.File]::WriteAllText(`$src, 'payload')
@@ -46,7 +49,7 @@ Import-Module '$($script:ModuleManifest)' -Force
 Remove-Item -LiteralPath `$copyDir -Recurse -Force
 [pscustomobject]@{
     How = `$how
-    CompilerAssemblies = `$roslyn
+    AddTypeCalls = `$global:AddTypeCalls
     Quote = [CargoTools.ShellEscape]::QuoteArg("it's a b")
     Join = [CargoTools.ShellEscape]::JoinArgs([string[]]@('x', 'y z', ''))
     CopyOk = `$copy.Success
@@ -70,18 +73,18 @@ Describe 'CargoTools native helper cache' -Tag 'Unit', 'NativeCache' -Skip:([Env
     }
 
     Context 'PowerShell 7 (Core)' -Skip:(-not $script:HasPwsh) {
-        It 'compiles once on a cold cache, which is the positive control that the compiler is loaded' {
+        It 'compiles once on a cold cache, which is the positive control that Add-Type is called' {
             $cold = Invoke-ImportChild -Host_ pwsh -Cache $script:Cache
             $cold.How | Should -Be 'compiled-cache'
-            $cold.CompilerAssemblies | Should -BeGreaterThan 0 -Because 'a cold import must load the compiler, or the warm assertion below proves nothing'
+            $cold.AddTypeCalls | Should -BeGreaterThan 0 -Because 'a cold import must compile, or the warm assertion below proves nothing'
             @(Get-ChildItem -LiteralPath $script:Cache -Filter 'CargoTools.Native-*-core.dll').Count | Should -Be 1
         }
 
-        It 'loads the cached assembly without loading the compiler on a warm import' {
+        It 'loads the cached assembly without calling Add-Type on a warm import' {
             [void](Invoke-ImportChild -Host_ pwsh -Cache $script:Cache)
             $warm = Invoke-ImportChild -Host_ pwsh -Cache $script:Cache
             $warm.How | Should -Be 'cache'
-            $warm.CompilerAssemblies | Should -Be 0
+            $warm.AddTypeCalls | Should -Be 0
             $warm.Quote | Should -Be "'it'`"'`"'s a b'"
         }
 
@@ -107,6 +110,7 @@ Describe 'CargoTools native helper cache' -Tag 'Unit', 'NativeCache' -Skip:([Env
             [IO.File]::WriteAllBytes($dll.FullName, [byte[]](1..64))
             $damaged = Invoke-ImportChild -Host_ pwsh -Cache $script:Cache
             $damaged.How | Should -Be 'inline'
+            $damaged.AddTypeCalls | Should -BeGreaterThan 0
             $damaged.CopyOk | Should -BeTrue
             $damaged.Quote | Should -Be "'it'`"'`"'s a b'"
         }
@@ -123,11 +127,12 @@ Describe 'CargoTools native helper cache' -Tag 'Unit', 'NativeCache' -Skip:([Env
             $cold.How | Should -Be 'compiled-cache'
             $warm = Invoke-ImportChild -Host_ powershell -Cache $script:Cache
             $warm.How | Should -Be 'cache'
+            $warm.AddTypeCalls | Should -Be 0
             $warm.CopyOk | Should -BeTrue
             @(Get-ChildItem -LiteralPath $script:Cache -Filter 'CargoTools.Native-*-desktop.dll').Count | Should -Be 1
         }
 
-        It 'loads a cache that PowerShell 7 also wrote into the same directory' -Skip:(-not $script:HasPwsh) {
+        It 'does not reuse a cache that PowerShell 7 wrote into the same directory' -Skip:(-not $script:HasPwsh) {
             [void](Invoke-ImportChild -Host_ pwsh -Cache $script:Cache)
             $desktop = Invoke-ImportChild -Host_ powershell -Cache $script:Cache
             $desktop.How | Should -Be 'compiled-cache' -Because 'a Core-built assembly does not load in 5.1, so Desktop must not reuse it'
