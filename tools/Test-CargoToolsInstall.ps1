@@ -96,8 +96,9 @@ function Resolve-PhysicalPath([string]$Path, [int]$Depth = 0) {
 }
 function Test-NamedModuleEntryPoint([string]$Folder) {
     # Keep a named entry point suspicious even when its body is invalid or waiting for OneDrive hydration.
-    foreach ($name in 'CargoTools.psd1', 'CargoTools.psm1', 'CargoTools.dll', 'CargoTools.cdxml', 'CargoTools.xaml') {
-        if (Test-Path -LiteralPath (Join-Path $Folder $name) -PathType Leaf -ErrorAction Stop) { return $true }
+    # Include the named formats from both editions. Desktop recognizes XAML and Core recognizes EXE modules.
+    foreach ($extension in '.psd1', '.psm1', '.cdxml', '.xaml', '.ni.dll', '.dll', '.exe') {
+        if (Test-Path -LiteralPath (Join-Path $Folder "CargoTools$extension") -PathType Leaf -ErrorAction Stop) { return $true }
     }
     foreach ($subfolder in Get-ChildItem -LiteralPath $Folder -Directory -Force -ErrorAction Stop) {
         if (($subfolder.Name -as [version]) -and

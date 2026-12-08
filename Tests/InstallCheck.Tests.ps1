@@ -143,15 +143,17 @@ Describe 'Test-CargoToolsInstall' {
     }
 
     # Protects: a broken module entry point cannot be mistaken for harmless synced debris.
-    # Detects: decoding a manifest first and silently skipping a damaged competing entry point on failure.
-    # Needs: a temporary Git checkout and an off-path user tree with an invalid manifest.
+    # Detects: mistaking a damaged named manifest or binary module for synced debris.
+    # Needs: a temporary Git checkout and an off-path user tree with a named but invalid module file.
     # Breadcrumb: tools/Test-CargoToolsInstall.ps1, per-user module scan.
-    It 'rejects a malformed named manifest in the user root' {
+    It 'rejects the malformed named <Extension> module entry point in the user root' -ForEach @(
+        @{ Extension = '.psd1' }, @{ Extension = '.ni.dll' }, @{ Extension = '.exe' }
+    ) {
         $install = New-GitInstall
         $userRoot = New-Root
         $module = Join-Path $userRoot 'CargoTools'
         [void](New-Item -ItemType Directory -Path $module)
-        Set-Content -LiteralPath (Join-Path $module 'CargoTools.psd1') -Value '@{'
+        Set-Content -LiteralPath (Join-Path $module "CargoTools$Extension") -Value 'invalid module file'
         $result = Invoke-InstallCheck @($install.Root) -UserRoot $userRoot
         $result.Code | Should -Be 1 -Because $result.Text
         $result.Text | Should -Match 'per-user module folder'
