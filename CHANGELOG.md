@@ -1,6 +1,14 @@
 # Changelog
 
 ## Unreleased
+- **Perf: the C# helper assembly is cached on disk instead of compiled on every import.** `Private/Common.ps1`
+  compiled `ShellEscape`, `ProcessMutex` and `FileCopy` with `Add-Type` in each new process, about 0.9 s of a
+  2.0 s import, and the cargo wrappers import the module for every command. The first import now compiles once
+  into `%LOCALAPPDATA%\CargoTools\native` (keyed by a hash of the source and the PowerShell edition) and later
+  imports load the bytes. A missing, unwritable or damaged cache falls back to the old in-memory compile.
+  Interleaved measurement on a loaded host: import CPU 2078 to 1531 ms in PowerShell 7, wall p50 3335 to 2221 ms
+  (PowerShell 5.1: 2959 to 2217 ms). `Tests/NativeHelperCache.Tests.ps1` covers cold, warm, damaged, unwritable and
+  cross-edition caches, with the cold import as the positive control. See `docs/native-helper-cache.md`.
 - **Fix: a second checkout of the same source now hits the first checkout's sccache entries.** sccache
   hashes every `CARGO_*` variable that rustc inherits. The wrapper exported a per-checkout
   `CARGO_TARGET_DIR` and left its own switches (`CARGO_USE_LLD`, `CARGO_PREFLIGHT_*`,
