@@ -326,9 +326,19 @@ function Set-SccacheRemoteFileAcl {
     # Owner-only access: the generated config holds the store password.
     param([string]$Path)
     if (Test-IsWindows) {
-        $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-        & icacls.exe $Path /inheritance:r /grant:r "*${me}:(F)" /Q | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "icacls failed on $Path (exit $LASTEXITCODE)" }
+        # Replace the whole DACL with one entry for the current user. icacls /inheritance:r only drops
+        # inherited entries: a file created by an elevated token also carries the token's default DACL
+        # (SYSTEM, Administrators) as explicit entries, which survived it (seen on the CI runner).
+        $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+        $sec = New-Object System.Security.AccessControl.FileSecurity
+        $sec.SetAccessRuleProtection($true, $false)
+        $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($me, 'FullControl', 'Allow')))
+        # Persists only the DACL (the section this object changed); the owner is left as it is.
+        if ('System.IO.FileSystemAclExtensions' -as [type]) {
+            [System.IO.FileSystemAclExtensions]::SetAccessControl((New-Object System.IO.FileInfo $Path), $sec)
+        } else {
+            [System.IO.File]::SetAccessControl($Path, $sec)
+        }
     } else {
         & chmod 600 $Path
         if ($LASTEXITCODE -ne 0) { throw "chmod failed on $Path (exit $LASTEXITCODE)" }

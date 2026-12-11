@@ -243,6 +243,30 @@ Describe 'Set-SccacheRemoteEnv' {
         $sids = @($acl.Access | ForEach-Object { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } | Select-Object -Unique)
         $sids | Should -Be @($me)
     }
+    It 'removes default-DACL entries, not only inherited ones' -Skip:(-not $IsWindows) {
+        # Regression (CI runner): in a directory with no inheritable entries a new file takes the creating
+        # token's default DACL (SYSTEM, Administrators, ...) as explicit entries; icacls /inheritance:r kept them.
+        $savedState = $env:CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR
+        $dir = Join-Path $TestDrive ('noinherit-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+        $dirSec = New-Object System.Security.AccessControl.DirectorySecurity
+        $dirSec.SetAccessRuleProtection($true, $false)
+        $dirSec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($me, 'FullControl', 'None', 'None', 'Allow')))
+        [System.IO.FileSystemAclExtensions]::SetAccessControl((New-Object System.IO.DirectoryInfo $dir), $dirSec)
+        try {
+            $env:CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR = $dir
+            $probe = Join-Path $dir 'probe.txt'
+            [System.IO.File]::WriteAllText($probe, '')
+            # Positive control: the setup must reproduce the case, or the assertion below proves nothing.
+            @((Get-Acl -LiteralPath $probe).Access).Count | Should -BeGreaterThan 1
+            $null = & $script:M { Set-SccacheRemoteEnv }
+            $sids = @((Get-Acl -LiteralPath $env:SCCACHE_CONF).Access | ForEach-Object { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } | Select-Object -Unique)
+            $sids | Should -Be @($me.Value)
+        } finally {
+            $env:CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR = $savedState
+        }
+    }
     It 'sets basedirs for CARGO_HOME and the checkout, with manifest paths kept verbatim' {
         $savedHome = $env:CARGO_HOME
         try {
@@ -408,12 +432,17 @@ Describe 'Initialize-CargoEnv wiring' {
         Remove-Item Env:SCCACHE_IGNORE_SERVER_IO_ERROR -ErrorAction SilentlyContinue
         $script:SavedDir = $env:SCCACHE_DIR
         $env:SCCACHE_DIR = Join-Path $TestDrive 'disk'
+        # Initialize-CargoEnv sets SCCACHE_DISABLE=1 for the process when it finds no sccache, so an earlier
+        # test on a host without sccache (the CI runner) would switch the remote hook off for this one.
+        $script:SavedDisableWiring = $env:SCCACHE_DISABLE
+        Remove-Item Env:SCCACHE_DISABLE -ErrorAction SilentlyContinue
         Mock Set-SccacheServerPortEnv -ModuleName CargoTools { }
         Mock Resolve-Sccache -ModuleName CargoTools { 'C:\fixture\sccache.exe' }
     }
     AfterEach {
         [Environment]::SetEnvironmentVariable('SCCACHE_IGNORE_SERVER_IO_ERROR', $script:SavedIgnore)
         [Environment]::SetEnvironmentVariable('SCCACHE_DIR', $script:SavedDir)
+        [Environment]::SetEnvironmentVariable('SCCACHE_DISABLE', $script:SavedDisableWiring)
     }
 
     It 'applies the host config: SCCACHE_CONF and the IO-error fallback are set' {
