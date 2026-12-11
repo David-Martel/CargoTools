@@ -232,14 +232,14 @@ link to the store is reliable, with `io_timeout_secs = 1`, and accept the penalt
 - the job-object bound described under "Memory and priority bound" above. The job's own access list admits
   only SYSTEM and Administrators, and the store process holds a query-only handle to it, so it cannot lift its
   own limits. When the job name already exists, the watchdog and installer use that job only if its access list
-  admits nobody else: the service account may create global objects and could otherwise create the name first
-  with a wide list. A handle opened before that check cannot be seen; closing that gap needs code already
-  running as the service. A job that cannot be opened (access denied) is reported as an error, never as "no
-  job".
+  admits nobody else and its owner is SYSTEM or Administrators: the service account may create global objects
+  and could otherwise create the name first, with a wide list or with itself as owner (an owner can always
+  rewrite the list). It cannot make another account the owner, so a job it created, and any handle it kept to
+  that job, is refused. A job that cannot be opened (access denied) is reported as an error, never as "no job".
 
   **Upgrade note.** A job created by an earlier version of this code has the creating account's default access
-  list. If that list names any other account (an interactive installer's logon SID, for example), the new
-  watchdog refuses the job and logs it until the store restarts. Restarting the service ends the old job with
+  list. If that list names any other account (an interactive installer's logon SID, for example), or its owner
+  is neither SYSTEM nor Administrators, the new watchdog refuses the job and logs it until the store restarts. Restarting the service ends the old job with
   its process; the next watchdog run creates the job with the expected list. Check first with
   `Get-SccacheStoreJobSddl -JobName 'Global\CargoTools-sccache-redis'` (elevated, after dot-sourcing
   `tools/SccacheRemoteStoreLib.ps1`).

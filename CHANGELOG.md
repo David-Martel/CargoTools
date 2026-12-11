@@ -27,9 +27,10 @@
   path) and would have kept a widened ACL; both are fixed. The store service depends on `Tcpip` only: with a
   `Tailscale` dependency, the 2026-12-11 Tailscale upgrade on the store host stopped the store, and the bind
   watchdog already adds the tailnet address once it exists. An existing job is used only when its access list
-  admits nobody the expected one does not, access denied on a job is an error instead of "no job", the folder
-  reset makes Administrators the owner of every item below, and `-Uninstall` takes `-Port`.
-  `Tests/SccacheRemoteStore.Tests.ps1`: 32 tests for the store helpers and the installer's service definition,
+  admits nobody the expected one does not and its owner is one of the expected accounts, access denied on a job
+  is an error instead of "no job", the folder reset makes Administrators the owner of every item below, and
+  `-Uninstall` takes `-Port`.
+  `Tests/SccacheRemoteStore.Tests.ps1`: 33 tests for the store helpers and the installer's service definition,
   including a job-object allocation that fails over its limit while an unbounded control succeeds; the job
   tests also pass unelevated.
 - **Perf: the C# helper assembly is cached on disk instead of compiled on every import.** `Private/Common.ps1`

@@ -469,6 +469,31 @@ Start-Sleep -Seconds 20
             Stop-Process -Id $target.Process.Id -ErrorAction SilentlyContinue
         }
     }
+
+    It 'refuses an existing job whose owner the requested access list does not allow' {
+        # Review finding (PR #34): an owner keeps WRITE_DAC, so a job the service account created with exactly
+        # the expected DACL could still be widened by it. A new job is owned by the token's default owner; an
+        # elevated token's is Administrators, so a list without Administrators keeps the DACL within it while
+        # leaving the owner outside. An unelevated token owns objects as the user itself and cannot build this.
+        $tokenOwner = [System.Security.Principal.WindowsIdentity]::GetCurrent().Owner.Value
+        if ($tokenOwner -eq $script:Me) { Set-ItResult -Skipped -Because 'this token owns new objects as the user itself (unelevated)'; return }
+        $holder = Start-GatedChild -Body 'Start-Sleep -Seconds 1'
+        $target = Start-GatedChild -Body 'Start-Sleep -Seconds 1'
+        try {
+            $withoutOwner = "D:P(A;;GA;;;SY)(A;;GA;;;$($script:Me))"
+            $withOwner = $withoutOwner + "(A;;GA;;;$tokenOwner)"
+            $null = Set-SccacheStoreProcessBound -ProcessId $holder.Process.Id -JobName $script:JobName -JobSddl $withoutOwner
+            { Set-SccacheStoreProcessBound -ProcessId $target.Process.Id -JobName $script:JobName -JobSddl $withoutOwner } |
+                Should -Throw -ExpectedMessage "*owner $tokenOwner*"
+            # Positive control: the same job, DACL unchanged, is used once its owner is in the requested list.
+            $r = Set-SccacheStoreProcessBound -ProcessId $target.Process.Id -JobName $script:JobName -JobSddl $withOwner
+            $r.OpenedExisting | Should -BeTrue
+            $r.AssignedNow | Should -BeTrue
+        } finally {
+            Stop-Process -Id $holder.Process.Id -ErrorAction SilentlyContinue
+            Stop-Process -Id $target.Process.Id -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 Describe 'Get-SccacheStoreServerProcessId' -Skip:(-not $IsWindows) {

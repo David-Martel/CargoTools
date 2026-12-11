@@ -200,6 +200,7 @@ namespace CargoTools {
         const uint PROCESS_DUP_HANDLE = 0x0040;
         const uint PROCESS_QUERY_INFORMATION = 0x0400;
         const uint DUPLICATE_SAME_ACCESS = 0x0002;
+        const uint OWNER_SECURITY_INFORMATION = 0x1;
         const uint DACL_SECURITY_INFORMATION = 0x4;
         // Only SYSTEM and Administrators may open the job: the bind watchdog (SYSTEM) and an elevated installer
         // must both be able to update it, whichever of them created it after a reboot.
@@ -295,10 +296,12 @@ namespace CargoTools {
         // jobMemoryLimit 0 and priorityClass 0 leave that limit off. Setting the limits again is harmless,
         // so the watchdog calls this on every run and a changed setting takes effect without a restart.
         // sddl is the DACL for a new job (JobSddl unless a test gives one that admits a non-elevated caller). A
-        // job that already exists keeps its own DACL, so it is used only if that DACL allows no trustee the
-        // requested one does not: the service account may create global objects and could otherwise pre-create
-        // the name with a wide DACL before the first watchdog run (review finding, PR #34). A handle opened
-        // before this check cannot be seen from here; that gap needs code already running as the service.
+        // job that already exists keeps its own DACL and owner, so it is used only if its DACL allows no trustee
+        // the requested one does not and its owner is one of those trustees: the service account may create
+        // global objects and could otherwise pre-create the name with a wide DACL, or with the expected DACL but
+        // itself as owner (an owner keeps WRITE_DAC), before the first watchdog run (review findings, PR #34).
+        // The service account cannot make another account the owner, so a job it created is always refused,
+        // together with any handle it kept to it.
         public static StoreJobResult Apply(int processId, string name, ulong jobMemoryLimit, uint priorityClass, string sddl) {
             if (string.IsNullOrEmpty(sddl)) sddl = JobSddl;
             var result = new StoreJobResult();
@@ -352,23 +355,27 @@ namespace CargoTools {
             return result;
         }
 
-        static byte[] ReadDacl(SafeFileHandle job) {
+        static byte[] ReadSecurity(SafeFileHandle job, uint info) {
             uint needed;
-            GetKernelObjectSecurity(job, DACL_SECURITY_INFORMATION, null, 0, out needed);
+            GetKernelObjectSecurity(job, info, null, 0, out needed);
             var buffer = new byte[needed];
-            if (!GetKernelObjectSecurity(job, DACL_SECURITY_INFORMATION, buffer, needed, out needed)) throw Fail("GetKernelObjectSecurity");
+            if (!GetKernelObjectSecurity(job, info, buffer, needed, out needed)) throw Fail("GetKernelObjectSecurity");
             return buffer;
         }
 
-        // Throws unless every allow entry of the job's DACL names a trustee that the expected SDDL also allows.
+        // Throws unless the job's owner and every allow entry of its DACL name a trustee that the expected SDDL
+        // allows.
         static void RequireDaclWithin(SafeFileHandle job, string name, string sddl) {
             var expected = new System.Security.AccessControl.RawSecurityDescriptor(sddl);
+            if (expected.DiscretionaryAcl == null) throw new ArgumentException("the requested SDDL has no DACL", "sddl");
             var allowed = new System.Collections.Generic.HashSet<string>();
             foreach (var ace in expected.DiscretionaryAcl) {
                 var common = ace as System.Security.AccessControl.CommonAce;
                 if (common != null && common.AceQualifier == System.Security.AccessControl.AceQualifier.AccessAllowed) allowed.Add(common.SecurityIdentifier.Value);
             }
-            var existing = new System.Security.AccessControl.RawSecurityDescriptor(ReadDacl(job), 0);
+            var existing = new System.Security.AccessControl.RawSecurityDescriptor(ReadSecurity(job, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION), 0);
+            if (existing.Owner == null || !allowed.Contains(existing.Owner.Value))
+                throw new InvalidOperationException("job " + name + " already exists with owner " + (existing.Owner == null ? "(none)" : existing.Owner.Value) + "; refusing to use it");
             if (existing.DiscretionaryAcl == null) throw new InvalidOperationException("job " + name + " already exists with no DACL (open to everyone); refusing to use it");
             foreach (var ace in existing.DiscretionaryAcl) {
                 var common = ace as System.Security.AccessControl.CommonAce;
@@ -403,7 +410,7 @@ namespace CargoTools {
         public static string GetSddl(string name) {
             using (var job = OpenJobObjectW(0x00020000 /* READ_CONTROL */, false, name)) {
                 if (job.IsInvalid && Absent("OpenJobObject " + name)) return null;
-                var buffer = ReadDacl(job);
+                var buffer = ReadSecurity(job, DACL_SECURITY_INFORMATION);
                 IntPtr text;
                 if (!ConvertSecurityDescriptorToStringSecurityDescriptorW(buffer, 1, DACL_SECURITY_INFORMATION, out text, IntPtr.Zero)) throw Fail("ConvertSecurityDescriptorToString");
                 try { return Marshal.PtrToStringUni(text); } finally { LocalFree(text); }
