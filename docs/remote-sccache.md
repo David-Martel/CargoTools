@@ -91,29 +91,47 @@ local cache starts cold the first time.
 The test was `sentinel-utils/rust/sentinel_merge_train` (25 Rust units) at one commit, built with sccache 0.21.0 and
 rustc 1.100.1 on two hosts. The checkouts were at different paths, and each run used an empty local disk:
 
+These runs called `cargo` directly after `Initialize-CargoEnv`, on a private sccache port:
+
 | Run | Units hit | Time |
 |---|---|---|
-| Host A, store off (cold) | 0 / 25 | 19.0 s |
-| Host A, store on, empty disk (read-write user) | 25 / 25 | 4.4 s |
-| Host A, store on, empty disk (read-only user) | 24 / 25 | 10.0 s |
-| Host B, read-only user, with that host's own cargo config and flags | 0 / 25 | 7.6 s |
-| Host B, read-only user, with host A's cargo config and flags | 25 / 25 | 4.7 s |
+| Host A, store off, empty disk (cold) | 0 / 25 | 19.0 s |
+| Host A, store on, empty disk: readback on the host that wrote the entries | 25 / 25 | 4.4 s |
+| Host A, store on, empty disk, a later rerun with the read-write user | 24 / 25 | 9.9 s |
+| Host A, the same rerun with the read-only user | 24 / 25 | 10.0 s |
+| Host B, read-only user, with its own cargo config and flags | 0 / 25 | 7.6 s |
+| Host B, read-only user, with host A's config layered as on host A and its `CARGO_*` values | 25 / 25 | 4.7 s |
 
-In these measurements the toolchain, sysroot and source paths matched, and `SCCACHE_BASEDIRS` absorbed the
-different checkout paths. The rustc argument list did not match, and that cost every hit. Comparing one crate's
-`cargo build -vv` command line on the two hosts found these differences:
+The single miss and the extra 5 s in the later reruns on host A are not explained yet. The read-write and
+read-only users behaved the same, so the user is not the cause.
 
-- **Config layering.** Host A has the same managed config in both `~/.cargo/config.toml` and
-  `$CARGO_HOME/config.toml`. Cargo concatenates `rustflags` arrays across files, so host A passes
-  `-C link-arg=/DEBUG:FULL` twice. Host B has no managed config. Keep exactly one managed config per host, in the
-  same place on every host.
-- **Host-tuned flags.** The wrapper's linker (`CARGO_USE_LLD`), `-C target-cpu=native` (`CARGO_USE_NATIVE`) and
-  fastlink settings each add rustc flags. Hosts share only when these settings resolve the same way, and
-  `target-cpu=native` never shares.
+Toolchain, sysroot and registry paths matched across the hosts, and `SCCACHE_BASEDIRS` absorbed the different
+checkout paths. Every cross-host hit was lost to the rustc argument list and the `CARGO_*` environment. With
+both aligned, host B hit everything host A wrote.
 
-The wrapper already hides its own `CARGO_*` switches and `CARGO_TARGET_DIR` from rustc
-([wrappers.md](wrappers.md)), so those do not split keys. A direct `cargo` call made after `Initialize-CargoEnv`
-still passes them, which splits the keys.
+**Through the wrapper (the product path) the hosts do not share yet.** For the same leaf crate,
+`Invoke-CargoWrapper` gave these rustc arguments:
+
+| | Host A (its existing managed config) | Host B (the config `Initialize-RustDefaults` writes today) |
+|---|---|---|
+| Linker | `-C linker=link.exe` (lld off) | `-C linker=C:\Program Files\LLVM\bin\lld-link.exe` (lld on, absolute path) |
+| Profile flags | `opt-level=2`, `codegen-units=256`, `debug-assertions=on`, `strip=debuginfo` | none of these; `debuginfo=2` |
+| Target `rustflags` | `-C link-arg=/DEBUG:FULL` | none |
+
+`Initialize-RustDefaults` merges into an existing config and keeps the keys already there, so running it does
+not bring an older config into line. Cross-host hits need:
+
+1. **One managed cargo config, identical on every host, in `$CARGO_HOME/config.toml` only.** Cargo also reads
+   `~/.cargo/config.toml` for any build under the home folder. It concatenates `rustflags` arrays across files,
+   so a second copy there doubles them.
+2. **The same linker choice, spelled the same way.** The wrapper adds the linker from `CARGO_USE_LLD` and the
+   machine profile, and it uses an absolute path when lld is chosen.
+3. **No `-C target-cpu=native`** (`CARGO_USE_NATIVE`). Its keys are never shared.
+
+Until the hosts converge, the store serves: a host reading back its own entries after its local disk was wiped
+or evicted, other checkouts of the same repository on that host, and hosts whose rustc flags already match. The
+wrapper hides its own `CARGO_*` switches and `CARGO_TARGET_DIR` from rustc ([wrappers.md](wrappers.md)), so those
+do not split keys. A direct `cargo` call made after `Initialize-CargoEnv` still passes them, which splits the keys.
 
 ## Host config
 
@@ -143,7 +161,9 @@ Public and fork-PR CI runners get no config and no credential.
 3. Point the user environment at the generated config, so a server that bare `cargo` or rust-analyzer starts
    reads the same file as wrapped builds (a missing file is ignored by sccache):
    `[Environment]::SetEnvironmentVariable('SCCACHE_CONF', "$env:LOCALAPPDATA\CargoTools\sccache-remote.conf", 'User')`
-4. Run `Initialize-RustDefaults -Scope Cargo` to add `SCCACHE_IGNORE_SERVER_IO_ERROR` to `~/.cargo/config.toml`.
+4. Run `Initialize-RustDefaults -Scope Cargo` to add `SCCACHE_IGNORE_SERVER_IO_ERROR` to `$CARGO_HOME/config.toml`.
+   For hits from other hosts, check that this host's rustc flags match theirs (see "What the fleet shares
+   today").
 5. Run one wrapped build, then `Get-SccacheRemoteStatus`: `StoreReachable`, `RunningServerLevels = 2` and
    `UserEnvConfMatches` should all be true.
 
@@ -159,8 +179,11 @@ link to the store is reliable, with `io_timeout_secs = 1`, and accept the penalt
   service account;
 - the default user off, `sccache-rw` and `sccache-ro` users from SHA-256 password digests (the passwords are
   never written to the host);
-- `bind` limited to loopback and the named LAN and tailnet interfaces, and a firewall rule allowing only the
-  named fleet hosts and addresses;
+- `bind` limited to loopback and the named LAN and tailnet interfaces, and a firewall rule scoped to the named
+  fleet hosts and addresses. Windows Firewall allow rules add up, so any broader allow rule on the host also
+  admits the port. On the current store host that includes a tailnet-wide rule and a rule for one LAN /24, so the
+  firewall alone is not the boundary. The Redis ACL users and their passwords are the control that always
+  applies; only a block rule would narrow the firewall further;
 - a SYSTEM task, `sccache-redis-bind-check`, that runs at startup and every 15 minutes. It rewrites `bind`
   when an interface address changes, and restarts only this service when a wanted address is not
   listening.

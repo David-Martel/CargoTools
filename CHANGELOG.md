@@ -7,11 +7,13 @@
   store does not answer) and point `SCCACHE_CONF` at it. `Start-SccacheServer` restarts the shared server under
   the startup lock when its cache levels no longer match. The probe has a 20 s verdict cache, and a store that
   answered before is dropped only after two misses in a row. `SCCACHE_BASEDIRS` (CARGO_HOME and the checkout
-  root) and `SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS` let hosts share keys. `SCCACHE_IGNORE_SERVER_IO_ERROR=1` joins
+  root) and `SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS` let checkouts at different paths share keys. Hosts share
+  only when their rustc flags match, and today's managed configs and linker settings do not (measured; see
+  the docs). `SCCACHE_IGNORE_SERVER_IO_ERROR=1` joins
   the managed cargo `[env]`. New command `Get-SccacheRemoteStatus`. Hosts without a config are unchanged.
   The store installer and its bind watchdog are in `tools/`. Measured: with no probe, a black-holed store
   failed the build, and a 2 s IO timeout took a 12 s cold build to 31 s. An empty local disk got 12 of 12 hits
-  from the store. `Tests/SccacheRemote.Tests.ps1`: 42 tests, all failing on the previous main, plus an opt-in
+  from the store. `Tests/SccacheRemote.Tests.ps1`: 43 tests, all failing on the previous main, plus an opt-in
   fleet-store positive control with a negative control. Files that run the real `Initialize-CargoEnv` now
   isolate the remote state (`Tests/Support/SccacheRemoteIsolation.ps1`). See `docs/remote-sccache.md`.
 - **Perf: the C# helper assembly is cached on disk instead of compiled on every import.** `Private/Common.ps1`
