@@ -1,0 +1,16 @@
+{
+  "_comment": "Copy to ~/.config/cargotools/sccache-remote.json (or point CARGOTOOLS_SCCACHE_REMOTE_CONFIG at it) and replace the documentation values. Real host names and the password file stay local; see docs/remote-sccache.md.",
+  "enabled": true,
+  "backend": "redis",
+  "endpoints": [
+    "cache-store.example.invalid:6390",
+    "192.0.2.10:6390"
+  ],
+  "username": "sccache-rw",
+  "passwordFile": "~/.config/cargotools/sccache-remote.secret",
+  "readOnly": false,
+  "keyPrefix": "sccache",
+  "ioTimeoutSecs": 1,
+  "preflightTimeoutMs": 400,
+  "verbatimEnvDeps": "CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH"
+}

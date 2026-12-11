@@ -20,6 +20,7 @@ or behaves differently.
 #>
 
 BeforeAll {
+    . (Join-Path $PSScriptRoot 'Support/SccacheRemoteIsolation.ps1'); Enter-SccacheRemoteTestIsolation
     $script:ModuleRoot = Split-Path -Parent $PSScriptRoot
     Import-Module (Join-Path $script:ModuleRoot 'CargoTools.psd1') -Force
     $script:CargoModule = Get-Module CargoTools
@@ -33,6 +34,7 @@ BeforeAll {
 }
 
 AfterAll {
+    Exit-SccacheRemoteTestIsolation
     foreach ($item in @(Get-ChildItem Env:)) {
         if (-not $script:SavedEnvironment.ContainsKey($item.Name)) {
             [Environment]::SetEnvironmentVariable($item.Name, $null)

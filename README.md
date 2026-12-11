@@ -25,6 +25,7 @@ CargoTools is a PowerShell module that wraps `cargo` to make Rust builds on Wind
 
 - **Smart defaults**: lld-link, cargo-nextest, Ninja, MSVC absolute paths, MAKEFLAGS — all auto-enabled when present.
 - **Shared, machine-wide cache**: `T:\RustCache` (ReFS Dev Drive) hosts `cargo-home`, `cargo-target`, `sccache`, `rustup`. Falls back to `$LOCALAPPDATA\RustCache`.
+- **Optional fleet cache level**: a host config adds a shared Redis store behind the local sccache disk cache, with a short reachability probe so a dead store never slows or breaks a build. See [`docs/remote-sccache.md`](docs/remote-sccache.md).
 - **Cross-target routing**: one `cargo build --target …` dispatches to Windows MSVC, WSL bash, Docker, or zigbuild automatically.
 - **Self-healing wrappers**: sccache death is detected and the build retries once; OneDrive sharing violations on the module file are retried 3x; PATH conflicts (Strawberry Perl, Git mingw64) are sanitised in-process.
 - **LLM-friendly output**: `--llm` flag emits NDJSON envelopes (`start`/`diagnostic`/`action`/`end`) on stderr while cargo output stays on stdout.
@@ -112,6 +113,7 @@ PS C:\> cargo-wrapper --raw build --release            # bypass everything
 
 - [Working-directory contract](docs/Invoke-CargoWrapper.md#-workingdirectory) — literal paths, raw/normal mode, caller restoration and bounded software tests.
 - [`docs/wrappers.md`](docs/wrappers.md) — full CLI reference for every wrapper, common flags, env vars, JSON envelope schema, cross-platform notes.
+- [`docs/remote-sccache.md`](docs/remote-sccache.md) — the fleet sccache store: design, measurements, host config, rollout and rollback.
 - [`docs/troubleshooting.md`](docs/troubleshooting.md) — error codes, self-healing recovery, decision table for LLM agents, common build failures.
 - [`docs/AGENTS.md`](docs/AGENTS.md) — guidance for AI agents working in this repo.
 - [`CHANGELOG.md`](CHANGELOG.md) — version history (current: 0.9.2).

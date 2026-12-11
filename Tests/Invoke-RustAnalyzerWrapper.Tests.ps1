@@ -7,6 +7,7 @@ Tests singleton enforcement, path resolution, memory limits, and lock file lifec
 #>
 
 BeforeAll {
+    . (Join-Path $PSScriptRoot 'Support/SccacheRemoteIsolation.ps1'); Enter-SccacheRemoteTestIsolation
     # Import the module
     $modulePath = Split-Path -Parent $PSScriptRoot
     Import-Module (Join-Path $modulePath 'CargoTools.psd1') -Force
@@ -410,4 +411,8 @@ Describe 'Integration Tests' -Tag 'Integration' {
             Test-Path $lockDir | Should -Be $true
         }
     }
+}
+
+AfterAll {
+    Exit-SccacheRemoteTestIsolation
 }

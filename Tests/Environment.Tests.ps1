@@ -8,6 +8,7 @@ PATH sanitization, MSVC cl.exe resolution, and smart defaults.
 #>
 
 BeforeAll {
+    . (Join-Path $PSScriptRoot 'Support/SccacheRemoteIsolation.ps1'); Enter-SccacheRemoteTestIsolation
     $modulePath = Split-Path -Parent $PSScriptRoot
     Import-Module (Join-Path $modulePath 'CargoTools.psd1') -Force
 
@@ -48,6 +49,7 @@ BeforeAll {
 }
 
 AfterAll {
+    Exit-SccacheRemoteTestIsolation
     # Restore saved env
     foreach ($entry in $script:SavedEnv.GetEnumerator()) {
         Set-Item -Path ("Env:" + $entry.Key) -Value $entry.Value

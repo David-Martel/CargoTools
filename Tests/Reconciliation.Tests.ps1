@@ -1,6 +1,7 @@
 #Requires -Modules Pester
 
 BeforeAll {
+    . (Join-Path $PSScriptRoot 'Support/SccacheRemoteIsolation.ps1'); Enter-SccacheRemoteTestIsolation
     $script:ModuleRoot = Split-Path -Parent $PSScriptRoot
     Import-Module (Join-Path $script:ModuleRoot 'CargoTools.psd1') -Force
     $script:CargoModule = Get-Module CargoTools
@@ -248,4 +249,8 @@ Describe 'Rust analyzer watchdog job contract' {
             $job | Remove-Job -Force
         }
     }
+}
+
+AfterAll {
+    Exit-SccacheRemoteTestIsolation
 }

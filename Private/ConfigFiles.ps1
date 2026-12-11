@@ -270,6 +270,9 @@ function Get-ManagedCargoEnvDefaults {
         SCCACHE_REQUEST_TIMEOUT = '180'
         SCCACHE_MAX_CONNECTIONS = '8'
         SCCACHE_CACHE_COMPRESSION = 'zstd'
+        # A compile whose sccache server is being restarted (remote level applied or dropped) or cannot be
+        # reached runs rustc directly instead of failing; see docs/remote-sccache.md.
+        SCCACHE_IGNORE_SERVER_IO_ERROR = '1'
     }
 }
 

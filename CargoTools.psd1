@@ -73,7 +73,7 @@ FunctionsToExport = 'Invoke-CargoRoute', 'Invoke-CargoWrapper', 'Invoke-CargoWsl
                'Invoke-CargoDocker', 'Invoke-CargoMacos',
                'Invoke-RustAnalyzerWrapper', 'Test-RustAnalyzerHealth', 'Get-RustAnalyzerTransportStatus',
                # Memory management helper functions
-               'Initialize-CargoEnv', 'Start-SccacheServer', 'Stop-SccacheServer',
+               'Initialize-CargoEnv', 'Start-SccacheServer', 'Stop-SccacheServer', 'Get-SccacheRemoteStatus',
                'Get-SccacheMemoryMB', 'Get-OptimalBuildJobs',
                # Machine-aware configuration
                'Get-MachineConfig', 'Get-MachineIdentity', 'Register-CurrentMachine',
@@ -143,7 +143,13 @@ FileList = @(
     'Private\\ConfigFiles.ps1',
     'Private\\ToolCatalog.ps1',
     'Private\\MachineConfig.ps1',
+    'Private\\SccacheRemote.ps1',
     'Config\\machines-cargo.json',
+    'Config\\sccache-remote.example.json',
+    'docs\\remote-sccache.md',
+    'tools\\Install-SccacheRemoteStore.ps1',
+    'tools\\Test-SccacheRemoteStoreBind.ps1',
+    'tools\\SccacheRemoteStoreLib.ps1',
     'Public\\Initialize-RustDefaults.ps1',
     'Public\\Initialize-ProjectCargoConfig.ps1',
     'Public\\Install-CargoAccelerationToolset.ps1',

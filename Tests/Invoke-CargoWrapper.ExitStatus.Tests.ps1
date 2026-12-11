@@ -20,6 +20,7 @@ BeforeDiscovery {
 }
 
 BeforeAll {
+    . (Join-Path $PSScriptRoot 'Support/SccacheRemoteIsolation.ps1'); Enter-SccacheRemoteTestIsolation
     $script:modulePath = Join-Path (Split-Path -Parent $PSScriptRoot) 'CargoTools.psd1'
     $script:pwsh = (Get-Command pwsh -CommandType Application | Select-Object -First 1).Source
     $script:savedRustcWrapper = $env:RUSTC_WRAPPER
@@ -69,6 +70,7 @@ BeforeAll {
 }
 
 AfterAll {
+    Exit-SccacheRemoteTestIsolation
     $env:RUSTC_WRAPPER = $script:savedRustcWrapper
     $env:CARGO_TARGET_DIR = $script:savedTargetDir
 }

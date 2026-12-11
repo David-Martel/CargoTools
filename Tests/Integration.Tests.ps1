@@ -9,6 +9,7 @@ These tests may invoke actual Rust tooling.
 #>
 
 BeforeAll {
+    . (Join-Path $PSScriptRoot 'Support/SccacheRemoteIsolation.ps1'); Enter-SccacheRemoteTestIsolation
     $modulePath = Split-Path -Parent $PSScriptRoot
     $script:ModuleUnderTest = Import-Module (Join-Path $modulePath 'CargoTools.psd1') -Force -PassThru
 }
@@ -25,7 +26,7 @@ Describe 'Module Import' {
             'Invoke-RustAnalyzerWrapper', 'Test-RustAnalyzerHealth',
             'Test-BuildEnvironment', 'Initialize-RustDefaults',
             'Initialize-CargoEnv', 'Start-SccacheServer', 'Stop-SccacheServer',
-            'Get-SccacheMemoryMB', 'Get-OptimalBuildJobs',
+            'Get-SccacheMemoryMB', 'Get-OptimalBuildJobs', 'Get-SccacheRemoteStatus',
             'Resolve-RustAnalyzerPath', 'Get-RustAnalyzerMemoryMB', 'Test-RustAnalyzerSingleton',
             'Format-CargoOutput', 'Format-CargoError', 'ConvertTo-LlmContext',
             'Get-RustProjectContext', 'Get-CargoContextSnapshot'
@@ -146,4 +147,8 @@ Describe 'Cross-function dependency chain' {
         $result = & $ensureSep $filtered
         $result | Should -Contain '--'
     }
+}
+
+AfterAll {
+    Exit-SccacheRemoteTestIsolation
 }
