@@ -86,6 +86,35 @@ Measured on one host with two empty local disks against the store: 9 of 12 units
 `SCCACHE_BASEDIRS`, 12 of 12 with it. Turning `SCCACHE_BASEDIRS` on changes every key once, so each host's
 local cache starts cold the first time.
 
+### What the fleet shares today (measured 2026-12-11)
+
+The test was `sentinel-utils/rust/sentinel_merge_train` (25 Rust units) at one commit, built with sccache 0.21.0 and
+rustc 1.100.1 on two hosts. The checkouts were at different paths, and each run used an empty local disk:
+
+| Run | Units hit | Time |
+|---|---|---|
+| Host A, store off (cold) | 0 / 25 | 19.0 s |
+| Host A, store on, empty disk (read-write user) | 25 / 25 | 4.4 s |
+| Host A, store on, empty disk (read-only user) | 24 / 25 | 10.0 s |
+| Host B, read-only user, with that host's own cargo config and flags | 0 / 25 | 7.6 s |
+| Host B, read-only user, with host A's cargo config and flags | 25 / 25 | 4.7 s |
+
+In these measurements the toolchain, sysroot and source paths matched, and `SCCACHE_BASEDIRS` absorbed the
+different checkout paths. The rustc argument list did not match, and that cost every hit. Comparing one crate's
+`cargo build -vv` command line on the two hosts found these differences:
+
+- **Config layering.** Host A has the same managed config in both `~/.cargo/config.toml` and
+  `$CARGO_HOME/config.toml`. Cargo concatenates `rustflags` arrays across files, so host A passes
+  `-C link-arg=/DEBUG:FULL` twice. Host B has no managed config. Keep exactly one managed config per host, in the
+  same place on every host.
+- **Host-tuned flags.** The wrapper's linker (`CARGO_USE_LLD`), `-C target-cpu=native` (`CARGO_USE_NATIVE`) and
+  fastlink settings each add rustc flags. Hosts share only when these settings resolve the same way, and
+  `target-cpu=native` never shares.
+
+The wrapper already hides its own `CARGO_*` switches and `CARGO_TARGET_DIR` from rustc
+([wrappers.md](wrappers.md)), so those do not split keys. A direct `cargo` call made after `Initialize-CargoEnv`
+still passes them, which splits the keys.
+
 ## Host config
 
 Copy [`Config/sccache-remote.example.json`](../Config/sccache-remote.example.json) to

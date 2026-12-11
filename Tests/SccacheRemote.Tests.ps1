@@ -486,16 +486,21 @@ Describe 'Fleet store positive control' -Tag 'Integration', 'RemoteStore' {
                         Initialize-CargoEnv
                         Start-SccacheServer | Should -BeTrue
                         $cargo = (Get-Command cargo -ErrorAction Stop).Source
-                        & $cargo build --quiet 2>&1 | Out-Null
-                        $LASTEXITCODE | Should -Be 0
-                        $stats = & $script:M { param($p) Invoke-SccacheControl -Command '--show-stats' -Port $p } $script:ItPort
+                        # A managed cargo config forces SCCACHE_SERVER_PORT in [env] (force = true), which beats the
+                        # process environment; only a command-line --config outranks it. Without this the compiles
+                        # go to the host's shared server and the private one sees none (seen on dtm-p1gen7).
+                        # Dotted keys: cargo rejects an inline table in --config.
+                        $script:ItBuildOutput = @(& $cargo build --quiet --config "env.SCCACHE_SERVER_PORT.value='$($script:ItPort)'" --config 'env.SCCACHE_SERVER_PORT.force=true' 2>&1 | ForEach-Object { "$_" })
+                        $LASTEXITCODE | Should -Be 0 -Because (($script:ItBuildOutput | Select-Object -Last 5) -join ' | ')
+                        $stats =& $script:M { param($p) Invoke-SccacheControl -Command '--show-stats' -Port $p } $script:ItPort
                     } finally {
                         Pop-Location
                         # Private port started by this test: stop it by its control command, never by process.
                         Stop-SccacheServer -Port $script:ItPort
                     }
                     $hits = if ($stats.Output -match '(?m)^Cache hits\s+(\d+)') { [int]$Matches[1] } else { -1 }
-                    [pscustomobject]@{ Levels = (& $script:M { param($t) Get-SccacheCacheLevelCount -StatsText $t } $stats.Output); Hits = $hits }
+                    $requests = if ($stats.Output -match '(?m)^Compile requests executed\s+(\d+)') { [int]$Matches[1] } else { -1 }
+                    [pscustomobject]@{ Levels = (& $script:M { param($t) Get-SccacheCacheLevelCount -StatsText $t } $stats.Output); Hits = $hits; Requests = $requests }
                 } finally {
                     foreach ($e in $saved.GetEnumerator()) { [Environment]::SetEnvironmentVariable($e.Key, $e.Value) }
                 }
@@ -507,10 +512,13 @@ Describe 'Fleet store positive control' -Tag 'Integration', 'RemoteStore' {
     }
 
     It 'serves a cold reader from the store and nothing without it' -Skip:(-not ($env:CARGOTOOLS_SCCACHE_REMOTE_IT_CONFIG -and (Test-Path -LiteralPath $env:CARGOTOOLS_SCCACHE_REMOTE_IT_CONFIG))) {
+        # Every run must show its own server executing the three crates; otherwise a "0 hits" below is vacuous.
         $writer = Invoke-RemoteRun -Name 'writer' -ConfigPath $script:ItConfig
+        $writer.Requests | Should -BeGreaterOrEqual 3 -Because 'the compiles must reach the private server'
         $writer.Levels | Should -Be 2 -Because 'the writer must run against the store'
         $writer.Hits | Should -Be 0 -Because 'the nonce makes every unit new'
         $reader = Invoke-RemoteRun -Name 'reader' -ConfigPath $script:ItConfig
+        $reader.Requests | Should -BeGreaterOrEqual 3
         $reader.Levels | Should -Be 2
         $reader.Hits | Should -BeGreaterOrEqual 3 -Because 'an empty local disk can only hit through the store'
         $off = Join-Path $script:ItRoot 'off.json'
@@ -518,6 +526,7 @@ Describe 'Fleet store positive control' -Tag 'Integration', 'RemoteStore' {
         $cfg | Add-Member -NotePropertyName enabled -NotePropertyValue $false -Force
         $cfg | ConvertTo-Json | Set-Content -LiteralPath $off
         $local = Invoke-RemoteRun -Name 'local' -ConfigPath $off
+        $local.Requests | Should -BeGreaterOrEqual 3
         $local.Levels | Should -Be 1
         $local.Hits | Should -Be 0 -Because 'without the store an empty disk has nothing to hit'
     }
