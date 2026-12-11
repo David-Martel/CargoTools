@@ -58,7 +58,7 @@ $missing = @($want | Where-Object { $_ -notin $listening })
 if ($current -ne "bind $bindLine") {
     $conf = $conf | ForEach-Object { if ($_ -match '^bind\s') { "bind $bindLine" } else { $_ } }
     $tmp = "$confPath.tmp"
-    [IO.File]::WriteAllLines($tmp, [string[]]$conf, (New-Object System.Text.UTF8Encoding $false))
+    [IO.File]::WriteAllText($tmp, (($conf -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding $false))
     [IO.File]::Move($tmp, $confPath, $true)
     Write-BindLog "bind line updated ($($want.Count) interface addresses)"
 }

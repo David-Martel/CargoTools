@@ -90,6 +90,14 @@ Describe 'Get-SccacheStoreConfText' {
     It 'binds loopback and marks each interface address optional' {
         $script:Conf | Should -Match '(?m)^bind 127\.0\.0\.1 -192\.0\.2\.10 -198\.51\.100\.20$'
     }
+    It 'uses LF line ends whatever the checkout uses' {
+        # A CRLF checkout (the Windows CI runner) put CR before every line end, and the anchored checks above
+        # failed there while passing on an LF checkout (PR #34, head 38a5ab2).
+        $script:Conf | Should -Not -Match "`r"
+        Get-SccacheStoreAclText -RwHash ('a' * 64) -RoHash ('b' * 64) | Should -Not -Match "`r"
+        # Positive control: the check sees a CR when one is there.
+        "a`r`nb" | Should -Match "`r"
+    }
     It 'gives Redis /cygdrive paths, the only form this MSYS2 build resolves' {
         $script:Conf | Should -Match '(?m)^dir "/cygdrive/r/store/data"$'
         $script:Conf | Should -Match '(?m)^aclfile "/cygdrive/r/store/ops/users\.acl"$'
@@ -170,7 +178,10 @@ $g = Start-Process -FilePath ping.exe -ArgumentList '-n','20','127.0.0.1' -PassT
 Start-Sleep -Seconds 20
 '@
         try {
-            # Positive control: before the call the process is outside the job and at normal priority.
+            # Positive control: before the call the process is outside the job and at normal priority. Set
+            # Normal first: a child inherits its parent's class, and the CI runner's shell is BelowNormal.
+            $p = Get-Process -Id $child.Process.Id
+            $p.PriorityClass = 'Normal'
             Test-SccacheStoreProcessInJob -ProcessId $child.Process.Id -JobName $script:JobName | Should -BeFalse
             (Get-Process -Id $child.Process.Id).PriorityClass | Should -Be 'Normal'
 

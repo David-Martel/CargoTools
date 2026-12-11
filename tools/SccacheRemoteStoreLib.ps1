@@ -72,7 +72,8 @@ lazyfree-lazy-expire yes
 timeout 300
 tcp-keepalive 60
 maxclients 512
-"@
+"@ -replace "`r`n", "`n"
+    # A here-string carries the line endings of the checkout (CRLF on a Windows CI runner); emit LF everywhere.
 }
 
 function Get-SccacheStoreAclText {
@@ -85,7 +86,7 @@ function Get-SccacheStoreAclText {
 user default off
 user sccache-rw on #$RwHash ~sccache* resetchannels -@all $session $read +set +setex +psetex +expire +pexpire
 user sccache-ro on #$RoHash ~sccache* resetchannels -@all $session $read
-"@
+"@ -replace "`r`n", "`n"
 }
 
 function Restart-SccacheStoreService {
