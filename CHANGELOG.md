@@ -32,7 +32,7 @@
   `-Uninstall` takes `-Port`.
   `Tests/SccacheRemoteStore.Tests.ps1`: 33 tests for the store helpers and the installer's service definition,
   including a job-object allocation that fails over its limit while an unbounded control succeeds; the job
-  tests also pass unelevated.
+  tests also pass unelevated, except the existing-owner test, which needs an elevated token and skips.
 - **Perf: the C# helper assembly is cached on disk instead of compiled on every import.** `Private/Common.ps1`
   compiled `ShellEscape`, `ProcessMutex` and `FileCopy` with `Add-Type` in each new process, about 0.9 s of a
   2.0 s import, and the cargo wrappers import the module for every command. The first import now compiles once

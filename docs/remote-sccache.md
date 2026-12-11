@@ -240,9 +240,10 @@ link to the store is reliable, with `io_timeout_secs = 1`, and accept the penalt
   **Upgrade note.** A job created by an earlier version of this code has the creating account's default access
   list. If that list names any other account (an interactive installer's logon SID, for example), or its owner
   is neither SYSTEM nor Administrators, the new watchdog refuses the job and logs it until the store restarts. Restarting the service ends the old job with
-  its process; the next watchdog run creates the job with the expected list. Check first with
+  its process; the next watchdog run creates the job with the expected list. Check the access list first with
   `Get-SccacheStoreJobSddl -JobName 'Global\CargoTools-sccache-redis'` (elevated, after dot-sourcing
-  `tools/SccacheRemoteStoreLib.ps1`).
+  `tools/SccacheRemoteStoreLib.ps1`). It shows the access list only, not the owner; a refused owner shows up
+  in `bind-check.log` as a `job bound failed` line that contains `already exists with owner <SID>`.
 
 Rerunning the installer reconciles an existing service: binary path, start type, account, description,
 restart actions, SID type and dependencies are all set again, and each `sc.exe` call is checked. The service

@@ -16,7 +16,8 @@ Why these tests exist:
   have no write command, and no user may fork a save, flush or reconfigure the server.
 Every address here is an RFC 5737 documentation address. Job tests run only on Windows. They need no elevation:
 tests that reopen a job give it an access list that adds the calling account (the store's own list admits only
-SYSTEM and Administrators).
+SYSTEM and Administrators). The existing-owner test is the exception: it needs a token whose default owner is
+not the user (elevated) and skips otherwise.
 #>
 
 BeforeAll {
