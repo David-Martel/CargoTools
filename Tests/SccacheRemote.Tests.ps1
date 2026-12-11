@@ -35,7 +35,7 @@ BeforeAll {
     function script:Reset-RemoteFixtureState {
         Remove-Item -LiteralPath $env:CARGOTOOLS_SCCACHE_REMOTE_CONFIG -Force -ErrorAction SilentlyContinue
         Get-ChildItem -LiteralPath $env:CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR -Force | Remove-Item -Force -Recurse
-        foreach ($n in 'SCCACHE_CONF', 'SCCACHE_BASEDIRS', 'SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS') { [Environment]::SetEnvironmentVariable($n, $null) }
+        foreach ($n in 'SCCACHE_CONF', 'SCCACHE_BASEDIRS', 'SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS') { [Environment]::SetEnvironmentVariable($n, [NullString]::Value) }
         & $script:M { $script:SccacheRemoteState = $null; $script:SccacheRemoteBasedirs = $null; $script:SccacheRemoteProbeTtlSeconds = 20 }
     }
     function script:New-Listener {
@@ -136,6 +136,33 @@ Describe 'Test-SccacheRemoteEndpoint' {
             (& $script:M { param($e) Test-SccacheRemoteEndpoint -Endpoint $e -TimeoutMs 2000 } $eps).Address.ToString() | Should -Be '127.0.0.2'
             (& $script:M { param($e) Test-SccacheRemoteEndpoint -Endpoint $e -TimeoutMs 2000 -PreferAddress '127.0.0.1' } $eps).Address.ToString() | Should -Be '127.0.0.1'
         } finally { $a.Stop(); $b.Stop() }
+    }
+    It 'still reaches a later address when an earlier name never resolves' {
+        # Review finding (PR #34): lookups ran one by one on the shared budget, so a stalled LAN name used it all
+        # and the tailnet address behind it was never tried. The fake resolver below never answers.
+        $l = New-Listener
+        $saved = & $script:M { $script:SccacheRemoteDnsLookup }
+        try {
+            & $script:M { $script:SccacheRemoteDnsLookup = { param($h) [System.Threading.Tasks.TaskCompletionSource[System.Net.IPAddress[]]]::new().Task } }
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            $r = & $script:M { param($p) Test-SccacheRemoteEndpoint -TimeoutMs 400 -Endpoint @(
+                    [pscustomobject]@{ Host = 'lan-store.example.invalid'; Port = 6390 }, [pscustomobject]@{ Host = '127.0.0.1'; Port = $p }) } $l.LocalEndpoint.Port
+            $sw.Stop()
+            $r.Port | Should -Be $l.LocalEndpoint.Port
+            $sw.ElapsedMilliseconds | Should -BeLessThan 1500
+        } finally {
+            & $script:M { param($s) $script:SccacheRemoteDnsLookup = $s } $saved
+            $l.Stop()
+        }
+    }
+    It 'skips a candidate it cannot connect to at all and probes the rest' {
+        # ConnectAsync throws synchronously for an out-of-range port; that used to abort the whole probe.
+        $l = New-Listener
+        try {
+            $r = & $script:M { param($p) Test-SccacheRemoteEndpoint -TimeoutMs 2000 -Endpoint @(
+                    [pscustomobject]@{ Host = '127.0.0.1'; Port = 70000 }, [pscustomobject]@{ Host = '127.0.0.1'; Port = $p }) } $l.LocalEndpoint.Port
+            $r.Port | Should -Be $l.LocalEndpoint.Port
+        } finally { $l.Stop() }
     }
 }
 
@@ -306,6 +333,59 @@ Describe 'Set-SccacheRemoteEnv' {
         $state.Configured | Should -BeFalse
         $env:SCCACHE_CONF | Should -Be (Join-Path $TestDrive 'callers.toml')
     }
+    It 'keeps the server stamp when one build skips the remote level for a caller SCCACHE_CONF' {
+        # Review finding (PR #34): the skipped build deleted the stamp, so the shared server stopped noticing
+        # later credential changes.
+        $null = & $script:M { Set-SccacheRemoteEnv }
+        & $script:M { Save-SccacheRemoteStamp -State $script:SccacheRemoteState -Port 43125 }
+        $env:SCCACHE_CONF = Join-Path $TestDrive 'callers.toml'
+        $state = & $script:M { Set-SccacheRemoteEnv -WarningAction SilentlyContinue }
+        $state.Skipped | Should -BeTrue
+        & $script:M { param($s) Save-SccacheRemoteStamp -State $s -Port 43125 -IfAbsent } $state
+        Test-Path -LiteralPath (& $script:M { Get-SccacheRemoteStampPath -Port 43125 }) | Should -BeTrue
+    }
+    It 'keeps one stamp per server port, so a private server cannot hide a change from the shared one' {
+        & $script:M {
+            Save-SccacheRemoteStamp -State (New-SccacheRemoteState -Configured $true -DesiredLevels 2 -ConfHash 'old') -Port 43123
+            Save-SccacheRemoteStamp -State (New-SccacheRemoteState -Configured $true -DesiredLevels 2 -ConfHash 'new') -Port 43200
+        }
+        $now = & $script:M { New-SccacheRemoteState -Configured $true -DesiredLevels 2 -ConfHash 'new' }
+        & $script:M { param($s) Test-SccacheRemoteRestartNeeded -State $s -RunningLevels 2 -Port 43123 } $now | Should -BeTrue
+        & $script:M { param($s) Test-SccacheRemoteRestartNeeded -State $s -RunningLevels 2 -Port 43200 } $now | Should -BeFalse
+    }
+    It 'turns the remote level off while an sccache backend variable is set, naming it but not its value' {
+        # sccache merges backend variables over its config file: a leftover SCCACHE_REDIS_ENDPOINT would point the
+        # store level at another Redis (held-pr-sccache finding, 2026-12-11).
+        $first = & $script:M { Set-SccacheRemoteEnv }
+        $first.Configured | Should -BeTrue   # positive control: the same fixture is configured without the variable
+        & $script:M { Save-SccacheRemoteStamp -State $script:SccacheRemoteState -Port 43124 }
+        $env:SCCACHE_REDIS_ENDPOINT = 'redis://198.51.100.7:6379'
+        try {
+            $out = & $script:M { Set-SccacheRemoteEnv } 3>&1
+            $state = @($out | Where-Object { $_ -isnot [System.Management.Automation.WarningRecord] })[-1]
+            $warning = (@($out | Where-Object { $_ -is [System.Management.Automation.WarningRecord] }) | ForEach-Object Message) -join ' '
+            $state.Configured | Should -BeFalse
+            $state.RollbackPort | Should -Be 43124
+            $env:SCCACHE_CONF | Should -BeNullOrEmpty
+            $warning | Should -Match 'SCCACHE_REDIS_ENDPOINT'
+            $warning | Should -Not -Match '198\.51\.100\.7'
+            Get-Content -LiteralPath (& $script:M { Get-SccacheRemoteGeneratedConfPath }) -Raw | Should -Not -Match ([regex]::Escape($script:Secret))
+        } finally {
+            Remove-Item Env:SCCACHE_REDIS_ENDPOINT -ErrorAction SilentlyContinue
+        }
+    }
+    It 'recognises each backend family by name and ignores unrelated sccache settings' {
+        $names = 'SCCACHE_BUCKET', 'SCCACHE_GCS_BUCKET', 'SCCACHE_GHA_ENABLED', 'SCCACHE_MEMCACHED', 'SCCACHE_MULTILEVEL_CHAIN', 'SCCACHE_WEBDAV_ENDPOINT'
+        $savedDirect = $env:SCCACHE_DIRECT
+        try {
+            foreach ($n in $names) { [Environment]::SetEnvironmentVariable($n, 'x') }
+            $env:SCCACHE_DIRECT = 'true'
+            & $script:M { Get-SccacheBackendEnvName } | Should -Be ($names | Sort-Object)
+        } finally {
+            foreach ($n in $names) { [Environment]::SetEnvironmentVariable($n, [NullString]::Value) }
+            $env:SCCACHE_DIRECT = $savedDirect
+        }
+    }
     It 'on rollback strips the password from disk, drops SCCACHE_CONF and asks for a restart of a two-level server' {
         $null = & $script:M { Set-SccacheRemoteEnv }
         & $script:M { Save-SccacheRemoteStamp -State $script:SccacheRemoteState -Port 43123 }
@@ -325,6 +405,51 @@ Describe 'Set-SccacheRemoteEnv' {
         $state.Configured | Should -BeFalse
         $state.RollbackPort | Should -BeNullOrEmpty
         @(Get-ChildItem -LiteralPath $env:CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR -Force) | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Remote-level hardening (review findings, PR #34)' {
+    BeforeEach { Reset-RemoteFixtureState }
+
+    It 'escapes control characters in TOML strings so a value cannot add a key' {
+        $out = & $script:M { Format-SccacheRemoteTomlString "pw`"`nrw_mode = `"READ_WRITE`"`t\`u{1}" }
+        $out | Should -Be '"pw\"\nrw_mode = \"READ_WRITE\"\t\\\u0001"'
+        $out | Should -Not -Match "[`r`n]"
+    }
+    It 'turns the remote level off for an empty password file instead of failing the build' {
+        New-RemoteFixtureConfig -Endpoints '127.0.0.1:6390'
+        $secretPath = Join-Path $env:CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR '..\fixture.secret'
+        [System.IO.File]::WriteAllText($secretPath, "  `n")
+        $out = & $script:M { Get-SccacheRemoteConfig } 3>&1
+        @($out | Where-Object { $_ -isnot [System.Management.Automation.WarningRecord] }) | Should -BeNullOrEmpty
+        (@($out | Where-Object { $_ -is [System.Management.Automation.WarningRecord] }) | ForEach-Object Message) -join ' ' | Should -Match 'empty'
+    }
+    It 'tightens the ACL of an existing state file even when its content is unchanged' -Skip:(-not $IsWindows) {
+        $path = Join-Path $env:CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR 'acl-probe.txt'
+        & $script:M { param($p) $null = Write-SccacheRemoteStateFile -Path $p -Text 'same' } $path
+        $acl = Get-Acl -LiteralPath $path
+        $everyone = [System.Security.Principal.SecurityIdentifier]::new('S-1-1-0')
+        $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($everyone, [System.Security.AccessControl.FileSystemRights]::Read, [System.Security.AccessControl.AccessControlType]::Allow))
+        Set-Acl -LiteralPath $path -AclObject $acl
+        # Positive control: the widened entry is really there before the second write.
+        @((Get-Acl -LiteralPath $path).Access | Where-Object { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -eq 'S-1-1-0' }).Count | Should -Be 1
+        & $script:M { param($p) Write-SccacheRemoteStateFile -Path $p -Text 'same' } $path | Should -BeFalse
+        @((Get-Acl -LiteralPath $path).Access | Where-Object { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -eq 'S-1-1-0' }).Count | Should -Be 0
+    }
+    It 'reports the port a wrapped build uses, not sccache''s own default' {
+        $savedPort = $env:SCCACHE_SERVER_PORT
+        try {
+            Remove-Item Env:SCCACHE_SERVER_PORT -ErrorAction SilentlyContinue
+            $root = Join-Path $TestDrive 'cache-root'
+            $script:StatusRoot = $root
+            New-Item -ItemType Directory -Path (Join-Path $root 'sccache') -Force | Out-Null
+            Mock Resolve-CacheRoot -ModuleName CargoTools { $script:StatusRoot }
+            & $script:M { Get-SccacheRemoteStatusPort } | Should -Be 4293
+            [System.IO.File]::WriteAllText((Join-Path $root 'sccache\resolved-port.txt'), '43999')
+            & $script:M { Get-SccacheRemoteStatusPort } | Should -Be 43999
+            $env:SCCACHE_SERVER_PORT = '43777'
+            & $script:M { Get-SccacheRemoteStatusPort } | Should -Be 43777
+        } finally { Set-SccacheTestEnv 'SCCACHE_SERVER_PORT' $savedPort }
     }
 }
 
@@ -348,25 +473,34 @@ Describe 'Start-SccacheServer applies the remote state' {
         $script:SavedDisable = $env:SCCACHE_DISABLE
         $env:SCCACHE_SERVER_PORT = '43123'
         $env:SCCACHE_DISABLE = '0'
-        $script:Fake = @{ Listening = $true; Levels = 1; Started = 0; Stopped = 0 }
+        $script:Fake = @{ Listening = $true; Levels = 1; Started = 0; Stopped = 0; Linger = 0; LingerAfterStop = 0; FailStarts = 0 }
         Mock Stop-Process -ModuleName CargoTools { throw 'Shared process kill attempted' }
-        Mock Test-SccacheEndpointListening -ModuleName CargoTools { $script:Fake.Listening }
+        # Linger: the old server keeps its socket for a few checks after --stop-server returns.
+        Mock Test-SccacheEndpointListening -ModuleName CargoTools {
+            if ($script:Fake.Linger -gt 0) { $script:Fake.Linger--; return $true }
+            $script:Fake.Listening
+        }
         Mock Invoke-SccacheControl -ModuleName CargoTools {
             $loc = if ($script:Fake.Levels -gt 1) { "Multi-level ($($script:Fake.Levels) levels)" } else { 'Local disk: "D"' }
             [pscustomobject]@{ ExitCode = 0; Output = "Cache location                  $loc"; Error = '' }
         } -ParameterFilter { $Command -eq '--show-stats' }
         Mock Invoke-SccacheControl -ModuleName CargoTools {
-            $script:Fake.Started++; $script:Fake.Listening = $true; $script:Fake.Levels = $script:Fake.NextLevels
+            $script:Fake.Started++
+            if ($script:Fake.FailStarts -gt 0) {
+                $script:Fake.FailStarts--
+                return [pscustomobject]@{ ExitCode = 2; Output = ''; Error = 'fixture: store refused the server' }
+            }
+            $script:Fake.Listening = $true; $script:Fake.Levels = $script:Fake.NextLevels
             [pscustomobject]@{ ExitCode = 0; Output = ''; Error = '' }
         } -ParameterFilter { $Command -eq '--start-server' }
-        Mock Stop-SccacheServer -ModuleName CargoTools { $script:Fake.Stopped++; $script:Fake.Listening = $false }
+        Mock Stop-SccacheServer -ModuleName CargoTools { $script:Fake.Stopped++; $script:Fake.Listening = $false; $script:Fake.Linger = $script:Fake.LingerAfterStop }
         function script:Set-RemoteState { param($State) & $script:M { param($s) $script:SccacheRemoteState = $s } $State }
         $script:WantTwo = & $script:M { New-SccacheRemoteState -Configured $true -DesiredLevels 2 -ConfPath 'x' -ConfHash 'h2' }
     }
     AfterEach {
-        [Environment]::SetEnvironmentVariable('SCCACHE_SERVER_PORT', $script:SavedPort)
-        [Environment]::SetEnvironmentVariable('SCCACHE_DISABLE', $script:SavedDisable)
-        [Environment]::SetEnvironmentVariable('CARGOTOOLS_SCCACHE_REMOTE_RESTART', $null)
+        Set-SccacheTestEnv 'SCCACHE_SERVER_PORT' $script:SavedPort
+        Set-SccacheTestEnv 'SCCACHE_DISABLE' $script:SavedDisable
+        [Environment]::SetEnvironmentVariable('CARGOTOOLS_SCCACHE_REMOTE_RESTART', [NullString]::Value)
         Should -Invoke Stop-Process -ModuleName CargoTools -Times 0 -Exactly
     }
 
@@ -376,19 +510,46 @@ Describe 'Start-SccacheServer applies the remote state' {
         Start-SccacheServer | Should -BeTrue
         $script:Fake.Stopped | Should -Be 1
         $script:Fake.Started | Should -Be 1
-        $stamp = Get-Content -LiteralPath (& $script:M { Get-SccacheRemoteStampPath }) -Raw | ConvertFrom-Json
+        $stamp = Get-Content -LiteralPath (& $script:M { Get-SccacheRemoteStampPath -Port 43123 }) -Raw | ConvertFrom-Json
         $stamp.port | Should -Be 43123
         $stamp.levels | Should -Be 2
         # Positive control for "no restart": the second build sees a matching server and leaves it alone.
         Start-SccacheServer | Should -BeTrue
         $script:Fake.Stopped | Should -Be 1
     }
+    It 'waits for the stopped server to close its port before starting the new one' {
+        # Review finding (PR #34): the port was checked once, right after --stop-server, so a socket still
+        # closing skipped the start and the build ran against a dying server.
+        Set-RemoteState $script:WantTwo
+        $script:Fake.NextLevels = 2
+        $script:Fake.LingerAfterStop = 3
+        Start-SccacheServer | Should -BeTrue
+        $script:Fake.Started | Should -Be 1
+        $script:Fake.Levels | Should -Be 2
+    }
+    It 'starts a disk-only server when the two-level start fails, instead of leaving no server' {
+        $conf = Join-Path $env:CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR 'sccache-remote.conf'
+        Set-RemoteState (& $script:M { param($c) New-SccacheRemoteState -Configured $true -DesiredLevels 2 -ConfPath $c -ConfHash 'h2' } $conf)
+        $savedDir = $env:SCCACHE_DIR
+        try {
+            $env:SCCACHE_DIR = Join-Path $TestDrive 'disk'
+            $script:Fake.NextLevels = 1
+            $script:Fake.FailStarts = 1
+            Start-SccacheServer -WarningAction SilentlyContinue | Should -BeTrue
+            $script:Fake.Started | Should -Be 2
+            $text = Get-Content -LiteralPath $conf -Raw
+            $text | Should -Match 'chain = \["disk"\]'
+            $text | Should -Not -Match 'cache\.redis'
+            # No stamp: the next build must still see a level mismatch and retry the store.
+            Test-Path -LiteralPath (& $script:M { Get-SccacheRemoteStampPath -Port 43123 }) | Should -BeFalse
+        } finally { Set-SccacheTestEnv 'SCCACHE_DIR' $savedDir }
+    }
     It 'does not restart a matching server, and stamps it if no stamp exists' {
         Set-RemoteState $script:WantTwo
         $script:Fake.Levels = 2
         Start-SccacheServer | Should -BeTrue
         $script:Fake.Stopped | Should -Be 0
-        Test-Path -LiteralPath (& $script:M { Get-SccacheRemoteStampPath }) | Should -BeTrue
+        Test-Path -LiteralPath (& $script:M { Get-SccacheRemoteStampPath -Port 43123 }) | Should -BeTrue
     }
     It 'restarts when the endpoint or credentials changed under the same level count' {
         Set-RemoteState $script:WantTwo
@@ -415,7 +576,7 @@ Describe 'Start-SccacheServer applies the remote state' {
         $script:Fake.Levels = 2; $script:Fake.NextLevels = 1
         Start-SccacheServer | Should -BeTrue
         $script:Fake.Stopped | Should -Be 1
-        Test-Path -LiteralPath (& $script:M { Get-SccacheRemoteStampPath }) | Should -BeFalse
+        Test-Path -LiteralPath (& $script:M { Get-SccacheRemoteStampPath -Port 43123 }) | Should -BeFalse
     }
     It 'leaves the server alone on an unconfigured host' {
         Set-RemoteState (& $script:M { New-SccacheRemoteState -Configured $false })
@@ -440,9 +601,9 @@ Describe 'Initialize-CargoEnv wiring' {
         Mock Resolve-Sccache -ModuleName CargoTools { 'C:\fixture\sccache.exe' }
     }
     AfterEach {
-        [Environment]::SetEnvironmentVariable('SCCACHE_IGNORE_SERVER_IO_ERROR', $script:SavedIgnore)
-        [Environment]::SetEnvironmentVariable('SCCACHE_DIR', $script:SavedDir)
-        [Environment]::SetEnvironmentVariable('SCCACHE_DISABLE', $script:SavedDisableWiring)
+        Set-SccacheTestEnv 'SCCACHE_IGNORE_SERVER_IO_ERROR' $script:SavedIgnore
+        Set-SccacheTestEnv 'SCCACHE_DIR' $script:SavedDir
+        Set-SccacheTestEnv 'SCCACHE_DISABLE' $script:SavedDisableWiring
     }
 
     It 'applies the host config: SCCACHE_CONF and the IO-error fallback are set' {
@@ -508,7 +669,7 @@ Describe 'Fleet store positive control' -Tag 'Integration', 'RemoteStore' {
                     $env:CARGOTOOLS_SCCACHE_REMOTE_CONFIG = $ConfigPath
                     $env:CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR = Join-Path $script:ItRoot "$Name-state"
                     $env:CARGO_TARGET_DIR = Join-Path $script:ItRoot "$Name-target"
-                    foreach ($n in 'SCCACHE_CONF', 'SCCACHE_BASEDIRS') { [Environment]::SetEnvironmentVariable($n, $null) }
+                    foreach ($n in 'SCCACHE_CONF', 'SCCACHE_BASEDIRS') { [Environment]::SetEnvironmentVariable($n, [NullString]::Value) }
                     & $script:M { $script:SccacheRemoteState = $null; $script:SccacheRemoteBasedirs = $null }
                     Push-Location $script:ItWorkspace
                     try {
@@ -531,7 +692,7 @@ Describe 'Fleet store positive control' -Tag 'Integration', 'RemoteStore' {
                     $requests = if ($stats.Output -match '(?m)^Compile requests executed\s+(\d+)') { [int]$Matches[1] } else { -1 }
                     [pscustomobject]@{ Levels = (& $script:M { param($t) Get-SccacheCacheLevelCount -StatsText $t } $stats.Output); Hits = $hits; Requests = $requests }
                 } finally {
-                    foreach ($e in $saved.GetEnumerator()) { [Environment]::SetEnvironmentVariable($e.Key, $e.Value) }
+                    foreach ($e in $saved.GetEnumerator()) { Set-SccacheTestEnv $e.Key $e.Value }
                 }
             }
         }

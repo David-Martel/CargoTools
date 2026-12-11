@@ -22,7 +22,17 @@
       * Scheduled task <ServiceName>-bind-check (SYSTEM, at startup and every 15 minutes). Redis binds only
         addresses that exist when it starts, and Tailscale can come up after the service, so the task
         re-renders the bind line from the current interface addresses and restarts only this service when
-        they changed.
+        they changed. It also keeps the store bounded (next item).
+      * A job object (Global\CargoTools-<ServiceName>) around the service's redis-server process: a commit limit
+        for the process and its save fork together (-JobMemoryLimitGB, default 36) and a priority class
+        (-PriorityClass, default BelowNormal), so a runaway store cannot starve the host's other work. A
+        service cannot set its own job, so this script applies it after start and the task re-applies it
+        after any restart (at most 15 minutes later when the service restarted itself after a failure).
+
+    Sizing: -MaxMemory (default 16gb) caps cached data; -SaveSeconds (default 21600) sets the snapshot
+    interval. A snapshot forks and copies the dataset, so the job limit must be at least 2 x maxmemory + 2 GB;
+    the script refuses a tighter pair. The Redis for Windows service wrapper cannot save on stop, so a stop or
+    reboot loses what was written since the last snapshot (docs/remote-sccache.md, "Persistence").
 
     Passwords never reach this host. -AclHashFile names a JSON file with the SHA-256 hex digests of the
     read-write and read-only tokens ({"rw":"<hex>","ro":"<hex>"}); users.acl stores only those digests.
@@ -61,15 +71,33 @@ param(
     [ValidateRange(1024, 65535)]
     [int]$Port = 6390,
 
+    # Redis's own cap on cached data. A save forks and the fork copies the dataset, so peak commit is about
+    # twice this; keep it under half of -JobMemoryLimitGB.
     [Parameter(ParameterSetName = 'Install')]
     [ValidatePattern('^\d+(mb|gb)$')]
-    [string]$MaxMemory = '24gb',
+    [string]$MaxMemory = '16gb',
+
+    # Snapshot interval when anything changed. Each snapshot forks (peak commit about 2x the data).
+    [Parameter(ParameterSetName = 'Install')]
+    [ValidateRange(300, 604800)]
+    [int]$SaveSeconds = 21600,
+
+    # Commit limit for the store process and its save fork together (Windows job object). 0 turns it off.
+    [Parameter(ParameterSetName = 'Install')]
+    [ValidateRange(0, 1024)]
+    [int]$JobMemoryLimitGB = 36,
+
+    [Parameter(ParameterSetName = 'Install')]
+    [ValidateSet('Normal', 'BelowNormal', 'Idle')]
+    [string]$PriorityClass = 'BelowNormal',
 
     [string]$RedisHome = 'C:\Program Files\Redis',
 
     [Parameter(ParameterSetName = 'Install')]
     [switch]$AllowSystemDrive,
 
+    # Goes into paths, sc.exe arguments, a WMI filter and the job name, so it is kept to a plain identifier.
+    [ValidatePattern('^[A-Za-z0-9_-]+$')]
     [string]$ServiceName = 'sccache-redis',
 
     [Parameter(Mandatory, ParameterSetName = 'Uninstall')]
@@ -85,6 +113,7 @@ Set-StrictMode -Version Latest
 $firewallRuleName = "$ServiceName $Port fleet"
 $taskName = "$ServiceName-bind-check"
 $serviceAccount = "NT SERVICE\$ServiceName"
+$jobName = "Global\CargoTools-$ServiceName"
 
 function Assert-Elevated {
     $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
@@ -93,76 +122,22 @@ function Assert-Elevated {
     }
 }
 
-function ConvertTo-RedisPath([string]$Path) {
-    # Redis for Windows is an MSYS2 build: it treats 'R:\x' and 'R:/x' as relative paths (measured: "can't
-    # open config file '/Users/david/R:/...'"), and only the /cygdrive/<drive>/ form resolves.
-    if ($Path -match '^(?<drive>[A-Za-z]):[\\/](?<rest>.*)$') {
-        return '/cygdrive/' + $Matches['drive'].ToLowerInvariant() + '/' + $Matches['rest'].Replace('\', '/')
-    }
-    return $Path.Replace('\', '/')
-}
+# Config and ACL text, and the job-object bound, live in a helper the bind watchdog also loads.
+. (Join-Path $PSScriptRoot 'SccacheRemoteStoreLib.ps1')
 
 function Get-BindAddresses {
     param([string[]]$Alias)
+    # Only Preferred addresses can be bound; a tentative or deprecated one would make the watchdog restart
+    # the service on every run.
     @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-        Where-Object { $_.InterfaceAlias -in $Alias -and $_.IPAddress -notlike '169.254.*' } |
+        Where-Object { $_.InterfaceAlias -in $Alias -and $_.IPAddress -notlike '169.254.*' -and "$($_.AddressState)" -eq 'Preferred' } |
         Sort-Object IPAddress | ForEach-Object { $_.IPAddress })
 }
 
 function Set-RestrictedAcl {
-    # Replaces the folder's ACL: inheritance off; SYSTEM and Administrators full; the service account gets
-    # $ServiceRights. Uses SIDs so the result does not depend on the display language.
-    param([string]$Path, [string]$ServiceRights)
-    $grants = @('*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', "${serviceAccount}:(OI)(CI)$ServiceRights")
-    & icacls.exe $Path /inheritance:r /grant:r @grants /Q | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "icacls failed on $Path (exit $LASTEXITCODE)" }
-}
-
-function Get-ConfText {
-    param([string[]]$Addresses, [string]$OpsDir, [string]$StoreDir)
-    # '-' marks a bind address as optional so a missing interface does not stop the service; the bind-check
-    # task restarts the service once that address exists.
-    $bind = (@('127.0.0.1') + @($Addresses | ForEach-Object { "-$_" })) -join ' '
-    @"
-# Generated by CargoTools tools/Install-SccacheRemoteStore.ps1. Edit the script, not this file.
-port $Port
-bind $bind
-protected-mode yes
-dir "$(ConvertTo-RedisPath $StoreDir)"
-dbfilename sccache.rdb
-logfile "$(ConvertTo-RedisPath (Join-Path $StoreDir 'redis.log'))"
-loglevel notice
-aclfile "$(ConvertTo-RedisPath (Join-Path $OpsDir 'users.acl'))"
-# sccache entries are already zstd-compressed; compressing the snapshot only costs CPU.
-rdbcompression no
-rdbchecksum yes
-# One snapshot an hour when anything changed. A snapshot forks; on this build the fork copies the dataset,
-# so peak memory is about twice maxmemory for the length of the save (48 s for 11 GB, measured).
-save 3600 1
-stop-writes-on-bgsave-error no
-appendonly no
-maxmemory $MaxMemory
-maxmemory-policy allkeys-lru
-maxmemory-samples 10
-lazyfree-lazy-eviction yes
-lazyfree-lazy-expire yes
-timeout 300
-tcp-keepalive 60
-maxclients 512
-"@
-}
-
-function Get-AclText {
-    param([string]$RwHash, [string]$RoHash)
-    # Commands come from what sccache's Redis backend sends (observed with ACL LOG during rollout);
-    # +@connection is avoided because it includes CLIENT KILL.
-    $session = '+auth +hello +ping +echo +select +reset +quit +client|setinfo +client|setname +client|getname +client|id'
-    $read = '+get +getrange +strlen +exists +ttl +pttl +type +info +dbsize'
-    @"
-user default off
-user sccache-rw on #$RwHash ~sccache* resetchannels -@all $session $read +set +setex +psetex +expire +pexpire
-user sccache-ro on #$RoHash ~sccache* resetchannels -@all $session $read
-"@
+    param([string]$Path, [System.Security.AccessControl.FileSystemRights]$ServiceRights)
+    $serviceSid = ([System.Security.Principal.NTAccount]$serviceAccount).Translate([System.Security.Principal.SecurityIdentifier])
+    Set-SccacheStoreDirectoryAcl -Path $Path -ServiceSid $serviceSid.Value -ServiceRights $ServiceRights
 }
 
 if ($Uninstall) {
@@ -200,9 +175,16 @@ if (-not $AllowSystemDrive -and $DataDir.StartsWith($env:SystemDrive, [StringCom
 }
 $hashes = Get-Content -LiteralPath $AclHashFile -Raw | ConvertFrom-Json
 foreach ($name in 'rw', 'ro') {
-    if ($hashes.$name -notmatch '^[0-9a-f]{64}$') { throw "AclHashFile field '$name' must be a lowercase SHA-256 hex digest." }
+    if ($hashes.$name -cnotmatch '^[0-9a-f]{64}$') { throw "AclHashFile field '$name' must be a lowercase SHA-256 hex digest." }
 }
 if ($hashes.rw -eq $hashes.ro) { throw 'The read-write and read-only tokens must differ.' }
+
+# A save forks and the fork copies the dataset, so the job must hold about twice maxmemory plus Redis's own
+# overhead. A tighter limit fails every save, and an allocation failure in the parent stops Redis.
+$maxMemoryBytes = ConvertTo-RedisMemoryBytes $MaxMemory
+if ($JobMemoryLimitGB -gt 0 -and ([int64]$JobMemoryLimitGB * 1GB) -lt (2 * $maxMemoryBytes + 2GB)) {
+    throw "-JobMemoryLimitGB $JobMemoryLimitGB is below 2 x maxmemory ($MaxMemory) + 2 GB; raise it or lower -MaxMemory."
+}
 
 $opsDir = Join-Path $DataDir 'ops'
 $storeDir = Join-Path $DataDir 'data'
@@ -227,33 +209,49 @@ if ($PSCmdlet.ShouldProcess($DataDir, 'Create ops and data folders')) {
     foreach ($d in $DataDir, $opsDir, $storeDir) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
 }
 
+function Invoke-Sc {
+    & sc.exe @args | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "sc.exe $($args[0]) $ServiceName failed (exit $LASTEXITCODE)" }
+}
+
 $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
 $binPath = "`"$redisService`" -c `"$confPath`""
-if ($svc -and $PSCmdlet.ShouldProcess($ServiceName, 'Reconcile service binary path')) {
-    & sc.exe config $ServiceName binPath= $binPath | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "sc.exe config failed (exit $LASTEXITCODE)" }
-}
 if (-not $svc -and $PSCmdlet.ShouldProcess($ServiceName, 'Create service')) {
-    & sc.exe create $ServiceName binPath= $binPath start= delayed-auto obj= $serviceAccount DisplayName= 'sccache remote store (Redis)' | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "sc.exe create failed (exit $LASTEXITCODE)" }
-    & sc.exe description $ServiceName 'Shared sccache store for fleet Rust builds. Managed by CargoTools tools/Install-SccacheRemoteStore.ps1.' | Out-Null
-    & sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/30000/restart/120000 | Out-Null
-    & sc.exe sidtype $ServiceName unrestricted | Out-Null
-    if (Get-Service -Name 'Tailscale' -ErrorAction SilentlyContinue) {
-        & sc.exe config $ServiceName depend= Tcpip/Tailscale | Out-Null
-    }
+    Invoke-Sc create $ServiceName binPath= $binPath start= delayed-auto obj= $serviceAccount DisplayName= 'sccache remote store (Redis)'
+}
+# Every setting is applied on each run, so a service that exists already (an older install, or one edited by
+# hand to run as LocalSystem) is brought back to this definition.
+if ($PSCmdlet.ShouldProcess($ServiceName, 'Reconcile service definition')) {
+    Invoke-Sc config $ServiceName binPath= $binPath start= delayed-auto obj= $serviceAccount
+    Invoke-Sc description $ServiceName 'Shared sccache store for fleet Rust builds. Managed by CargoTools tools/Install-SccacheRemoteStore.ps1.'
+    Invoke-Sc failure $ServiceName reset= 86400 actions= restart/5000/restart/30000/restart/120000
+    Invoke-Sc sidtype $ServiceName unrestricted
+    $depend = if (Get-Service -Name 'Tailscale' -ErrorAction SilentlyContinue) { 'Tcpip/Tailscale' } else { 'Tcpip' }
+    Invoke-Sc config $ServiceName depend= $depend
 }
 
 if ($PSCmdlet.ShouldProcess($opsDir, 'Write configuration and restrict ACLs')) {
+    # Restrict first, so the ACL digests and the SYSTEM-run scripts are never written under a wider ACL.
+    Set-RestrictedAcl -Path $DataDir -ServiceRights 'ReadAndExecute'
+    Set-RestrictedAcl -Path $opsDir -ServiceRights 'ReadAndExecute'
+    Set-RestrictedAcl -Path $storeDir -ServiceRights 'Modify'
     $utf8 = New-Object System.Text.UTF8Encoding $false
-    [IO.File]::WriteAllText($confPath, (Get-ConfText -Addresses $addresses -OpsDir $opsDir -StoreDir $storeDir), $utf8)
-    [IO.File]::WriteAllText((Join-Path $opsDir 'users.acl'), (Get-AclText -RwHash $hashes.rw -RoHash $hashes.ro), $utf8)
-    $bindState = [ordered]@{ InterfaceAlias = $BindInterfaceAlias; Port = $Port; ServiceName = $ServiceName; ConfPath = $confPath }
+    $confText = Get-SccacheStoreConfText -Port $Port -Addresses $addresses -OpsDir $opsDir -StoreDir $storeDir `
+        -MaxMemory $MaxMemory -SaveSeconds $SaveSeconds
+    [IO.File]::WriteAllText($confPath, $confText, $utf8)
+    [IO.File]::WriteAllText((Join-Path $opsDir 'users.acl'), (Get-SccacheStoreAclText -RwHash $hashes.rw -RoHash $hashes.ro), $utf8)
+    # bind.json is the watchdog's local config: interfaces to bind, and the job bound to re-apply.
+    $bindState = [ordered]@{
+        InterfaceAlias = $BindInterfaceAlias; Port = $Port; ServiceName = $ServiceName; ConfPath = $confPath
+        JobName = $jobName; JobMemoryLimitGB = $JobMemoryLimitGB; PriorityClass = $PriorityClass
+    }
     [IO.File]::WriteAllText((Join-Path $opsDir 'bind.json'), ($bindState | ConvertTo-Json), $utf8)
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Test-SccacheRemoteStoreBind.ps1') -Destination $opsDir -Force
-    Set-RestrictedAcl -Path $DataDir -ServiceRights 'RX'
-    Set-RestrictedAcl -Path $opsDir -ServiceRights 'RX'
-    Set-RestrictedAcl -Path $storeDir -ServiceRights 'M'
+    foreach ($file in 'Test-SccacheRemoteStoreBind.ps1', 'SccacheRemoteStoreLib.ps1') {
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $opsDir -Force
+    }
+    # Copy-Item can carry the source file's explicit entries; reset everything in ops to the folder's DACL.
+    & icacls.exe (Join-Path $opsDir '*') /reset /T /C /Q | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls /reset failed below $opsDir (exit $LASTEXITCODE)" }
 }
 
 if ($PSCmdlet.ShouldProcess($firewallRuleName, 'Create or update inbound rule')) {
@@ -277,14 +275,23 @@ if ($PSCmdlet.ShouldProcess($taskName, 'Register bind-check task')) {
 }
 
 if ($PSCmdlet.ShouldProcess($ServiceName, 'Start or restart service')) {
-    $svc = Get-Service -Name $ServiceName
-    if ($svc.Status -eq 'Running') { Restart-Service -Name $ServiceName -Force } else { Start-Service -Name $ServiceName }
+    # Writes since the last snapshot are lost here: the wrapper cannot save on stop (see docs/remote-sccache.md).
+    Restart-SccacheStoreService -Name $ServiceName
     $deadline = [Diagnostics.Stopwatch]::StartNew()
     do {
         Start-Sleep -Milliseconds 500
         $listening = @(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue)
     } while ($listening.Count -eq 0 -and $deadline.Elapsed.TotalSeconds -lt 300)
     if ($listening.Count -eq 0) { throw "$ServiceName is not listening on $Port; see $(Join-Path $storeDir 'redis.log')" }
+    # Bound the new process now rather than at the watchdog's next run.
+    $bound = $null
+    $serverPid = $null
+    if ($JobMemoryLimitGB -gt 0 -or $PriorityClass -ne 'Normal') {
+        $serverPid = Get-SccacheStoreServerProcessId -ServiceName $ServiceName
+        if (-not $serverPid) { throw "Could not find the redis-server process of $ServiceName to bound." }
+        $bound = Set-SccacheStoreProcessBound -ProcessId $serverPid -JobName $jobName `
+            -JobMemoryLimitBytes ([int64]$JobMemoryLimitGB * 1GB) -PriorityClass $PriorityClass
+    }
     [pscustomobject]@{
         Service          = $ServiceName
         Status           = (Get-Service -Name $ServiceName).Status
@@ -292,5 +299,9 @@ if ($PSCmdlet.ShouldProcess($ServiceName, 'Start or restart service')) {
         ListeningCount   = (@($listening.LocalAddress | Sort-Object -Unique)).Count
         AllowedRemoteCount = $remoteList.Count
         DataDir          = $DataDir
+        MaxMemory        = $MaxMemory
+        SaveSeconds      = $SaveSeconds
+        JobMemoryLimitGB = if ($bound) { [math]::Round($bound.JobMemoryLimit / 1GB, 1) } else { 0 }
+        PriorityClass    = if ($serverPid) { (Get-Process -Id $serverPid).PriorityClass } else { $null }
     }
 }

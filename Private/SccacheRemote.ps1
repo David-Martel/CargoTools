@@ -32,6 +32,8 @@ $script:SccacheRemoteBasedirs = $null
 $script:SccacheRemoteProbeTtlSeconds = 20
 # A store that answered before is dropped only after this many consecutive failed probes.
 $script:SccacheRemoteMissesToDrop = 2
+# Name lookup used by the probe; returns a Task[IPAddress[]]. Tests replace it to simulate a stalled resolver.
+$script:SccacheRemoteDnsLookup = { param([string]$HostName) [System.Net.Dns]::GetHostAddressesAsync($HostName) }
 
 function Get-SccacheRemoteConfigPath {
     if ($env:CARGOTOOLS_SCCACHE_REMOTE_CONFIG) { return $env:CARGOTOOLS_SCCACHE_REMOTE_CONFIG }
@@ -45,7 +47,10 @@ function Get-SccacheRemoteStateDir {
 }
 
 function Get-SccacheRemoteGeneratedConfPath { Join-Path (Get-SccacheRemoteStateDir) 'sccache-remote.conf' }
-function Get-SccacheRemoteStampPath { Join-Path (Get-SccacheRemoteStateDir) 'sccache-remote.server.json' }
+# One stamp per server port: a private server (another SCCACHE_SERVER_PORT) must not overwrite the shared
+# server's record, or the shared server stops noticing credential and endpoint changes.
+function Get-SccacheRemoteStampPath([int]$Port) { Join-Path (Get-SccacheRemoteStateDir) "sccache-remote.server.$Port.json" }
+function Get-SccacheRemoteStampFile { @(Get-ChildItem -LiteralPath (Get-SccacheRemoteStateDir) -Filter 'sccache-remote.server.*.json' -File -ErrorAction SilentlyContinue) }
 function Get-SccacheRemoteProbePath { Join-Path (Get-SccacheRemoteStateDir) 'sccache-remote.probe.json' }
 
 function Resolve-SccacheRemoteUserPath {
@@ -109,8 +114,19 @@ function Get-SccacheRemoteConfig {
         return $null
     }
     $passwordFile = Resolve-SccacheRemoteUserPath ([string](Get-SccacheRemoteField $raw 'passwordFile' ''))
-    if (-not $passwordFile -or -not (Test-Path -LiteralPath $passwordFile)) {
+    if (-not $passwordFile -or -not (Test-Path -LiteralPath $passwordFile -PathType Leaf)) {
         Write-Warning "[sccache-remote] Password file named in $Path not found; remote level disabled."
+        return $null
+    }
+    if (-not "$(Get-Content -LiteralPath $passwordFile -Raw)".Trim()) {
+        Write-Warning "[sccache-remote] Password file named in $Path is empty; remote level disabled."
+        return $null
+    }
+    try {
+        $ioTimeout = [int](Get-SccacheRemoteField $raw 'ioTimeoutSecs' 1)
+        $preflight = [int](Get-SccacheRemoteField $raw 'preflightTimeoutMs' 400)
+    } catch {
+        Write-Warning "[sccache-remote] ioTimeoutSecs and preflightTimeoutMs in $Path must be whole numbers; remote level disabled."
         return $null
     }
     [pscustomobject]@{
@@ -121,8 +137,8 @@ function Get-SccacheRemoteConfig {
         PasswordFile       = $passwordFile
         ReadOnly           = [bool](Get-SccacheRemoteField $raw 'readOnly' $false)
         KeyPrefix          = [string](Get-SccacheRemoteField $raw 'keyPrefix' 'sccache')
-        IoTimeoutSecs      = [Math]::Max(1, [int](Get-SccacheRemoteField $raw 'ioTimeoutSecs' 1))
-        PreflightTimeoutMs = [Math]::Max(50, [int](Get-SccacheRemoteField $raw 'preflightTimeoutMs' 400))
+        IoTimeoutSecs      = [Math]::Max(1, $ioTimeout)
+        PreflightTimeoutMs = [Math]::Min(60000, [Math]::Max(50, $preflight))
         VerbatimEnvDeps    = [string](Get-SccacheRemoteField $raw 'verbatimEnvDeps' 'CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH')
     }
 }
@@ -146,19 +162,31 @@ function Test-SccacheRemoteEndpoint {
     )
 
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
-    $candidates = [System.Collections.Generic.List[object]]::new()
-    foreach ($ep in $Endpoint) {
-        $addresses = @()
+    # All name lookups start at once and get at most half the budget, so one stalled name (a LAN name while
+    # off-site) cannot use up the time a later endpoint needs to connect.
+    $lookups = @(foreach ($ep in $Endpoint) {
         $ip = $null
         if ([System.Net.IPAddress]::TryParse($ep.Host, [ref]$ip)) {
-            $addresses = @($ip)
+            [pscustomobject]@{ Endpoint = $ep; Addresses = @($ip); Task = $null }
         } else {
-            try {
-                $lookup = [System.Net.Dns]::GetHostAddressesAsync($ep.Host)
-                if ($lookup.Wait([Math]::Max(1, $TimeoutMs - [int]$clock.ElapsedMilliseconds))) { $addresses = @($lookup.Result) }
-            } catch {
-                Write-Verbose "[sccache-remote] $($ep.Host) did not resolve: $($_.Exception.Message)"
-            }
+            $task = $null
+            try { $task = & $script:SccacheRemoteDnsLookup $ep.Host } catch { Write-Verbose "[sccache-remote] $($ep.Host) did not resolve: $($_.Exception.Message)" }
+            [pscustomobject]@{ Endpoint = $ep; Addresses = @(); Task = $task }
+        }
+    })
+    $dnsTasks = [System.Threading.Tasks.Task[]]@($lookups | Where-Object { $_.Task } | ForEach-Object { $_.Task })
+    if ($dnsTasks.Count -gt 0) {
+        try { $null = [System.Threading.Tasks.Task]::WaitAll($dnsTasks, [Math]::Max(1, [int]($TimeoutMs / 2))) } catch { Write-Verbose '[sccache-remote] a name lookup failed' }
+    }
+    $connectDeadlineMs = [Math]::Max($TimeoutMs, [int]$clock.ElapsedMilliseconds + [int]($TimeoutMs / 2))
+    $candidates = [System.Collections.Generic.List[object]]::new()
+    foreach ($l in $lookups) {
+        $ep = $l.Endpoint
+        $addresses = $l.Addresses
+        if ($l.Task) {
+            if ($l.Task.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion) { $addresses = @($l.Task.Result) }
+            elseif ($l.Task.IsFaulted) { $null = $l.Task.Exception; Write-Verbose "[sccache-remote] $($ep.Host) did not resolve" }
+            else { Write-Verbose "[sccache-remote] $($ep.Host) did not resolve within the probe budget" }
         }
         foreach ($a in $addresses) {
             if ($a.AddressFamily -in [System.Net.Sockets.AddressFamily]::InterNetwork, [System.Net.Sockets.AddressFamily]::InterNetworkV6) {
@@ -176,13 +204,21 @@ function Test-SccacheRemoteEndpoint {
     }
     if ($candidates.Count -eq 0) { return $null }
 
-    $probes = @(foreach ($c in $candidates) {
-        $client = New-Object System.Net.Sockets.TcpClient ($c.Address.AddressFamily)
-        [pscustomobject]@{ Candidate = $c; Client = $client; Task = $client.ConnectAsync($c.Address, $c.Port) }
-    })
+    $probes = [System.Collections.Generic.List[object]]::new()
     $winner = $null
     try {
-        while ($true) {
+        foreach ($c in $candidates) {
+            # A candidate whose socket cannot be made (an IPv6 address on an IPv4-only host) is skipped, not fatal.
+            $client = $null
+            try {
+                $client = New-Object System.Net.Sockets.TcpClient ($c.Address.AddressFamily)
+                $probes.Add([pscustomobject]@{ Candidate = $c; Client = $client; Task = $client.ConnectAsync($c.Address, $c.Port) })
+            } catch {
+                if ($client) { $client.Dispose() }
+                Write-Verbose "[sccache-remote] cannot probe $($c.Address): $($_.Exception.Message)"
+            }
+        }
+        while ($probes.Count -gt 0) {
             # Settled once some probe succeeded and every probe ahead of it in preference order has finished;
             # a slow or black-holed later address need not be waited for.
             $settled = $false
@@ -194,7 +230,7 @@ function Test-SccacheRemoteEndpoint {
             }
             if ($settled) { break }
             $pending = [System.Threading.Tasks.Task[]]@($probes | Where-Object { -not $_.Task.IsCompleted } | ForEach-Object { $_.Task })
-            $remaining = $TimeoutMs - [int]$clock.ElapsedMilliseconds
+            $remaining = $connectDeadlineMs - [int]$clock.ElapsedMilliseconds
             if ($pending.Count -eq 0 -or $remaining -le 0) { break }
             $null = [System.Threading.Tasks.Task]::WaitAny($pending, $remaining)
         }
@@ -270,8 +306,22 @@ function Resolve-SccacheRemoteEndpoint {
 
 function Format-SccacheRemoteTomlString {
     param([AllowEmptyString()][string]$Value)
-    # TOML basic string: escape backslash and quote; control characters are not expected here.
-    return '"' + $Value.Replace('\', '\\').Replace('"', '\"') + '"'
+    # TOML basic string: backslash, quote and every control character escaped, so a value (a password with a
+    # stray newline) can never end the string early or add a key.
+    $sb = [System.Text.StringBuilder]::new('"')
+    foreach ($ch in $Value.ToCharArray()) {
+        switch ($ch) {
+            '\' { $null = $sb.Append('\\') }
+            '"' { $null = $sb.Append('\"') }
+            "`n" { $null = $sb.Append('\n') }
+            "`r" { $null = $sb.Append('\r') }
+            "`t" { $null = $sb.Append('\t') }
+            default {
+                if ([int]$ch -lt 0x20 -or [int]$ch -eq 0x7F) { $null = $sb.AppendFormat('\u{0:X4}', [int]$ch) } else { $null = $sb.Append($ch) }
+            }
+        }
+    }
+    return $sb.Append('"').ToString()
 }
 
 function ConvertTo-SccacheSizeBytes {
@@ -345,6 +395,18 @@ function Set-SccacheRemoteFileAcl {
     }
 }
 
+function Read-SccacheRemoteSharedText {
+    # Reads while letting another build replace the file: ReadAllText opens without FileShare.Delete, so a
+    # concurrent rename over it failed with a sharing violation and that build lost its remote level.
+    param([Parameter(Mandatory)][string]$Path)
+    $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
+    $stream = [System.IO.FileStream]::new($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $share)
+    try {
+        $reader = [System.IO.StreamReader]::new($stream, (New-Object System.Text.UTF8Encoding $false))
+        try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+    } finally { $stream.Dispose() }
+}
+
 function Write-SccacheRemoteStateFile {
     <#
     .SYNOPSIS
@@ -356,17 +418,38 @@ function Write-SccacheRemoteStateFile {
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][AllowEmptyString()][string]$Text)
     $dir = Split-Path -Parent $Path
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-    if ((Test-Path -LiteralPath $Path) -and ([System.IO.File]::ReadAllText($Path) -ceq $Text)) { return $false }
+    if ((Test-Path -LiteralPath $Path) -and ((Read-SccacheRemoteSharedText -Path $Path) -ceq $Text)) {
+        # Same content, but the file may have been restored or pre-created with a wider ACL: tighten it anyway.
+        Set-SccacheRemoteFileAcl -Path $Path
+        return $false
+    }
     $tmp = Join-Path $dir ('.' + [System.IO.Path]::GetFileName($Path) + '.' + [guid]::NewGuid().ToString('N') + '.tmp')
     try {
         [System.IO.File]::WriteAllText($tmp, '')
         Set-SccacheRemoteFileAcl -Path $tmp
         [System.IO.File]::WriteAllText($tmp, $Text, (New-Object System.Text.UTF8Encoding $false))
-        Move-Item -LiteralPath $tmp -Destination $Path -Force
+        # One rename that replaces the target. Move-Item -Force on Windows PowerShell 5.1 deletes the target
+        # first, so a server starting in between would find no config.
+        if ([System.IO.File].GetMethod('Move', [type[]]@([string], [string], [bool]))) {
+            [System.IO.File]::Move($tmp, $Path, $true)
+        } elseif (Test-Path -LiteralPath $Path) {
+            [System.IO.File]::Replace($tmp, $Path, $null)
+        } else {
+            [System.IO.File]::Move($tmp, $Path)
+        }
     } finally {
         if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
     }
     return $true
+}
+
+function Write-SccacheRemoteDiskOnlyConf {
+    # The generated config with the local disk level only and no credential (rollback, or a store the server
+    # would not start with).
+    param([Parameter(Mandatory)][string]$Path)
+    $diskDir = if ($env:SCCACHE_DIR) { $env:SCCACHE_DIR } else { Join-Path (Resolve-CacheRoot) 'sccache' }
+    $diskSize = if ($env:SCCACHE_CACHE_SIZE) { $env:SCCACHE_CACHE_SIZE } else { '30G' }
+    Write-SccacheRemoteStateFile -Path $Path -Text (Get-SccacheRemoteConfText -DiskDir $diskDir -DiskSize $diskSize)
 }
 
 function Get-SccacheWorkspaceRoot {
@@ -391,7 +474,7 @@ function Get-SccacheRemoteTextHash {
 }
 
 function New-SccacheRemoteState {
-    param([bool]$Configured, $DesiredLevels = $null, [string]$ConfPath = $null, [string]$ConfHash = $null, [bool]$ReadOnly = $false, $RollbackPort = $null)
+    param([bool]$Configured, $DesiredLevels = $null, [string]$ConfPath = $null, [string]$ConfHash = $null, [bool]$ReadOnly = $false, $RollbackPort = $null, [bool]$Skipped = $false)
     [pscustomobject]@{
         Configured    = $Configured
         Reachable     = ($DesiredLevels -eq 2)
@@ -399,9 +482,22 @@ function New-SccacheRemoteState {
         ConfPath      = $ConfPath
         ConfHash      = $ConfHash
         ReadOnly      = $ReadOnly
-        # Set when the host is no longer configured but the stamp says the server on this port used the store.
+        # Ports whose stamps say their server used the store, set when the host is no longer configured.
         RollbackPort  = $RollbackPort
+        # This build skipped the remote level (a caller's own SCCACHE_CONF); the host is still configured, so
+        # the stamps must stay.
+        Skipped       = $Skipped
     }
+}
+
+function Get-SccacheBackendEnvName {
+    <#
+    .SYNOPSIS
+    Names of environment variables that configure an sccache storage backend (sccache docs: Redis.md, S3.md,
+    Gcs.md, Azure.md, Memcached.md, Webdav.md, GHA.md, OSS.md, COS.md, MultiLevel.md).
+    #>
+    $pattern = '^SCCACHE_(REDIS|MEMCACHED|WEBDAV|GCS|AZURE|GHA|OSS|COS|S3|MULTILEVEL)(_|$)|^SCCACHE_(BUCKET|REGION|ENDPOINT)$'
+    @(Get-ChildItem Env: | Where-Object { $_.Name -match $pattern } | ForEach-Object Name | Sort-Object)
 }
 
 function Set-SccacheRemoteEnv {
@@ -416,6 +512,14 @@ function Set-SccacheRemoteEnv {
 
     $confPath = Get-SccacheRemoteGeneratedConfPath
     $config = Get-SccacheRemoteConfig -Path $ConfigPath
+    $backendVars = @(if ($config) { Get-SccacheBackendEnvName })
+    if ($backendVars.Count -gt 0) {
+        # sccache lets environment variables override its config file, backend by backend. A leftover
+        # SCCACHE_REDIS_ENDPOINT would send the store level to another Redis; SCCACHE_REDIS_EXPIRATION and
+        # SCCACHE_REDIS_TTL together make the server refuse to start. Names only: values can hold credentials.
+        Write-Warning "[sccache-remote] $($backendVars -join ', ') set in the environment; sccache would merge them into the store config, so the remote level is off until they are removed."
+        $config = $null
+    }
     if (-not $config) {
         # Unconfigured: never set up, switched off, or rolled back. Drop our own pointer and basedirs. If a
         # generated config exists, replace it with a disk-only one: it no longer holds the password, and an
@@ -424,21 +528,20 @@ function Set-SccacheRemoteEnv {
         if ($env:SCCACHE_CONF -and $env:SCCACHE_CONF -eq $confPath) { Remove-Item Env:SCCACHE_CONF -ErrorAction SilentlyContinue }
         if ($script:SccacheRemoteBasedirs -and $env:SCCACHE_BASEDIRS -eq $script:SccacheRemoteBasedirs) { Remove-Item Env:SCCACHE_BASEDIRS -ErrorAction SilentlyContinue }
         $script:SccacheRemoteBasedirs = $null
-        if (Test-Path -LiteralPath $confPath) {
-            $diskDir = if ($env:SCCACHE_DIR) { $env:SCCACHE_DIR } else { Join-Path (Resolve-CacheRoot) 'sccache' }
-            $diskSize = if ($env:SCCACHE_CACHE_SIZE) { $env:SCCACHE_CACHE_SIZE } else { '30G' }
-            $null = Write-SccacheRemoteStateFile -Path $confPath -Text (Get-SccacheRemoteConfText -DiskDir $diskDir -DiskSize $diskSize)
-        }
+        if (Test-Path -LiteralPath $confPath) { $null = Write-SccacheRemoteDiskOnlyConf -Path $confPath }
         $probe = Get-SccacheRemoteProbePath
         if (Test-Path -LiteralPath $probe) { Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue }
-        $stamp = Read-SccacheRemoteJson -Path (Get-SccacheRemoteStampPath)
-        $rollbackPort = if ($stamp -and [int](Get-SccacheRemoteField $stamp 'levels' 1) -gt 1) { [int](Get-SccacheRemoteField $stamp 'port' 0) } else { $null }
+        $rollbackPorts = @(foreach ($file in Get-SccacheRemoteStampFile) {
+            $stamp = Read-SccacheRemoteJson -Path $file.FullName
+            if ($stamp -and [int](Get-SccacheRemoteField $stamp 'levels' 1) -gt 1) { [int](Get-SccacheRemoteField $stamp 'port' 0) }
+        })
+        $rollbackPort = if ($rollbackPorts.Count -gt 0) { $rollbackPorts } else { $null }
         $script:SccacheRemoteState = New-SccacheRemoteState -Configured $false -RollbackPort $rollbackPort
         return $script:SccacheRemoteState
     }
     if ($env:SCCACHE_CONF -and $env:SCCACHE_CONF -ne $confPath) {
         Write-Warning "[sccache-remote] SCCACHE_CONF is set by the caller ($env:SCCACHE_CONF); leaving it and skipping the remote level."
-        $script:SccacheRemoteState = New-SccacheRemoteState -Configured $false
+        $script:SccacheRemoteState = New-SccacheRemoteState -Configured $false -Skipped $true
         return $script:SccacheRemoteState
     }
 
@@ -503,10 +606,10 @@ function Test-SccacheRemoteRestartNeeded {
     param($State, [AllowNull()][Nullable[int]]$RunningLevels, [int]$Port)
     if (-not $State -or $null -eq $RunningLevels) { return $false }
     if (-not $State.Configured) {
-        return ($null -ne $State.RollbackPort -and $State.RollbackPort -eq $Port -and $RunningLevels -gt 1)
+        return ($null -ne $State.RollbackPort -and $Port -in @($State.RollbackPort) -and $RunningLevels -gt 1)
     }
     if ($RunningLevels -ne $State.DesiredLevels) { return $true }
-    $recorded = Read-SccacheRemoteJson -Path (Get-SccacheRemoteStampPath)
+    $recorded = Read-SccacheRemoteJson -Path (Get-SccacheRemoteStampPath -Port $Port)
     if (-not $recorded) { return $false }
     return ([int](Get-SccacheRemoteField $recorded 'port' 0) -eq $Port -and [string](Get-SccacheRemoteField $recorded 'confHash' '') -ne $State.ConfHash)
 }
@@ -518,8 +621,8 @@ function Save-SccacheRemoteStamp {
     already-running server was accepted as matching. On an unconfigured host the stamp is removed instead.
     #>
     param($State, [int]$Port, [switch]$IfAbsent)
-    if (-not $State) { return }
-    $stampPath = Get-SccacheRemoteStampPath
+    if (-not $State -or $State.Skipped) { return }
+    $stampPath = Get-SccacheRemoteStampPath -Port $Port
     try {
         if (-not $State.Configured) {
             if (Test-Path -LiteralPath $stampPath) { Remove-Item -LiteralPath $stampPath -Force -ErrorAction Stop }
@@ -531,6 +634,23 @@ function Save-SccacheRemoteStamp {
     } catch {
         Write-Verbose "[sccache-remote] could not update the server stamp: $($_.Exception.Message)"
     }
+}
+
+function Get-SccacheRemoteStatusPort {
+    # The port a wrapped build in this session would use: an explicit SCCACHE_SERVER_PORT, else the shared
+    # port persisted by Resolve-FreeSccachePort, else Initialize-CargoEnv's default (4293). sccache's own
+    # default (4226, Get-SccacheServerPort) is not what CargoTools runs, so status reported no server there.
+    if ($env:SCCACHE_SERVER_PORT) { return Get-SccacheServerPort }
+    try {
+        $file = Get-SccachePortStateFile -CacheRoot (Resolve-CacheRoot)
+        if (Test-Path -LiteralPath $file) {
+            $n = 0
+            if ([int]::TryParse((Get-Content -LiteralPath $file -Raw).Trim(), [ref]$n) -and $n -ge 1 -and $n -le 65535) { return $n }
+        }
+    } catch {
+        Write-Verbose "[sccache-remote] could not read the persisted server port: $($_.Exception.Message)"
+    }
+    return 4293
 }
 
 function Get-SccacheRemoteStatus {
@@ -548,7 +668,7 @@ function Get-SccacheRemoteStatus {
     [CmdletBinding()]
     param()
     $config = Get-SccacheRemoteConfig
-    $port = Get-SccacheServerPort
+    $port = Get-SccacheRemoteStatusPort
     $running = $null
     if (Test-SccacheEndpointListening -Port $port) {
         $stats = Invoke-SccacheControl -Command '--show-stats' -Port $port

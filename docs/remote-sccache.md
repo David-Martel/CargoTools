@@ -32,10 +32,26 @@ Why Redis rather than the alternatives:
 The store is its own Redis service (`sccache-redis`, port 6390). It is never the agent-bus Redis: an eviction
 or flush there would hit the bus.
 
-**Persistence.** The store snapshots to disk once an hour (`save 3600 1`) so a reboot does not empty it.
-Measured on the store host with 11,331 one-MiB entries (11.1 GB): a background save took 48 s, the worst
-`PING` during it was 66 ms, and resident memory peaked at 23.5 GB against 11.2 GB before, because the save
-forks. Size `maxmemory` at under half the memory you can give it. A restart reloaded all entries in 23.4 s.
+**Sizing.** `maxmemory` is 16 GB by default (`-MaxMemory`). Raise it only once hit-rate and eviction numbers
+from at least two hosts show that a larger store would pay.
+
+**Persistence.** The store snapshots to disk every 6 hours (`save 21600 1`, `-SaveSeconds`) so a reboot
+does not empty it. Measured on the store host with 11,331 one-MiB entries (11.1 GB): a background save took
+48 s, the worst `PING` during it was 66 ms, and resident memory peaked at 23.5 GB against 11.2 GB before,
+because the save forks. Size `maxmemory` at under half the memory you can give it. A restart reloaded all
+entries in 23.4 s.
+
+The Redis service wrapper does **not** save on a clean stop. It sends an unauthenticated `SHUTDOWN`, which
+the store refuses because the default user is off; after 10 s it kills the process (measured on the store
+host). Redis writes each snapshot to a temporary file and renames it, so a kill never damages the last one, but
+writes made since that snapshot are lost: up to 6 hours. Losing them costs recompiles, not correctness.
+
+**Memory and priority bound.** The installer puts `redis-server` in a Windows job object
+(`Global\CargoTools-sccache-redis`): BelowNormal priority and a job-wide commit limit of 36 GB
+(`-JobMemoryLimitGB`, at least twice `maxmemory` plus 2 GB, because the save fork is in the same job). A
+runaway store then fails its own allocations instead of starving WSL and other services. The job has no
+kill-on-close. The bind-check task puts a restarted process back in the job and records the job's peak commit
+in `job-peak.json` in the ops folder.
 
 ## Unreachable store
 
@@ -67,6 +83,20 @@ answering:
    the managed `[env]` of `~/.cargo/config.toml`, so a compile whose server is being restarted runs rustc
    directly instead of failing.
 5. `io_timeout_secs = 1` bounds the cost of a store that dies between the probe and the next restart.
+6. **A server that will not start with the store** (rejected credentials, a store still loading its snapshot)
+   is started again with the disk level only, so the build keeps a cache. The next build retries the store.
+   Before any restart CargoTools waits up to 3 s for the old server to close its port.
+
+sccache lets environment variables override the config file per backend. If any `SCCACHE_REDIS*`,
+`SCCACHE_MEMCACHED`, `SCCACHE_WEBDAV_*`, `SCCACHE_GCS_*`, `SCCACHE_AZURE_*`, `SCCACHE_GHA_*`, `SCCACHE_OSS_*`,
+`SCCACHE_COS_*`, `SCCACHE_S3_*`, `SCCACHE_MULTILEVEL_*`, `SCCACHE_BUCKET`, `SCCACHE_REGION` or
+`SCCACHE_ENDPOINT` variable is set, CargoTools turns the remote level off and warns with the variable names
+(never their values), because the server would otherwise mix that backend into the generated chain.
+
+The state of each server is kept per port (`sccache-remote.server.<port>.json` next to the generated config), so
+a private server on another port cannot hide a change from the shared one. `Get-SccacheRemoteStatus` reports
+the port a wrapped build uses: `SCCACHE_SERVER_PORT`, else the port persisted in
+`<cache root>\sccache\resolved-port.txt`, else 4293.
 
 ## Keys that match across hosts
 
@@ -175,8 +205,9 @@ link to the store is reliable, with `io_timeout_secs = 1`, and accept the penalt
 `tools/Install-SccacheRemoteStore.ps1` (elevated) installs Redis for Windows as the `sccache-redis` service
 (virtual account `NT SERVICE\sccache-redis`, delayed auto-start, restart on failure), with:
 
-- data and ACL files under `-DataDir` on a non-system volume, readable only by SYSTEM, Administrators and the
-  service account;
+- data and ACL files under `-DataDir` on a non-system volume. Each folder's whole access list is replaced
+  before anything is written: SYSTEM and Administrators full, the service account read (`ops`, the data root)
+  or modify (`data`, where the snapshot lives), nothing else. Files below are reset to inherit only that;
 - the default user off, `sccache-rw` and `sccache-ro` users from SHA-256 password digests (the passwords are
   never written to the host);
 - `bind` limited to loopback and the named LAN and tailnet interfaces, and a firewall rule scoped to the named
@@ -185,8 +216,18 @@ link to the store is reliable, with `io_timeout_secs = 1`, and accept the penalt
   firewall alone is not the boundary. The Redis ACL users and their passwords are the control that always
   applies; only a block rule would narrow the firewall further;
 - a SYSTEM task, `sccache-redis-bind-check`, that runs at startup and every 15 minutes. It rewrites `bind`
-  when an interface address changes, and restarts only this service when a wanted address is not
-  listening.
+  when a preferred interface address changes, and restarts only this service when a wanted address is not
+  listening. It does not restart while nothing listens yet (the store is still loading its snapshot), and
+  does nothing when the config has no `bind` line. Its log, `bind-check.log`, is in the ops folder, which the
+  service account cannot write;
+- the job-object bound described under "Persistence" above.
+
+Rerunning the installer reconciles an existing service: binary path, start type, account, description,
+restart actions, SID type and dependencies are all set again, and each `sc.exe` call is checked.
+
+Traffic to the store is plain Redis protocol, not TLS. The ACL passwords are sent in the clear on the LAN, and
+a host on the path could read or replace cache entries. The boundary is the private LAN and tailnet plus the
+ACL users; a host that does not trust its path should use the tailnet endpoint, which is encrypted.
 
 ## Rollback
 

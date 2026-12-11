@@ -1516,9 +1516,24 @@ function Start-SccacheServer {
                 Write-Warning "[sccache-remote] could not restart sccache on port $port; keeping the running server: $($_.Exception.Message)"
                 return $true
             }
+            # --stop-server returns before the old server has closed its socket; starting at once found the
+            # port still listening, skipped the start and reported a dying server (review finding, PR #34).
+            $closing = [System.Diagnostics.Stopwatch]::StartNew()
+            while ((Test-SccacheEndpointListening -Port $port) -and $closing.ElapsedMilliseconds -lt 3000) { Start-Sleep -Milliseconds 100 }
             if (Test-SccacheEndpointListening -Port $port) { return (Test-SccacheHealth -Port $port).Healthy }
             $started = Invoke-SccacheControl -Command '--start-server' -Port $port
             $health = Test-SccacheHealth -Port $port
+            if (-not $health.Healthy -and $remoteState.Configured -and $remoteState.DesiredLevels -gt 1 -and $remoteState.ConfPath) {
+                # The store accepted TCP but the server would not start with it (rejected credentials, a store
+                # still loading). The disk-only server was already stopped, so start one again rather than
+                # leave this build with no cache. The next build retries the store.
+                Write-Warning "[sccache-remote] sccache would not start with the store (exit $($started.ExitCode)); starting with the local disk cache only."
+                $null = Write-SccacheRemoteDiskOnlyConf -Path $remoteState.ConfPath
+                $started = Invoke-SccacheControl -Command '--start-server' -Port $port
+                $health = Test-SccacheHealth -Port $port
+                if (-not $health.Healthy) { Write-Warning "sccache endpoint $port failed restart (exit $($started.ExitCode)): $($health.Error)" }
+                return $health.Healthy
+            }
             if ($health.Healthy) { Save-SccacheRemoteStamp -State $remoteState -Port $port }
             else { Write-Warning "sccache endpoint $port failed restart (exit $($started.ExitCode)): $($health.Error)" }
             return $health.Healthy
