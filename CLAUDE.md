@@ -70,6 +70,7 @@ cargo.ps1 -> cargo-route.ps1 -> Invoke-CargoRoute
 - `Private/Progress.ps1` — verbosity system (0-3 + llm), build phases, diagnostics formatting
 - `Private/LlmOutput.ps1` — AI-friendly structured output (JSON status, context snapshots, cargo JSON parsing)
 - `Private/ConfigFiles.ps1` — TOML read/write/merge primitives, default config generators
+- `Private/SccacheRemote.ps1` — optional fleet sccache store: host config, endpoint probe, generated multi-level `SCCACHE_CONF`, server reconciliation (`docs/remote-sccache.md`)
 
 ### Key Design Decisions
 
@@ -113,5 +114,6 @@ cargo.ps1 -> cargo-route.ps1 -> Invoke-CargoRoute
 **Nextest**: `CARGO_USE_NEXTEST` (auto-enables when cargo-nextest installed)
 **Timings**: `CARGO_TIMINGS=1` (HTML build timing report)
 **Release LTO**: `CARGO_RELEASE_LTO=1` (thin LTO + codegen-units=1)
+**Remote sccache**: `CARGOTOOLS_SCCACHE_REMOTE_CONFIG` (host config path), `CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR` (generated config, stamp, probe verdict), `CARGOTOOLS_SCCACHE_REMOTE_RESTART=0` (never restart the shared server for it). Tests that run the real `Initialize-CargoEnv` must use `Tests/Support/SccacheRemoteIsolation.ps1`
 **rust-analyzer**: `RA_MEMORY_LIMIT_MB` (auto-kill RA if memory exceeds limit)
 **Diagnostics**: `Test-BuildEnvironment` reports Dev Drive, Defender exclusions, linker, sccache, tool availability, config files

@@ -7,6 +7,7 @@ Tests for --raw mode, --nextest, --llm-output, verbosity, and argument handling.
 #>
 
 BeforeAll {
+    . (Join-Path $PSScriptRoot 'Support/SccacheRemoteIsolation.ps1'); Enter-SccacheRemoteTestIsolation
     $modulePath = Split-Path -Parent $PSScriptRoot
     Import-Module (Join-Path $modulePath 'CargoTools.psd1') -Force
 
@@ -283,4 +284,8 @@ Describe 'Test-BuildEnvironment' {
         $result = Test-BuildEnvironment -Detailed
         $result.Results.Keys | Should -Contain 'RustfmtConfig'
     }
+}
+
+AfterAll {
+    Exit-SccacheRemoteTestIsolation
 }

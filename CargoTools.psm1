@@ -23,6 +23,7 @@ $helperFunctions = @(
     'Initialize-CargoEnv',
     'Start-SccacheServer',
     'Stop-SccacheServer',
+    'Get-SccacheRemoteStatus',
     'Get-SccacheMemoryMB',
     'Get-OptimalBuildJobs',
     # Machine-aware configuration

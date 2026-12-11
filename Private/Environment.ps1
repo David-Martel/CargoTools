@@ -1328,6 +1328,20 @@ function Initialize-CargoEnv {
     Ensure-Directory -Path $env:CARGO_HOME
     Ensure-Directory -Path $env:RUSTUP_HOME
     if ($env:RUST_ANALYZER_CACHE_DIR) { Ensure-Directory -Path $env:RUST_ANALYZER_CACHE_DIR }
+
+    if (-not $sccacheDisabled -and $sccacheExe) {
+        # When the shared server is restarted or cannot be reached, compile locally instead of failing the
+        # build (sccache >= 0.21 also covers connect/start failures). See docs/remote-sccache.md.
+        if (-not $env:SCCACHE_IGNORE_SERVER_IO_ERROR) { $env:SCCACHE_IGNORE_SERVER_IO_ERROR = '1' }
+        try {
+            $null = Set-SccacheRemoteEnv
+        } catch {
+            # Never let the optional store break a build: the server keeps whatever config it has, and no
+            # restart is attempted for this build.
+            Write-Warning "[sccache-remote] remote cache state not updated: $($_.Exception.Message)"
+            $script:SccacheRemoteState = $null
+        }
+    }
 }
 
 function Get-SccacheMemoryMB {
@@ -1480,7 +1494,35 @@ function Start-SccacheServer {
             if (Test-SccacheEndpointListening -Port $port) { return $false }
         }
         $health = Test-SccacheHealth -Port $port
-        if ($health.Healthy) { return $true }
+        if ($health.Healthy) {
+            # A healthy server can still be the wrong one for the remote store's current state (a store that
+            # went away makes every local miss wait for its IO timeout; one started while the store was down
+            # never uses it). Restart only under the lock, and only this endpoint.
+            $remoteState = $script:SccacheRemoteState
+            if (-not (Test-SccacheRemoteRestartNeeded -State $remoteState -RunningLevels $health.CacheLevels -Port $port)) {
+                if ($null -ne $health.CacheLevels) { Save-SccacheRemoteStamp -State $remoteState -Port $port -IfAbsent }
+                return $true
+            }
+            if ($env:CARGOTOOLS_SCCACHE_REMOTE_RESTART -eq '0' -or -not $mutexHandle) {
+                Write-Verbose "[sccache-remote] server on $port runs $($health.CacheLevels) cache level(s), expected $($remoteState.DesiredLevels); restart skipped."
+                return $true
+            }
+            if (-not $PSCmdlet.ShouldProcess("sccache TCP port $port", 'Restart to apply the remote cache state')) { return $true }
+            Write-Verbose "[sccache-remote] restarting server on $port`: $($health.CacheLevels) cache level(s) running, $($remoteState.DesiredLevels) expected."
+            try {
+                Stop-SccacheServer -Port $port
+            } catch {
+                # The running server is healthy; a refused stop must not turn caching off for this build.
+                Write-Warning "[sccache-remote] could not restart sccache on port $port; keeping the running server: $($_.Exception.Message)"
+                return $true
+            }
+            if (Test-SccacheEndpointListening -Port $port) { return (Test-SccacheHealth -Port $port).Healthy }
+            $started = Invoke-SccacheControl -Command '--start-server' -Port $port
+            $health = Test-SccacheHealth -Port $port
+            if ($health.Healthy) { Save-SccacheRemoteStamp -State $remoteState -Port $port }
+            else { Write-Warning "sccache endpoint $port failed restart (exit $($started.ExitCode)): $($health.Error)" }
+            return $health.Healthy
+        }
         if (-not $health.EndpointChecked) {
             Write-Warning "Unable to inspect sccache endpoint ${port}: $($health.Error)"
             return $false
@@ -1494,6 +1536,8 @@ function Start-SccacheServer {
         $health = Test-SccacheHealth -Port $port
         if (-not $health.Healthy) {
             Write-Warning "sccache endpoint $port failed startup (exit $($started.ExitCode)): $($health.Error)"
+        } else {
+            Save-SccacheRemoteStamp -State $script:SccacheRemoteState -Port $port
         }
         return $health.Healthy
     } catch {
@@ -1523,6 +1567,7 @@ function Test-SccacheHealth {
         ProcessCount = 0
         MemoryMB     = 0
         Port         = $Port
+        CacheLevels  = $null
         Error        = $null
     }
 
@@ -1543,6 +1588,9 @@ function Test-SccacheHealth {
         # --show-stats can succeed with synthetic zero stats when no server exists.
         $result.Running = Test-SccacheEndpointListening -Port $Port
         $result.Healthy = $result.Running -and $stats.ExitCode -eq 0
+        if ($result.Healthy -and $stats.PSObject.Properties['Output']) {
+            $result.CacheLevels = Get-SccacheCacheLevelCount -StatsText $stats.Output
+        }
         if (-not $result.Running) {
             $result.Error = "sccache listener disappeared from port $Port"
         } elseif (-not $result.Healthy) {

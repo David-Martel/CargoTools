@@ -1,0 +1,149 @@
+# Remote sccache level
+
+CargoTools can add a fleet-wide store behind each host's local sccache disk cache. A compile first looks in
+the local disk cache, then in the store; a result compiled anywhere in the fleet is then a hit on every other
+host that builds the same crate with the same toolchain and flags. The store is optional: a host with no
+config, or a store that does not answer, builds exactly as before from the local disk cache.
+
+Code: [`Private/SccacheRemote.ps1`](../Private/SccacheRemote.ps1), wired into `Initialize-CargoEnv` and
+`Start-SccacheServer` in [`Private/Environment.ps1`](../Private/Environment.ps1). Store installer:
+[`tools/Install-SccacheRemoteStore.ps1`](../tools/Install-SccacheRemoteStore.ps1) and its bind watchdog
+[`tools/Test-SccacheRemoteStoreBind.ps1`](../tools/Test-SccacheRemoteStoreBind.ps1). Tests:
+[`Tests/SccacheRemote.Tests.ps1`](../Tests/SccacheRemote.Tests.ps1). Example host config:
+[`Config/sccache-remote.example.json`](../Config/sccache-remote.example.json).
+
+## Design
+
+**Backend: a dedicated Redis instance, used as sccache's second cache level.** sccache 0.21.0 supports a
+multi-level chain (`[cache.multilevel] chain = ["disk", "redis"]`). Reads try the local disk first, then the
+store, and copy store hits back to disk. Writes go to both; with `write_error_policy = "l0"` only a failed
+local write fails a compile.
+
+Why Redis rather than the alternatives:
+
+| Need | Redis (chosen) | WebDAV / S3 (MinIO, Garage) | sccache-dist |
+|---|---|---|---|
+| Size control | `maxmemory` + `allkeys-lru` evicts least-recently-used entries on its own | needs a lifecycle or cleanup job | not a cache store |
+| Auth | per-user ACLs: a read-write user and a read-only user, both limited to `sccache*` keys and to the commands sccache needs, enforced by the server | per-bucket keys | separate scheduler auth |
+| Windows client | built into sccache on Windows | built in | Linux build servers only |
+| Read-only clients | `rw_mode = "READ_ONLY"` on the client, and the store refuses writes from the read-only user anyway | bucket policy | n/a |
+| Host keeps items long | the store host has the memory; entries stay until evicted | disk-backed, slower per request | n/a |
+
+The store is its own Redis service (`sccache-redis`, port 6390). It is never the agent-bus Redis: an eviction
+or flush there would hit the bus.
+
+**Persistence.** The store snapshots to disk once an hour (`save 3600 1`) so a reboot does not empty it.
+Measured on the store host with 11,331 one-MiB entries (11.1 GB): a background save took 48 s, the worst
+`PING` during it was 66 ms, and resident memory peaked at 23.5 GB against 11.2 GB before, because the save
+forks. Size `maxmemory` at under half the memory you can give it. A restart reloaded all entries in 23.4 s.
+
+## Unreachable store
+
+A dead store must not slow or break builds. Measured with sccache 0.21.0, 12 cacheable units, cold:
+
+| Store state | Server start | Build |
+|---|---|---|
+| none configured (disk only) | 0.45 s | 12.4 s |
+| black-holed address, `io_timeout_secs = 2` | 2.1 s | 30.9 s |
+| refused port, `io_timeout_secs = 2` | 2.1 s | 28.5 s |
+| black-holed address, no timeout | 10 s | **failed** (exit 101, 0 compiles) |
+
+Every local miss waits for the store's IO timeout, so CargoTools never hands the server a store that is not
+answering:
+
+1. **Probe.** Before each wrapped build, `Set-SccacheRemoteEnv` opens a TCP connection to each configured
+   endpoint (all at once, 400 ms by default). The address already in use is preferred, then configuration
+   order, then DNS order. The verdict is reused for 20 s, and a store that answered before is dropped only
+   after two misses in a row, so one lost probe does not restart a working server.
+2. **Generated config.** It writes an owner-only sccache config (`%LOCALAPPDATA%\CargoTools\sccache-remote.conf`):
+   disk then store when the store answered, disk only when it did not. `SCCACHE_CONF` points at it. The
+   write is atomic (temporary file, then rename).
+3. **Server reconciliation.** sccache reads its storage config only at server start. `Start-SccacheServer`
+   reads the running server's levels from `sccache --show-stats` ("Cache location: Multi-level (2 levels)")
+   and, under the startup lock, restarts the shared server when they differ from the generated config, or
+   when the endpoint or credentials changed. Set `CARGOTOOLS_SCCACHE_REMOTE_RESTART=0` to turn the restart
+   off. A refused stop leaves the running server in use.
+4. **Fallback for in-flight compiles.** `SCCACHE_IGNORE_SERVER_IO_ERROR=1` is set for wrapped builds and in
+   the managed `[env]` of `~/.cargo/config.toml`, so a compile whose server is being restarted runs rustc
+   directly instead of failing.
+5. `io_timeout_secs = 1` bounds the cost of a store that dies between the probe and the next restart.
+
+## Keys that match across hosts
+
+sccache hashes the compiler, flags, environment and paths. Hosts share hits only when these match:
+
+- **Toolchain.** The same rustc version (the `rustc -vV` output is hashed). Keep hosts on the same stable.
+- **Target and flags.** The same target triple, profile and `RUSTFLAGS`. A host whose cargo config adds a
+  linker or `-C target-cpu=native` gets its own keys for every crate.
+- **Paths.** `SCCACHE_BASEDIRS` strips path prefixes before hashing. CargoTools sets it to `CARGO_HOME` and
+  the checkout root (the nearest directory with `.git`), recomputed for each build. A caller's own value is
+  kept. `SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS=CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH` keeps those two
+  variables in the hash as written. Without it, a crate that bakes `env!("CARGO_MANIFEST_DIR")` into its
+  output could receive an artifact holding another checkout's path; with it, such crates do not share across
+  checkouts. Debug info and panic messages in a shared artifact still name the directory it was built in.
+
+Measured on one host with two empty local disks against the store: 9 of 12 units hit from the store without
+`SCCACHE_BASEDIRS`, 12 of 12 with it. Turning `SCCACHE_BASEDIRS` on changes every key once, so each host's
+local cache starts cold the first time.
+
+## Host config
+
+Copy [`Config/sccache-remote.example.json`](../Config/sccache-remote.example.json) to
+`~/.config/cargotools/sccache-remote.json` (or point `CARGOTOOLS_SCCACHE_REMOTE_CONFIG` at another path) and
+replace the documentation values. Real host names and the password stay in local files, never in this
+repository.
+
+| Field | Meaning |
+|---|---|
+| `endpoints` | `host:port` list, most preferred first (LAN name before tailnet name) |
+| `username` | `sccache-rw` for trusted hosts, `sccache-ro` for read-only clients |
+| `passwordFile` | file holding only the password; make it readable by its owner only |
+| `readOnly` | `true` for read-only clients; the store also refuses their writes |
+| `ioTimeoutSecs` | per-request timeout handed to sccache (default 1) |
+| `preflightTimeoutMs` | TCP probe timeout (default 400) |
+| `verbatimEnvDeps` | see "Keys that match across hosts" |
+| `enabled` | `false` turns the level off without deleting the file |
+
+Public and fork-PR CI runners get no config and no credential.
+
+## Rollout on a Windows host
+
+1. Upgrade sccache to 0.21.0 or later when no build is running (the `SCCACHE_IGNORE_SERVER_IO_ERROR` fallback
+   for connect failures is new in 0.21).
+2. Write the password file and the host config.
+3. Point the user environment at the generated config, so a server that bare `cargo` or rust-analyzer starts
+   reads the same file as wrapped builds (a missing file is ignored by sccache):
+   `[Environment]::SetEnvironmentVariable('SCCACHE_CONF', "$env:LOCALAPPDATA\CargoTools\sccache-remote.conf", 'User')`
+4. Run `Initialize-RustDefaults -Scope Cargo` to add `SCCACHE_IGNORE_SERVER_IO_ERROR` to `~/.cargo/config.toml`.
+5. Run one wrapped build, then `Get-SccacheRemoteStatus`: `StoreReachable`, `RunningServerLevels = 2` and
+   `UserEnvConfMatches` should all be true.
+
+Linux hosts and WSL runners have no CargoTools preflight. Give them a static sccache config only if their
+link to the store is reliable, with `io_timeout_secs = 1`, and accept the penalty above while it is down.
+
+## Store service
+
+`tools/Install-SccacheRemoteStore.ps1` (elevated) installs Redis for Windows as the `sccache-redis` service
+(virtual account `NT SERVICE\sccache-redis`, delayed auto-start, restart on failure), with:
+
+- data and ACL files under `-DataDir` on a non-system volume, readable only by SYSTEM, Administrators and the
+  service account;
+- the default user off, `sccache-rw` and `sccache-ro` users from SHA-256 password digests (the passwords are
+  never written to the host);
+- `bind` limited to loopback and the named LAN and tailnet interfaces, and a firewall rule allowing only the
+  named fleet hosts and addresses;
+- a SYSTEM task, `sccache-redis-bind-check`, that runs at startup and every 15 minutes. It rewrites `bind`
+  when an interface address changes, and restarts only this service when a wanted address is not
+  listening.
+
+## Rollback
+
+On a client host:
+
+1. Delete `~/.config/cargotools/sccache-remote.json`, or set `"enabled": false`.
+2. Run one wrapped build. CargoTools rewrites the generated config disk-only (the password leaves the disk),
+   removes `SCCACHE_CONF` from the session and restarts a shared server that still runs the store.
+3. Optionally remove the user `SCCACHE_CONF` variable and the password file.
+
+On the store host: `tools/Install-SccacheRemoteStore.ps1 -Uninstall` removes the service, firewall rule and
+task; add `-RemoveData` to delete the snapshot and ACL files.

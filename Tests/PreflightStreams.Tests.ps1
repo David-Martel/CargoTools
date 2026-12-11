@@ -14,6 +14,7 @@ BeforeDiscovery {
 }
 
 BeforeAll {
+    . (Join-Path $PSScriptRoot 'Support/SccacheRemoteIsolation.ps1'); Enter-SccacheRemoteTestIsolation
     $script:StreamModule = Import-Module (Join-Path (Split-Path -Parent $PSScriptRoot) 'CargoTools.psd1') -Force -PassThru
     $script:StreamChild = Join-Path $TestDrive 'native-stream.cmd'
     # A real private native child substitutes only the external toolchain. Each
@@ -54,6 +55,7 @@ exit /b %result%
 }
 
 AfterAll {
+    Exit-SccacheRemoteTestIsolation
     foreach ($name in $script:StreamEnvironmentNames) { [Environment]::SetEnvironmentVariable($name,$script:StreamSavedEnvironment[$name]) }
 }
 
