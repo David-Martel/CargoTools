@@ -84,8 +84,11 @@ answering:
    directly instead of failing.
 5. `io_timeout_secs = 1` bounds the cost of a store that dies between the probe and the next restart.
 6. **A server that will not start with the store** (rejected credentials, a store still loading its snapshot)
-   is started again with the disk level only, so the build keeps a cache. The next build retries the store.
-   Before any restart CargoTools waits up to 3 s for the old server to close its port.
+   is started again with the disk level only, so the build keeps a cache. That holds for a first start and for
+   a restart. The next build retries the store. Before starting again after a stop (a restart, or
+   `Start-SccacheServer -Force`) CargoTools waits up to 3 s for the old server to close its port. A password
+   file that is empty or cannot be read turns the remote level off with a warning; it never fails the build.
+   A build whose caller set `SCCACHE_CONF` is left entirely alone, before any other check.
 
 sccache lets environment variables override the config file per backend. If any `SCCACHE_REDIS*`,
 `SCCACHE_MEMCACHED`, `SCCACHE_WEBDAV_*`, `SCCACHE_GCS_*`, `SCCACHE_AZURE_*`, `SCCACHE_GHA_*`, `SCCACHE_OSS_*`,
@@ -207,7 +210,11 @@ link to the store is reliable, with `io_timeout_secs = 1`, and accept the penalt
 
 - data and ACL files under `-DataDir` on a non-system volume. Each folder's whole access list is replaced
   before anything is written: SYSTEM and Administrators full, the service account read (`ops`, the data root)
-  or modify (`data`, where the snapshot lives), nothing else. Files below are reset to inherit only that;
+  or modify (`data`, where the snapshot lives), nothing else, and Administrators as owner. Files below `ops`
+  and `data` are reset to inherit only that. The reset never enters or changes a junction or symbolic link,
+  because the service can write `data` and could plant one there; `icacls /reset /T` was measured to reset
+  the files behind a junction even with `/L`. The data root is set without that reset, so the live `data`
+  folder never loses its write access during a reinstall;
 - the default user off, `sccache-rw` and `sccache-ro` users from SHA-256 password digests (the passwords are
   never written to the host);
 - `bind` limited to loopback and the named LAN and tailnet interfaces, and a firewall rule scoped to the named
@@ -217,17 +224,28 @@ link to the store is reliable, with `io_timeout_secs = 1`, and accept the penalt
   applies; only a block rule would narrow the firewall further;
 - a SYSTEM task, `sccache-redis-bind-check`, that runs at startup and every 15 minutes. It rewrites `bind`
   when a preferred interface address changes, and restarts only this service when a wanted address is not
-  listening. It does not restart while nothing listens yet (the store is still loading its snapshot), and
+  listening. It does not restart while nothing listens yet (the store is still loading its snapshot), starts
+  the service only when it is Stopped (a start or stop already in progress is left to service control), and
   does nothing when the config has no `bind` line. Its log, `bind-check.log`, is in the ops folder, which the
   service account cannot write;
-- the job-object bound described under "Persistence" above.
+- the job-object bound described under "Memory and priority bound" above. The job's own access list admits
+  only SYSTEM and Administrators, and the store process holds a query-only handle to it, so it cannot lift its
+  own limits.
 
 Rerunning the installer reconciles an existing service: binary path, start type, account, description,
-restart actions, SID type and dependencies are all set again, and each `sc.exe` call is checked.
+restart actions, SID type and dependencies are all set again, and each `sc.exe` call is checked. The service
+depends on Tcpip only, not on Tailscale: with that dependency a Tailscale upgrade on the store host stopped the
+store for LAN clients as well (2026-12-11). The bind watchdog adds the tailnet address once it exists. `-Uninstall`
+waits for the service to reach Stopped (the Redis wrapper's stop is often reported as failed although it
+completes) and checks the delete.
 
 Traffic to the store is plain Redis protocol, not TLS. The ACL passwords are sent in the clear on the LAN, and
-a host on the path could read or replace cache entries. The boundary is the private LAN and tailnet plus the
-ACL users; a host that does not trust its path should use the tailnet endpoint, which is encrypted.
+a host on the path could read or replace cache entries. A replaced entry is a compiled object that a client
+links into its build, so poisoning the store means running code on every host that reads it. The boundary is
+the private LAN and tailnet plus the ACL users. Moving one host to the tailnet endpoint protects only that
+host's traffic: while any host sends the shared `sccache-rw` password across the LAN, someone who captures
+it can write entries that tailnet-only hosts then read. Closing that needs every read-write host on the
+tailnet (or TLS), which is an owner decision, not a default.
 
 ## Rollback
 

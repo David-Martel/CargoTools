@@ -1447,6 +1447,37 @@ function Get-SccacheStartupLock {
     return $null
 }
 
+function Wait-SccachePortClosed {
+    # --stop-server returns before the old server has closed its socket; starting at once found the port still
+    # listening, skipped the start and reported a dying server (review finding, PR #34). True once it is closed.
+    param([Parameter(Mandatory)][int]$Port, [int]$TimeoutMs = 3000)
+    $closing = [System.Diagnostics.Stopwatch]::StartNew()
+    while ((Test-SccacheEndpointListening -Port $Port) -and $closing.ElapsedMilliseconds -lt $TimeoutMs) { Start-Sleep -Milliseconds 100 }
+    return -not (Test-SccacheEndpointListening -Port $Port)
+}
+
+function Start-SccacheServerWithFallback {
+    # Starts the server on $Port. When it will not start with the store (the store accepted TCP but sccache did
+    # not: rejected credentials, a store still loading its snapshot), the generated config is rewritten disk-only
+    # and the server started again, so the build keeps a local cache. No stamp is written then, so the next
+    # build sees the level mismatch and retries the store. Used for a cold start and for a restart.
+    param([Parameter(Mandatory)][int]$Port, $RemoteState, [string]$Action = 'startup')
+    $started = Invoke-SccacheControl -Command '--start-server' -Port $Port
+    $health = Test-SccacheHealth -Port $Port
+    if ($health.Healthy) {
+        Save-SccacheRemoteStamp -State $RemoteState -Port $Port
+        return $true
+    }
+    if ($RemoteState -and $RemoteState.Configured -and $RemoteState.DesiredLevels -gt 1 -and $RemoteState.ConfPath) {
+        Write-Warning "[sccache-remote] sccache would not start with the store (exit $($started.ExitCode)); starting with the local disk cache only."
+        $null = Write-SccacheRemoteDiskOnlyConf -Path $RemoteState.ConfPath
+        $started = Invoke-SccacheControl -Command '--start-server' -Port $Port
+        $health = Test-SccacheHealth -Port $Port
+    }
+    if (-not $health.Healthy) { Write-Warning "sccache endpoint $Port failed $Action (exit $($started.ExitCode)): $($health.Error)" }
+    return $health.Healthy
+}
+
 function Start-SccacheServer {
     <#
     .SYNOPSIS
@@ -1491,7 +1522,7 @@ function Start-SccacheServer {
             }
             if (-not $PSCmdlet.ShouldProcess("sccache TCP port $port", 'Gracefully restart')) { return $false }
             Stop-SccacheServer -Port $port
-            if (Test-SccacheEndpointListening -Port $port) { return $false }
+            if (-not (Wait-SccachePortClosed -Port $port)) { return $false }
         }
         $health = Test-SccacheHealth -Port $port
         if ($health.Healthy) {
@@ -1516,27 +1547,8 @@ function Start-SccacheServer {
                 Write-Warning "[sccache-remote] could not restart sccache on port $port; keeping the running server: $($_.Exception.Message)"
                 return $true
             }
-            # --stop-server returns before the old server has closed its socket; starting at once found the
-            # port still listening, skipped the start and reported a dying server (review finding, PR #34).
-            $closing = [System.Diagnostics.Stopwatch]::StartNew()
-            while ((Test-SccacheEndpointListening -Port $port) -and $closing.ElapsedMilliseconds -lt 3000) { Start-Sleep -Milliseconds 100 }
-            if (Test-SccacheEndpointListening -Port $port) { return (Test-SccacheHealth -Port $port).Healthy }
-            $started = Invoke-SccacheControl -Command '--start-server' -Port $port
-            $health = Test-SccacheHealth -Port $port
-            if (-not $health.Healthy -and $remoteState.Configured -and $remoteState.DesiredLevels -gt 1 -and $remoteState.ConfPath) {
-                # The store accepted TCP but the server would not start with it (rejected credentials, a store
-                # still loading). The disk-only server was already stopped, so start one again rather than
-                # leave this build with no cache. The next build retries the store.
-                Write-Warning "[sccache-remote] sccache would not start with the store (exit $($started.ExitCode)); starting with the local disk cache only."
-                $null = Write-SccacheRemoteDiskOnlyConf -Path $remoteState.ConfPath
-                $started = Invoke-SccacheControl -Command '--start-server' -Port $port
-                $health = Test-SccacheHealth -Port $port
-                if (-not $health.Healthy) { Write-Warning "sccache endpoint $port failed restart (exit $($started.ExitCode)): $($health.Error)" }
-                return $health.Healthy
-            }
-            if ($health.Healthy) { Save-SccacheRemoteStamp -State $remoteState -Port $port }
-            else { Write-Warning "sccache endpoint $port failed restart (exit $($started.ExitCode)): $($health.Error)" }
-            return $health.Healthy
+            if (-not (Wait-SccachePortClosed -Port $port)) { return (Test-SccacheHealth -Port $port).Healthy }
+            return (Start-SccacheServerWithFallback -Port $port -RemoteState $remoteState -Action 'restart')
         }
         if (-not $health.EndpointChecked) {
             Write-Warning "Unable to inspect sccache endpoint ${port}: $($health.Error)"
@@ -1547,14 +1559,7 @@ function Start-SccacheServer {
             return $false
         }
         if (-not $Force -and -not $PSCmdlet.ShouldProcess("sccache TCP port $port", 'Start')) { return $false }
-        $started = Invoke-SccacheControl -Command '--start-server' -Port $port
-        $health = Test-SccacheHealth -Port $port
-        if (-not $health.Healthy) {
-            Write-Warning "sccache endpoint $port failed startup (exit $($started.ExitCode)): $($health.Error)"
-        } else {
-            Save-SccacheRemoteStamp -State $script:SccacheRemoteState -Port $port
-        }
-        return $health.Healthy
+        return (Start-SccacheServerWithFallback -Port $port -RemoteState $script:SccacheRemoteState -Action 'startup')
     } catch {
         Write-Warning "Unable to start sccache server: $_"
     } finally {

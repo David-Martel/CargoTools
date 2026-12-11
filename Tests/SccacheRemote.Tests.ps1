@@ -143,11 +143,15 @@ Describe 'Test-SccacheRemoteEndpoint' {
         $l = New-Listener
         $saved = & $script:M { $script:SccacheRemoteDnsLookup }
         try {
-            & $script:M { $script:SccacheRemoteDnsLookup = { param($h) [System.Threading.Tasks.TaskCompletionSource[System.Net.IPAddress[]]]::new().Task } }
+            $script:DnsAsked = [System.Collections.Generic.List[string]]::new()
+            $asked = $script:DnsAsked
+            & $script:M { param($log) $script:SccacheRemoteDnsLookup = { param($h) $log.Add($h); [System.Threading.Tasks.TaskCompletionSource[System.Net.IPAddress[]]]::new().Task }.GetNewClosure() } $asked
             $sw = [System.Diagnostics.Stopwatch]::StartNew()
             $r = & $script:M { param($p) Test-SccacheRemoteEndpoint -TimeoutMs 400 -Endpoint @(
                     [pscustomobject]@{ Host = 'lan-store.example.invalid'; Port = 6390 }, [pscustomobject]@{ Host = '127.0.0.1'; Port = $p }) } $l.LocalEndpoint.Port
             $sw.Stop()
+            # Positive control: the stalled resolver really was asked, so the timing below covers a stall.
+            $asked | Should -Contain 'lan-store.example.invalid'
             $r.Port | Should -Be $l.LocalEndpoint.Port
             $sw.ElapsedMilliseconds | Should -BeLessThan 1500
         } finally {
@@ -333,6 +337,21 @@ Describe 'Set-SccacheRemoteEnv' {
         $state.Configured | Should -BeFalse
         $env:SCCACHE_CONF | Should -Be (Join-Path $TestDrive 'callers.toml')
     }
+    It 'leaves the host config alone for a caller SCCACHE_CONF even while a backend variable is set' {
+        # Review finding (PR #34): the backend check ran first and rolled the host's config back to disk-only
+        # for a one-off build that brought its own sccache config.
+        $null = & $script:M { Set-SccacheRemoteEnv }
+        $generated = & $script:M { Get-SccacheRemoteGeneratedConfPath }
+        Get-Content -LiteralPath $generated -Raw | Should -Match 'chain = \["disk", "redis"\]'   # positive control
+        $env:SCCACHE_CONF = Join-Path $TestDrive 'callers.toml'
+        $env:SCCACHE_REDIS_ENDPOINT = 'redis://198.51.100.7:6379'
+        try {
+            $state = & $script:M { Set-SccacheRemoteEnv -WarningAction SilentlyContinue }
+            $state.Skipped | Should -BeTrue
+            $env:SCCACHE_CONF | Should -Be (Join-Path $TestDrive 'callers.toml')
+            Get-Content -LiteralPath $generated -Raw | Should -Match 'chain = \["disk", "redis"\]'
+        } finally { Remove-Item Env:SCCACHE_REDIS_ENDPOINT -ErrorAction SilentlyContinue }
+    }
     It 'keeps the server stamp when one build skips the remote level for a caller SCCACHE_CONF' {
         # Review finding (PR #34): the skipped build deleted the stamp, so the shared server stopped noticing
         # later credential changes.
@@ -412,7 +431,8 @@ Describe 'Remote-level hardening (review findings, PR #34)' {
     BeforeEach { Reset-RemoteFixtureState }
 
     It 'escapes control characters in TOML strings so a value cannot add a key' {
-        $out = & $script:M { Format-SccacheRemoteTomlString "pw`"`nrw_mode = `"READ_WRITE`"`t\`u{1}" }
+        # [char]1, not the `u{} escape: Windows PowerShell 5.1 has no such escape and would pass the text through.
+        $out = & $script:M { Format-SccacheRemoteTomlString ("pw`"`nrw_mode = `"READ_WRITE`"`t\" + [char]1) }
         $out | Should -Be '"pw\"\nrw_mode = \"READ_WRITE\"\t\\\u0001"'
         $out | Should -Not -Match "[`r`n]"
     }
@@ -423,6 +443,44 @@ Describe 'Remote-level hardening (review findings, PR #34)' {
         $out = & $script:M { Get-SccacheRemoteConfig } 3>&1
         @($out | Where-Object { $_ -isnot [System.Management.Automation.WarningRecord] }) | Should -BeNullOrEmpty
         (@($out | Where-Object { $_ -is [System.Management.Automation.WarningRecord] }) | ForEach-Object Message) -join ' ' | Should -Match 'empty'
+    }
+    It 'turns the remote level off for a password file it cannot read instead of failing the build' -Skip:(-not $IsWindows) {
+        # Review finding (PR #34): a read error escaped Get-SccacheRemoteConfig and failed environment setup.
+        New-RemoteFixtureConfig -Endpoints '127.0.0.1:6390'
+        $secretPath = Join-Path $env:CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR '..\fixture.secret'
+        $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+        $acl = Get-Acl -LiteralPath $secretPath
+        $deny = [System.Security.AccessControl.FileSystemAccessRule]::new($me, 'ReadData', 'Deny')
+        $acl.AddAccessRule($deny)
+        Set-Acl -LiteralPath $secretPath -AclObject $acl
+        try {
+            # Positive control: the file really cannot be read now.
+            { [System.IO.File]::ReadAllText($secretPath) } | Should -Throw
+            $out = & $script:M { Get-SccacheRemoteConfig } 3>&1
+            @($out | Where-Object { $_ -isnot [System.Management.Automation.WarningRecord] }) | Should -BeNullOrEmpty
+            (@($out | Where-Object { $_ -is [System.Management.Automation.WarningRecord] }) | ForEach-Object Message) -join ' ' | Should -Match 'cannot be read'
+        } finally {
+            $acl = Get-Acl -LiteralPath $secretPath
+            $null = $acl.RemoveAccessRule($deny)
+            Set-Acl -LiteralPath $secretPath -AclObject $acl
+        }
+    }
+    It 'on Windows PowerShell 5.1 does not keep a wider ACL of the file it replaces' -Skip:(-not $IsWindows -or -not (Get-Command powershell.exe -ErrorAction SilentlyContinue)) {
+        # Review finding (PR #34): .NET Framework has no File.Move overwrite, and File.Replace gives the new
+        # content the replaced file's DACL, so a target someone had widened would carry the password under it.
+        $path = Join-Path $env:CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR 'ps51-probe.txt'
+        [System.IO.File]::WriteAllText($path, 'old')
+        $acl = Get-Acl -LiteralPath $path
+        $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new([System.Security.Principal.SecurityIdentifier]::new('S-1-1-0'), 'Read', 'Allow'))
+        Set-Acl -LiteralPath $path -AclObject $acl
+        $everyoneOn = { @((Get-Acl -LiteralPath $path).Access | Where-Object { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -eq 'S-1-1-0' }).Count }
+        & $everyoneOn | Should -Be 1   # positive control
+        $psd1 = Join-Path (Split-Path -Parent $PSScriptRoot) 'CargoTools.psd1'
+        $cmd = "`$ErrorActionPreference = 'Stop'; Import-Module '$psd1'; if ([System.IO.File].GetMethod('Move', [type[]]@([string], [string], [bool]))) { exit 3 }; & (Get-Module CargoTools) { param(`$p) `$null = Write-SccacheRemoteStateFile -Path `$p -Text 'new' } '$path'"
+        $p = Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile', '-NonInteractive', '-Command', $cmd -PassThru -Wait -WindowStyle Hidden
+        $p.ExitCode | Should -Be 0 -Because 'the child must run the .NET Framework path (exit 3 means it had File.Move overwrite)'
+        [System.IO.File]::ReadAllText($path) | Should -Be 'new'
+        & $everyoneOn | Should -Be 0
     }
     It 'tightens the ACL of an existing state file even when its content is unchanged' -Skip:(-not $IsWindows) {
         $path = Join-Path $env:CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR 'acl-probe.txt'
@@ -543,6 +601,32 @@ Describe 'Start-SccacheServer applies the remote state' {
             # No stamp: the next build must still see a level mismatch and retry the store.
             Test-Path -LiteralPath (& $script:M { Get-SccacheRemoteStampPath -Port 43123 }) | Should -BeFalse
         } finally { Set-SccacheTestEnv 'SCCACHE_DIR' $savedDir }
+    }
+    It 'starts a disk-only server on a cold start when the two-level start fails' {
+        # Review finding (PR #34): only the restart path fell back; a host whose first build met a store that
+        # refused the server was left with no cache at all.
+        $conf = Join-Path $env:CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR 'sccache-remote.conf'
+        Set-RemoteState (& $script:M { param($c) New-SccacheRemoteState -Configured $true -DesiredLevels 2 -ConfPath $c -ConfHash 'h2' } $conf)
+        $savedDir = $env:SCCACHE_DIR
+        try {
+            $env:SCCACHE_DIR = Join-Path $TestDrive 'disk'
+            $script:Fake.Listening = $false
+            $script:Fake.NextLevels = 1
+            $script:Fake.FailStarts = 1
+            Start-SccacheServer -WarningAction SilentlyContinue | Should -BeTrue
+            $script:Fake.Started | Should -Be 2
+            Get-Content -LiteralPath $conf -Raw | Should -Match 'chain = \["disk"\]'
+            Test-Path -LiteralPath (& $script:M { Get-SccacheRemoteStampPath -Port 43123 }) | Should -BeFalse
+        } finally { Set-SccacheTestEnv 'SCCACHE_DIR' $savedDir }
+    }
+    It 'with -Force waits for the stopped server to close its port' {
+        # Review finding (PR #34): the explicit restart checked the port once and gave up on a closing socket.
+        Set-RemoteState (& $script:M { New-SccacheRemoteState -Configured $false })
+        $script:Fake.NextLevels = 1
+        $script:Fake.LingerAfterStop = 3
+        Start-SccacheServer -Force -Confirm:$false | Should -BeTrue
+        $script:Fake.Stopped | Should -Be 1
+        $script:Fake.Started | Should -Be 1
     }
     It 'does not restart a matching server, and stamps it if no stamp exists' {
         Set-RemoteState $script:WantTwo

@@ -46,6 +46,12 @@ $Body
         while (-not (Test-Path (Join-Path $dir 'ready')) -and $sw.Elapsed.TotalSeconds -lt 60) { Start-Sleep -Milliseconds 100 }
         [pscustomobject]@{ Process = $p; Dir = $dir }
     }
+    # The ACL tests leave this account with read-only access; give it full control back so TestDrive cleanup
+    # can delete the files (the account owns the folders, so it may rewrite their DACL).
+    function script:Grant-TestOwnerAccess([string]$Path) {
+        $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        & icacls.exe $Path /grant "*${me}:(OI)(CI)F" /T /C /L /Q | Out-Null
+    }
     function script:Send-Go($Child) { [IO.File]::WriteAllText((Join-Path $Child.Dir 'go'), '') }
     function script:Wait-Child($Child) {
         if (-not $Child.Process.WaitForExit(60000)) { $Child.Process.Kill(); throw 'child did not exit' }
@@ -67,6 +73,21 @@ Describe 'Installer sizing defaults' {
     It 'keeps the default job limit above twice the default maxmemory plus 2 GB' {
         $limit = [int64](Get-InstallerDefault 'JobMemoryLimitGB') * 1GB
         $limit | Should -BeGreaterOrEqual (2 * (ConvertTo-RedisMemoryBytes (Get-InstallerDefault 'MaxMemory')) + 2GB)
+    }
+}
+
+Describe 'Installer service definition' {
+    It 'makes the store depend on Tcpip only, never on Tailscale' {
+        # 2026-12-11: with a Tailscale dependency, a Tailscale MSI upgrade on the store host stopped the store for
+        # LAN clients too. Pinned from the script's AST: every "Invoke-Sc config ... depend=" call must name
+        # Tcpip alone. Positive control: the walk finds at least one such call, so the check cannot pass vacuously.
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:Tools 'Install-SccacheRemoteStore.ps1'), [ref]$null, [ref]$null)
+        $calls = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Invoke-Sc' -and (@($n.CommandElements | ForEach-Object { $_.Extent.Text }) -contains 'depend=') }, $true))
+        $calls.Count | Should -BeGreaterThan 0
+        foreach ($c in $calls) {
+            $texts = @($c.CommandElements | ForEach-Object { $_.Extent.Text })
+            $texts[[array]::IndexOf($texts, 'depend=') + 1] | Should -Be 'Tcpip'
+        }
     }
 }
 
@@ -156,15 +177,119 @@ Describe 'Set-SccacheStoreDirectoryAcl' -Skip:(-not $IsWindows) {
         & $sidsOf $file | Should -Contain 'S-1-1-0'
 
         $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-        Set-SccacheStoreDirectoryAcl -Path $dir -ServiceSid $me -ServiceRights 'ReadAndExecute'
+        try {
+            Set-SccacheStoreDirectoryAcl -Path $dir -ServiceSid $me -ServiceRights 'ReadAndExecute' -OwnerSid $me
 
-        $acl = Get-Acl -LiteralPath $dir
-        $acl.AreAccessRulesProtected | Should -BeTrue
-        @(& $sidsOf $dir | Sort-Object -Unique) | Should -Be @(@('S-1-5-18', 'S-1-5-32-544', $me) | Sort-Object)
-        & $sidsOf $file | Should -Not -Contain 'S-1-1-0'
-        @((Get-Acl -LiteralPath $file).Access | Where-Object { -not $_.IsInherited }).Count | Should -Be 0
-        $mine = @($acl.Access | Where-Object { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -eq $me })
-        $mine[0].FileSystemRights.HasFlag([System.Security.AccessControl.FileSystemRights]::Write) | Should -BeFalse
+            $acl = Get-Acl -LiteralPath $dir
+            $acl.AreAccessRulesProtected | Should -BeTrue
+            @(& $sidsOf $dir | Sort-Object -Unique) | Should -Be @(@('S-1-5-18', 'S-1-5-32-544', $me) | Sort-Object)
+            & $sidsOf $file | Should -Not -Contain 'S-1-1-0'
+            @((Get-Acl -LiteralPath $file).Access | Where-Object { -not $_.IsInherited }).Count | Should -Be 0
+            $mine = @($acl.Access | Where-Object { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -eq $me })
+            $mine[0].FileSystemRights.HasFlag([System.Security.AccessControl.FileSystemRights]::Write) | Should -BeFalse
+        } finally { Grant-TestOwnerAccess $dir }
+    }
+
+    It 'does not enter a <Kind> below the folder to reset another path' -ForEach @(@{ Kind = 'Junction' }, @{ Kind = 'SymbolicLink' }) {
+        # Review finding (PR #34): the service can write its data folder, so it could plant a link there; an
+        # elevated reset that followed it would rewrite the ACL of whatever it points at. icacls /reset /T
+        # reset the files behind a junction even with /L, and the target folder of a symbolic link without it.
+        $dir = Join-Path $TestDrive "store-$Kind"
+        $outside = Join-Path $TestDrive "outside-$Kind"
+        $outsideFile = Join-Path $outside 'f.txt'
+        New-Item -ItemType Directory -Path $dir, $outside -Force | Out-Null
+        Set-Content -LiteralPath $outsideFile -Value 'x'
+        $everyone = [System.Security.Principal.SecurityIdentifier]::new('S-1-1-0')
+        foreach ($p in $outside, $outsideFile) {
+            $acl = Get-Acl -LiteralPath $p
+            $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($everyone, 'Modify', 'Allow'))
+            Set-Acl -LiteralPath $p -AclObject $acl
+        }
+        try { New-Item -ItemType $Kind -Path (Join-Path $dir 'link') -Target $outside -ErrorAction Stop | Out-Null }
+        catch { Set-ItResult -Skipped -Because "this account cannot create a $Kind ($($_.Exception.Message))"; return }
+        $everyoneOn = { param($p) @((Get-Acl -LiteralPath $p).Access | Where-Object { -not $_.IsInherited -and $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -eq 'S-1-1-0' }).Count }
+        & $everyoneOn $outside | Should -Be 1       # positive controls
+        & $everyoneOn $outsideFile | Should -Be 1
+        $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        try {
+            Set-SccacheStoreDirectoryAcl -Path $dir -ServiceSid $me -ServiceRights 'Modify' -OwnerSid $me
+            & $everyoneOn $outside | Should -Be 1
+            & $everyoneOn $outsideFile | Should -Be 1
+        } finally { Grant-TestOwnerAccess $dir }
+    }
+
+    It 'with -NoRecurse sets the folder and leaves what is below it alone' {
+        # The installer restricts the data root this way, so the live data folder never loses Modify mid-install.
+        $dir = Join-Path $TestDrive 'store-norecurse'
+        $sub = Join-Path $dir 'data'
+        New-Item -ItemType Directory -Path $sub -Force | Out-Null
+        $everyone = [System.Security.Principal.SecurityIdentifier]::new('S-1-1-0')
+        $acl = Get-Acl -LiteralPath $sub
+        $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($everyone, 'Modify', 'Allow'))
+        Set-Acl -LiteralPath $sub -AclObject $acl
+        $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        try {
+            Set-SccacheStoreDirectoryAcl -Path $dir -ServiceSid $me -ServiceRights 'ReadAndExecute' -OwnerSid $me -NoRecurse
+            (Get-Acl -LiteralPath $dir).AreAccessRulesProtected | Should -BeTrue
+            @((Get-Acl -LiteralPath $sub).Access | Where-Object { -not $_.IsInherited }).Count | Should -BeGreaterThan 0
+            # Positive control: without -NoRecurse the explicit entry below is reset away.
+            Set-SccacheStoreDirectoryAcl -Path $dir -ServiceSid $me -ServiceRights 'ReadAndExecute' -OwnerSid $me
+            @((Get-Acl -LiteralPath $sub).Access | Where-Object { -not $_.IsInherited }).Count | Should -Be 0
+        } finally { Grant-TestOwnerAccess $dir }
+    }
+
+    It 'makes Administrators the owner by default' {
+        # An owner can always rewrite the DACL, so a folder left owned by another account is not restricted.
+        $fn = (Get-Item function:Set-SccacheStoreDirectoryAcl).ScriptBlock.Ast
+        $p = $fn.Body.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'OwnerSid' }
+        $p.DefaultValue.SafeGetValue() | Should -Be 'S-1-5-32-544'
+    }
+
+    It 'changes the owner when the caller may (elevated)' -Skip:(-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        $dir = Join-Path $TestDrive 'store-owner'
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $ownerOf = { (Get-Acl -LiteralPath $dir).GetOwner([System.Security.Principal.SecurityIdentifier]).Value }
+        try {
+            # Positive control: the owner can be moved to this account, so the next check sees a real change.
+            Set-SccacheStoreDirectoryAcl -Path $dir -ServiceSid $me -ServiceRights 'ReadAndExecute' -OwnerSid $me
+            & $ownerOf | Should -Be $me
+            Set-SccacheStoreDirectoryAcl -Path $dir -ServiceSid $me -ServiceRights 'ReadAndExecute'
+            & $ownerOf | Should -Be 'S-1-5-32-544'
+        } finally { Grant-TestOwnerAccess $dir }
+    }
+}
+
+Describe 'Stop-SccacheStoreService and Restart-SccacheStoreService' {
+    # The Redis wrapper's stop is reported as failed although the service ends Stopped (store host, PR #34);
+    # a bare Restart-Service under ErrorAction Stop aborted. These pin the tolerant path and its limit.
+    BeforeEach {
+        $script:Svc = [pscustomobject]@{ Status = 'Running'; Waited = 0; WaitThrows = $false }
+        $script:Svc | Add-Member -MemberType ScriptMethod -Name WaitForStatus -Value {
+            param($status, $timeout)
+            $this.Waited++
+            if ($this.WaitThrows) { throw [System.ServiceProcess.TimeoutException]::new('fixture: never stopped') }
+            $this.Status = $status
+        }
+        Mock Get-Service { $script:Svc }
+        Mock Stop-Service { throw 'fixture: Service ''x'' cannot be stopped' }
+        Mock Start-Service { }
+    }
+    It 'waits for Stopped and starts again when the stop is reported as failed' {
+        { Restart-SccacheStoreService -Name 'fixture-svc' } | Should -Not -Throw
+        $script:Svc.Waited | Should -Be 1
+        Should -Invoke Start-Service -Times 1 -Exactly
+    }
+    It 'throws and does not start when the service never stops' {
+        $script:Svc.WaitThrows = $true
+        { Restart-SccacheStoreService -Name 'fixture-svc' -StopTimeoutSeconds 1 } | Should -Throw
+        Should -Invoke Start-Service -Times 0 -Exactly
+    }
+    It 'does not stop a service that is already stopped' {
+        $script:Svc.Status = 'Stopped'
+        Stop-SccacheStoreService -Name 'fixture-svc'
+        Should -Invoke Stop-Service -Times 0 -Exactly
+        $script:Svc.Waited | Should -Be 0
     }
 }
 
@@ -238,11 +363,52 @@ Start-Sleep -Seconds 20
             Wait-Child $bounded | Should -Not -Be 0
         } finally { Stop-Process -Id $bounded.Process.Id -ErrorAction SilentlyContinue }
     }
+
+    It 'leaves the bounded process a query-only handle to its job' {
+        # Review finding (PR #34): the handle that keeps the job's name alive was duplicated with the creator's
+        # full access, so the store process could clear its own memory limit (JOB_OBJECT_SET_ATTRIBUTES, 0x10).
+        $child = Start-GatedChild -Body 'Start-Sleep -Seconds 1'
+        try {
+            $null = Set-SccacheStoreProcessBound -ProcessId $child.Process.Id -JobName $script:JobName -JobMemoryLimitBytes 2GB
+            $masks = @(Get-SccacheStoreJobHandleAccess -ProcessId $child.Process.Id -JobName $script:JobName)
+            # Positive control: the handle snapshot finds the one handle the bound left in the process.
+            $masks.Count | Should -Be 1
+            $masks[0] | Should -Be 0x4
+            ($masks[0] -band 0x10) | Should -Be 0
+        } finally { Stop-Process -Id $child.Process.Id -ErrorAction SilentlyContinue }
+    }
+
+    It 'creates the job with an access list of SYSTEM and Administrators only' {
+        # Review finding (PR #34): the default DACL named only the creating account, so a job made by the
+        # SYSTEM watchdog could refuse the elevated installer, and the other way round.
+        Get-SccacheStoreJobSddl -JobName $script:JobName | Should -BeNullOrEmpty   # positive control: no job yet
+        $child = Start-GatedChild -Body 'Start-Sleep -Seconds 1'
+        try {
+            $null = Set-SccacheStoreProcessBound -ProcessId $child.Process.Id -JobName $script:JobName -JobMemoryLimitBytes 2GB
+            $sddl = Get-SccacheStoreJobSddl -JobName $script:JobName
+            $sddl | Should -Match '^D:P'
+            $trustees = @([regex]::Matches($sddl, '\(A;[^;]*;[^;]*;;;([^)]+)\)') | ForEach-Object { $_.Groups[1].Value } | Sort-Object)
+            $trustees | Should -Be @('BA', 'SY')
+        } finally { Stop-Process -Id $child.Process.Id -ErrorAction SilentlyContinue }
+    }
 }
 
 Describe 'Get-SccacheStoreServerProcessId' -Skip:(-not $IsWindows) {
     It 'returns nothing for a running service that has no redis-server child' {
         Get-SccacheStoreServerProcessId -ServiceName 'EventLog' | Should -BeNullOrEmpty
+    }
+    It 'returns nothing, without throwing, when the process exits before its owner is read' {
+        # Review finding (PR #34): a restart between the process query and GetOwner aborted the watchdog.
+        Mock Get-CimInstance -ParameterFilter { $ClassName -eq 'Win32_Service' } { [pscustomobject]@{ ProcessId = 4242 } }
+        # A client-only CIM instance: Invoke-CimMethod's -InputObject binds only a real CimInstance.
+        Mock Get-CimInstance -ParameterFilter { $ClassName -eq 'Win32_Process' } { New-CimInstance -ClassName Win32_Process -Property @{ ProcessId = [uint32]4343 } -ClientOnly }
+        Mock Invoke-CimMethod { throw [Microsoft.Management.Infrastructure.CimException]::new('fixture: Not found') }
+        { Get-SccacheStoreServerProcessId -ServiceName 'fixture-svc' } | Should -Not -Throw
+        Get-SccacheStoreServerProcessId -ServiceName 'fixture-svc' | Should -BeNullOrEmpty
+        Should -Invoke Invoke-CimMethod -Times 2 -Exactly
+        # Positive control: with the right owner the same fixture returns the PID.
+        Mock Invoke-CimMethod { [pscustomobject]@{ ReturnValue = 0; Domain = 'NT SERVICE'; User = 'fixture-svc' } }
+        Get-SccacheStoreServerProcessId -ServiceName 'fixture-svc' | Should -Be 4343
     }
     It 'refuses a service name that could change the WMI query' {
         { Get-SccacheStoreServerProcessId -ServiceName "x' OR Name LIKE '%" } | Should -Throw

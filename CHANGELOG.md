@@ -13,16 +13,22 @@
   the managed cargo `[env]`. New command `Get-SccacheRemoteStatus`. Hosts without a config are unchanged.
   The store installer and its bind watchdog are in `tools/`. Measured: with no probe, a black-holed store
   failed the build, and a 2 s IO timeout took a 12 s cold build to 31 s. An empty local disk got 12 of 12 hits
-  from the store. `Tests/SccacheRemote.Tests.ps1`: 55 tests, all failing on the previous main, plus an opt-in
+  from the store. `Tests/SccacheRemote.Tests.ps1`: 60 tests, all failing on the previous main, plus an opt-in
   fleet-store positive control with a negative control. Files that run the real `Initialize-CargoEnv` now
   isolate the remote state (`Tests/Support/SccacheRemoteIsolation.ps1`). See `docs/remote-sccache.md`.
   The store defaults to 16 GB `maxmemory` and one snapshot every 6 hours. The installer puts `redis-server` in a
   job object (BelowNormal priority, 36 GB job-wide commit limit, re-applied by the bind watchdog after a
   restart), replaces each store folder's whole access list before writing, and reconciles an existing service.
   sccache backend environment variables turn the remote level off (sccache would merge them into the chain),
-  server state is kept per port, and a server that will not start with the store is started disk-only.
-  `Tests/SccacheRemoteStore.Tests.ps1`: 16 tests for the store helpers, including a job-object allocation that
-  fails over its limit while an unbounded control succeeds.
+  server state is kept per port, and a server that will not start with the store is started disk-only, on a
+  first start as on a restart. The job admits only SYSTEM and Administrators and the store holds a query-only
+  handle to it. The folder reset skips junctions and symbolic links (`icacls /reset /T` followed them, measured).
+  On Windows PowerShell 5.1 the state-file replace failed outright (`File.Replace` got `""` for its backup
+  path) and would have kept a widened ACL; both are fixed. The store service depends on `Tcpip` only: with a
+  `Tailscale` dependency, the 2026-12-11 Tailscale upgrade on the store host stopped the store, and the bind
+  watchdog already adds the tailnet address once it exists. `Tests/SccacheRemoteStore.Tests.ps1`: 29 tests for
+  the store helpers and the installer's service definition, including a job-object allocation that fails over
+  its limit while an unbounded control succeeds.
 - **Perf: the C# helper assembly is cached on disk instead of compiled on every import.** `Private/Common.ps1`
   compiled `ShellEscape`, `ProcessMutex` and `FileCopy` with `Add-Type` in each new process, about 0.9 s of a
   2.0 s import, and the cargo wrappers import the module for every command. The first import now compiles once

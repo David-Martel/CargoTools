@@ -58,14 +58,19 @@ $missing = @($want | Where-Object { $_ -notin $listening })
 if ($current -ne "bind $bindLine") {
     $conf = $conf | ForEach-Object { if ($_ -match '^bind\s') { "bind $bindLine" } else { $_ } }
     $tmp = "$confPath.tmp"
-    [IO.File]::WriteAllText($tmp, (($conf -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding $false))
-    [IO.File]::Move($tmp, $confPath, $true)
+    try {
+        [IO.File]::WriteAllText($tmp, (($conf -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding $false))
+        [IO.File]::Move($tmp, $confPath, $true)
+    } finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue } }
     Write-BindLog "bind line updated ($($want.Count) interface addresses)"
 }
 
-if ($svc.Status -ne 'Running') {
+if ($svc.Status -eq 'Stopped') {
     Start-Service -Name $state.ServiceName
-    Write-BindLog "service was $($svc.Status); started"
+    Write-BindLog 'service was stopped; started'
+} elseif ($svc.Status -ne 'Running') {
+    # StartPending, StopPending and the like: service control is already acting; check again next run.
+    Write-BindLog "service is $($svc.Status); left alone"
 } elseif ($missing.Count -gt 0 -and '127.0.0.1' -notin $listening) {
     # Nothing listens yet, loopback included: Redis is still starting or loading its snapshot (about 35 s at
     # 16 GB). A restart now would only start the load again.

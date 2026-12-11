@@ -149,6 +149,7 @@ FileList = @(
     'docs\\remote-sccache.md',
     'tools\\Install-SccacheRemoteStore.ps1',
     'tools\\Test-SccacheRemoteStoreBind.ps1',
+    'tools\\SccacheRemoteStoreLib.ps1',
     'Public\\Initialize-RustDefaults.ps1',
     'Public\\Initialize-ProjectCargoConfig.ps1',
     'Public\\Install-CargoAccelerationToolset.ps1',

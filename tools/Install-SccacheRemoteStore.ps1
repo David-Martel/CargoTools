@@ -135,9 +135,14 @@ function Get-BindAddresses {
 }
 
 function Set-RestrictedAcl {
-    param([string]$Path, [System.Security.AccessControl.FileSystemRights]$ServiceRights)
+    param([string]$Path, [System.Security.AccessControl.FileSystemRights]$ServiceRights, [switch]$NoRecurse)
     $serviceSid = ([System.Security.Principal.NTAccount]$serviceAccount).Translate([System.Security.Principal.SecurityIdentifier])
-    Set-SccacheStoreDirectoryAcl -Path $Path -ServiceSid $serviceSid.Value -ServiceRights $ServiceRights
+    Set-SccacheStoreDirectoryAcl -Path $Path -ServiceSid $serviceSid.Value -ServiceRights $ServiceRights -NoRecurse:$NoRecurse
+}
+
+function Invoke-Sc {
+    & sc.exe @args | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "sc.exe $($args[0]) $ServiceName failed (exit $LASTEXITCODE)" }
 }
 
 if ($Uninstall) {
@@ -151,8 +156,8 @@ if ($Uninstall) {
     $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
     if ($svc) {
         if ($PSCmdlet.ShouldProcess($ServiceName, 'Stop and delete service')) {
-            if ($svc.Status -ne 'Stopped') { Stop-Service -Name $ServiceName -Force }
-            & sc.exe delete $ServiceName | Out-Null
+            Stop-SccacheStoreService -Name $ServiceName
+            Invoke-Sc delete $ServiceName
         }
     }
     $conf = Join-Path $RedisHome "$ServiceName.conf"
@@ -209,11 +214,6 @@ if ($PSCmdlet.ShouldProcess($DataDir, 'Create ops and data folders')) {
     foreach ($d in $DataDir, $opsDir, $storeDir) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
 }
 
-function Invoke-Sc {
-    & sc.exe @args | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "sc.exe $($args[0]) $ServiceName failed (exit $LASTEXITCODE)" }
-}
-
 $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
 $binPath = "`"$redisService`" -c `"$confPath`""
 if (-not $svc -and $PSCmdlet.ShouldProcess($ServiceName, 'Create service')) {
@@ -226,13 +226,17 @@ if ($PSCmdlet.ShouldProcess($ServiceName, 'Reconcile service definition')) {
     Invoke-Sc description $ServiceName 'Shared sccache store for fleet Rust builds. Managed by CargoTools tools/Install-SccacheRemoteStore.ps1.'
     Invoke-Sc failure $ServiceName reset= 86400 actions= restart/5000/restart/30000/restart/120000
     Invoke-Sc sidtype $ServiceName unrestricted
-    $depend = if (Get-Service -Name 'Tailscale' -ErrorAction SilentlyContinue) { 'Tcpip/Tailscale' } else { 'Tcpip' }
-    Invoke-Sc config $ServiceName depend= $depend
+    # Tcpip only. A Tailscale dependency made every Tailscale stop (an upgrade, a restart) stop the store for
+    # LAN clients too: on 2026-12-11 a Tailscale MSI upgrade took it down until the watchdog started it again.
+    # The bind watchdog adds the tailnet address once it exists, so the store never needs Tailscale to start.
+    Invoke-Sc config $ServiceName depend= Tcpip
 }
 
 if ($PSCmdlet.ShouldProcess($opsDir, 'Write configuration and restrict ACLs')) {
     # Restrict first, so the ACL digests and the SYSTEM-run scripts are never written under a wider ACL.
-    Set-RestrictedAcl -Path $DataDir -ServiceRights 'ReadAndExecute'
+    # The root is not recursed: resetting below it would briefly take Modify away from the live data folder and
+    # the protection off ops and data until the next two lines (review finding, PR #34).
+    Set-RestrictedAcl -Path $DataDir -ServiceRights 'ReadAndExecute' -NoRecurse
     Set-RestrictedAcl -Path $opsDir -ServiceRights 'ReadAndExecute'
     Set-RestrictedAcl -Path $storeDir -ServiceRights 'Modify'
     $utf8 = New-Object System.Text.UTF8Encoding $false
@@ -250,8 +254,7 @@ if ($PSCmdlet.ShouldProcess($opsDir, 'Write configuration and restrict ACLs')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $opsDir -Force
     }
     # Copy-Item can carry the source file's explicit entries; reset everything in ops to the folder's DACL.
-    & icacls.exe (Join-Path $opsDir '*') /reset /T /C /Q | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "icacls /reset failed below $opsDir (exit $LASTEXITCODE)" }
+    Reset-SccacheStoreChildAcl -Path $opsDir
 }
 
 if ($PSCmdlet.ShouldProcess($firewallRuleName, 'Create or update inbound rule')) {

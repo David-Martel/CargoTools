@@ -65,7 +65,8 @@ function Resolve-SccacheRemoteUserPath {
 function Read-SccacheRemoteJson {
     param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path)) { return $null }
-    try { return (Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json) } catch { return $null }
+    # Shared read, so a concurrent atomic replace of the probe or stamp file does not hit a sharing violation.
+    try { return (Read-SccacheRemoteSharedText -Path $Path | ConvertFrom-Json) } catch { return $null }
 }
 
 function Get-SccacheRemoteField {
@@ -118,10 +119,17 @@ function Get-SccacheRemoteConfig {
         Write-Warning "[sccache-remote] Password file named in $Path not found; remote level disabled."
         return $null
     }
-    if (-not "$(Get-Content -LiteralPath $passwordFile -Raw)".Trim()) {
+    try {
+        $passwordText = "$(Get-Content -LiteralPath $passwordFile -Raw -ErrorAction Stop)"
+    } catch {
+        Write-Warning "[sccache-remote] Password file named in $Path cannot be read; remote level disabled."
+        return $null
+    }
+    if (-not $passwordText.Trim()) {
         Write-Warning "[sccache-remote] Password file named in $Path is empty; remote level disabled."
         return $null
     }
+    $passwordText = $null
     try {
         $ioTimeout = [int](Get-SccacheRemoteField $raw 'ioTimeoutSecs' 1)
         $preflight = [int](Get-SccacheRemoteField $raw 'preflightTimeoutMs' 400)
@@ -418,7 +426,9 @@ function Write-SccacheRemoteStateFile {
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][AllowEmptyString()][string]$Text)
     $dir = Split-Path -Parent $Path
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-    if ((Test-Path -LiteralPath $Path) -and ((Read-SccacheRemoteSharedText -Path $Path) -ceq $Text)) {
+    # Another build can delete the file (rollback) between the check and the read; treat that as changed.
+    $current = try { if (Test-Path -LiteralPath $Path) { Read-SccacheRemoteSharedText -Path $Path } } catch [System.IO.FileNotFoundException] { $null }
+    if ($null -ne $current -and $current -ceq $Text) {
         # Same content, but the file may have been restored or pre-created with a wider ACL: tighten it anyway.
         Set-SccacheRemoteFileAcl -Path $Path
         return $false
@@ -432,10 +442,21 @@ function Write-SccacheRemoteStateFile {
         # first, so a server starting in between would find no config.
         if ([System.IO.File].GetMethod('Move', [type[]]@([string], [string], [bool]))) {
             [System.IO.File]::Move($tmp, $Path, $true)
-        } elseif (Test-Path -LiteralPath $Path) {
-            [System.IO.File]::Replace($tmp, $Path, $null)
         } else {
-            [System.IO.File]::Move($tmp, $Path)
+            # Windows PowerShell 5.1 (.NET Framework): File.Replace copies the REPLACED file's DACL onto the new
+            # content, so a target with a wider ACL would carry the password under it. Tighten the target first
+            # (review finding, PR #34). A target created by another build after the check is replaced instead.
+            $moved = $false
+            if (-not (Test-Path -LiteralPath $Path)) {
+                try { [System.IO.File]::Move($tmp, $Path); $moved = $true } catch [System.IO.IOException] { $moved = $false }
+            }
+            if (-not $moved) {
+                Set-SccacheRemoteFileAcl -Path $Path
+                # [NullString]::Value: a bare $null reaches a .NET string parameter as "" (no backup file
+                # wanted), which File.Replace rejects as an illegal path.
+                [System.IO.File]::Replace($tmp, $Path, [NullString]::Value)
+            }
+            Set-SccacheRemoteFileAcl -Path $Path
         }
     } finally {
         if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
@@ -512,6 +533,13 @@ function Set-SccacheRemoteEnv {
 
     $confPath = Get-SccacheRemoteGeneratedConfPath
     $config = Get-SccacheRemoteConfig -Path $ConfigPath
+    if ($config -and $env:SCCACHE_CONF -and $env:SCCACHE_CONF -ne $confPath) {
+        # A build with its own sccache config is left alone entirely, before any other check: the backend
+        # check below would otherwise roll back the host's generated config for a one-off build.
+        Write-Warning "[sccache-remote] SCCACHE_CONF is set by the caller ($env:SCCACHE_CONF); leaving it and skipping the remote level."
+        $script:SccacheRemoteState = New-SccacheRemoteState -Configured $false -Skipped $true
+        return $script:SccacheRemoteState
+    }
     $backendVars = @(if ($config) { Get-SccacheBackendEnvName })
     if ($backendVars.Count -gt 0) {
         # sccache lets environment variables override its config file, backend by backend. A leftover
@@ -537,11 +565,6 @@ function Set-SccacheRemoteEnv {
         })
         $rollbackPort = if ($rollbackPorts.Count -gt 0) { $rollbackPorts } else { $null }
         $script:SccacheRemoteState = New-SccacheRemoteState -Configured $false -RollbackPort $rollbackPort
-        return $script:SccacheRemoteState
-    }
-    if ($env:SCCACHE_CONF -and $env:SCCACHE_CONF -ne $confPath) {
-        Write-Warning "[sccache-remote] SCCACHE_CONF is set by the caller ($env:SCCACHE_CONF); leaving it and skipping the remote level."
-        $script:SccacheRemoteState = New-SccacheRemoteState -Configured $false -Skipped $true
         return $script:SccacheRemoteState
     }
 

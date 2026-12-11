@@ -89,33 +89,42 @@ user sccache-ro on #$RoHash ~sccache* resetchannels -@all $session $read
 "@ -replace "`r`n", "`n"
 }
 
-function Restart-SccacheStoreService {
+function Stop-SccacheStoreService {
     # The Redis for Windows wrapper stops Redis with an unauthenticated SHUTDOWN, which the store refuses
     # (default user off), then kills it after 10 s. Service control can report that stop as failed although
-    # the service ends Stopped (seen on the store host), so a bare Restart-Service under ErrorAction Stop
-    # aborts. Stop, wait for Stopped, then start; throw only if it never stops.
+    # the service ends Stopped (seen on the store host), so a bare Stop-Service under ErrorAction Stop aborts.
+    # Stop, then wait for Stopped; throw only if it never stops.
     param([Parameter(Mandatory)][string]$Name, [int]$StopTimeoutSeconds = 60)
     $svc = Get-Service -Name $Name -ErrorAction Stop
-    if ($svc.Status -ne 'Stopped') {
-        try { Stop-Service -Name $Name -Force -ErrorAction Stop } catch { Write-Verbose "Stop-Service $Name reported: $($_.Exception.Message)" }
-        $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds($StopTimeoutSeconds))
-    }
+    if ($svc.Status -eq 'Stopped') { return }
+    try { Stop-Service -Name $Name -Force -ErrorAction Stop } catch { Write-Verbose "Stop-Service $Name reported: $($_.Exception.Message)" }
+    $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds($StopTimeoutSeconds))
+}
+
+function Restart-SccacheStoreService {
+    param([Parameter(Mandatory)][string]$Name, [int]$StopTimeoutSeconds = 60)
+    Stop-SccacheStoreService -Name $Name -StopTimeoutSeconds $StopTimeoutSeconds
     Start-Service -Name $Name -ErrorAction Stop
 }
 
 function Set-SccacheStoreDirectoryAcl {
     # Replaces the folder's whole DACL: SYSTEM and Administrators full, the service SID $ServiceRights, nothing
     # else, inheritance off. icacls /inheritance:r /grant:r kept any other explicit entry (review finding,
-    # PR #34), and the ops folder holds a script that SYSTEM runs every 15 minutes. Every file and folder below
-    # is then reset to inherit only this. SIDs keep the result independent of the display language.
+    # PR #34), and the ops folder holds a script that SYSTEM runs every 15 minutes. The owner is set too (an
+    # owner can always rewrite the DACL). Unless -NoRecurse, every file and folder below is then reset to inherit
+    # only this, without entering links (Reset-SccacheStoreChildAcl). SIDs keep the result independent of the
+    # display language.
     param(
         [Parameter(Mandatory)][string]$Path,
         [Parameter(Mandatory)][string]$ServiceSid,
-        [Parameter(Mandatory)][System.Security.AccessControl.FileSystemRights]$ServiceRights
+        [Parameter(Mandatory)][System.Security.AccessControl.FileSystemRights]$ServiceRights,
+        [string]$OwnerSid = 'S-1-5-32-544',
+        [switch]$NoRecurse
     )
     $inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
     $none = [System.Security.AccessControl.PropagationFlags]::None
     $sec = [System.Security.AccessControl.DirectorySecurity]::new()
+    $sec.SetOwner([System.Security.Principal.SecurityIdentifier]::new($OwnerSid))
     $sec.SetAccessRuleProtection($true, $false)
     foreach ($grant in @(@('S-1-5-18', 'FullControl'), @('S-1-5-32-544', 'FullControl'), @($ServiceSid, $ServiceRights))) {
         $sid = [System.Security.Principal.SecurityIdentifier]::new($grant[0])
@@ -123,9 +132,31 @@ function Set-SccacheStoreDirectoryAcl {
         $sec.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($sid, $rights, $inherit, $none, 'Allow'))
     }
     [System.IO.FileSystemAclExtensions]::SetAccessControl([System.IO.DirectoryInfo]::new($Path), $sec)
-    if (Get-ChildItem -LiteralPath $Path -Force | Select-Object -First 1) {
-        & icacls.exe ([IO.Path]::Combine($Path, '*')) /reset /T /C /Q | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "icacls /reset failed below $Path (exit $LASTEXITCODE)" }
+    if (-not $NoRecurse) { Reset-SccacheStoreChildAcl -Path $Path }
+}
+
+function Reset-SccacheStoreChildAcl {
+    # Makes every file and folder below $Path inherit only from it: explicit entries are removed and
+    # inheritance is turned on. Junctions and symbolic links are neither changed nor entered. icacls /reset /T
+    # could not be made safe: measured on Windows 11, it resets the files behind a junction with or without /L,
+    # and without /L the folder a symbolic link points at too (review finding, PR #34: the service can write its
+    # data folder and so could plant either). A link swapped in between the check and the change of one item is
+    # a remaining race, narrow and open only to code already running as the service.
+    param([Parameter(Mandatory)][string]$Path)
+    $reparse = [System.IO.FileAttributes]::ReparsePoint
+    $pending = [System.Collections.Generic.Queue[System.IO.DirectoryInfo]]::new()
+    $pending.Enqueue([System.IO.DirectoryInfo]::new($Path))
+    while ($pending.Count -gt 0) {
+        foreach ($item in $pending.Dequeue().EnumerateFileSystemInfos()) {
+            if ($item.Attributes.HasFlag($reparse)) { continue }
+            $acl = [System.IO.FileSystemAclExtensions]::GetAccessControl($item, [System.Security.AccessControl.AccessControlSections]::Access)
+            $acl.SetAccessRuleProtection($false, $false)
+            foreach ($rule in @($acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))) {
+                $null = $acl.RemoveAccessRuleSpecific($rule)
+            }
+            [System.IO.FileSystemAclExtensions]::SetAccessControl($item, $acl)
+            if ($item -is [System.IO.DirectoryInfo]) { $pending.Enqueue($item) }
+        }
     }
 }
 
@@ -153,9 +184,33 @@ namespace CargoTools {
         const uint PROCESS_SET_QUOTA = 0x0100;
         const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
         const int ERROR_ALREADY_EXISTS = 183;
-        const uint JOB_OBJECT_QUERY = 0x0004;
+        public const uint JOB_OBJECT_QUERY = 0x0004;
+        public const uint JOB_OBJECT_SET_ATTRIBUTES = 0x0010;
         const uint PROCESS_DUP_HANDLE = 0x0040;
+        const uint PROCESS_QUERY_INFORMATION = 0x0400;
         const uint DUPLICATE_SAME_ACCESS = 0x0002;
+        const uint DACL_SECURITY_INFORMATION = 0x4;
+        // Only SYSTEM and Administrators may open the job: the bind watchdog (SYSTEM) and an elevated installer
+        // must both be able to update it, whichever of them created it after a reboot.
+        public const string JobSddl = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct SecurityAttributes {
+            public int Length;
+            public IntPtr SecurityDescriptor;
+            public bool InheritHandle;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct HandleEntry {
+            public IntPtr HandleValue;
+            public UIntPtr HandleCount;
+            public UIntPtr PointerCount;
+            public uint GrantedAccess;
+            public uint ObjectTypeIndex;
+            public uint HandleAttributes;
+            public uint Reserved;
+        }
 
         [StructLayout(LayoutKind.Sequential)]
         struct BasicLimit {
@@ -187,7 +242,23 @@ namespace CargoTools {
         }
 
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-        static extern SafeFileHandle CreateJobObjectW(IntPtr attributes, string name);
+        static extern SafeFileHandle CreateJobObjectW(ref SecurityAttributes attributes, string name);
+        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl, uint revision, out IntPtr descriptor, IntPtr size);
+        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        static extern bool ConvertSecurityDescriptorToStringSecurityDescriptorW(byte[] descriptor, uint revision, uint info, out IntPtr sddl, IntPtr length);
+        [DllImport("advapi32.dll", SetLastError = true)]
+        static extern bool GetKernelObjectSecurity(SafeFileHandle handle, uint info, byte[] descriptor, uint length, out uint needed);
+        [DllImport("kernel32.dll")]
+        static extern IntPtr LocalFree(IntPtr memory);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool CloseHandle(IntPtr handle);
+        [DllImport("kernelbase.dll")]
+        static extern bool CompareObjectHandles(IntPtr first, SafeFileHandle second);
+        [DllImport("ntdll.dll")]
+        static extern int NtQueryInformationProcess(SafeFileHandle process, int infoClass, IntPtr info, int length, out int returned);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool DuplicateHandle(SafeFileHandle sourceProcess, IntPtr source, IntPtr targetProcess, out IntPtr target, uint access, bool inherit, uint options);
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         static extern SafeFileHandle OpenJobObjectW(uint access, bool inherit, string name);
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -214,9 +285,18 @@ namespace CargoTools {
         // so the watchdog calls this on every run and a changed setting takes effect without a restart.
         public static StoreJobResult Apply(int processId, string name, ulong jobMemoryLimit, uint priorityClass) {
             var result = new StoreJobResult();
-            using (var job = CreateJobObjectW(IntPtr.Zero, name)) {
-                if (job.IsInvalid) throw Fail("CreateJobObject");
-                result.OpenedExisting = Marshal.GetLastWin32Error() == ERROR_ALREADY_EXISTS;
+            IntPtr descriptor;
+            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(JobSddl, 1, out descriptor, IntPtr.Zero)) throw Fail("ConvertStringSecurityDescriptor");
+            var attributes = new SecurityAttributes { Length = Marshal.SizeOf(typeof(SecurityAttributes)), SecurityDescriptor = descriptor };
+            SafeFileHandle created;
+            int createError;
+            try {
+                created = CreateJobObjectW(ref attributes, name);
+                createError = Marshal.GetLastWin32Error();
+            } finally { LocalFree(descriptor); }
+            using (var job = created) {
+                if (job.IsInvalid) throw new System.ComponentModel.Win32Exception(createError, "CreateJobObject");
+                result.OpenedExisting = createError == ERROR_ALREADY_EXISTS;
                 var info = new ExtendedLimit();
                 if (jobMemoryLimit > 0) {
                     info.Basic.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
@@ -239,8 +319,10 @@ namespace CargoTools {
                         // its processes (measured: the next run found no job by that name and nested a second
                         // one). Giving the bounded process a handle keeps the name for exactly its lifetime, so
                         // the next run finds the job, sees the process in it and only refreshes the limits.
+                        // The copy is query-only: with the creator's full access the store process could clear its
+                        // own limits (review finding, PR #34). Any handle keeps the name.
                         IntPtr copy;
-                        if (!DuplicateHandle(GetCurrentProcess(), job, process, out copy, 0, false, DUPLICATE_SAME_ACCESS)) throw Fail("DuplicateHandle");
+                        if (!DuplicateHandle(GetCurrentProcess(), job, process, out copy, JOB_OBJECT_QUERY, false, 0)) throw Fail("DuplicateHandle");
                     }
                 }
                 ExtendedLimit now;
@@ -263,6 +345,53 @@ namespace CargoTools {
                     return inJob;
                 }
             }
+        }
+
+        // The named job's DACL as SDDL, or null when the job does not exist.
+        public static string GetSddl(string name) {
+            using (var job = OpenJobObjectW(0x00020000 /* READ_CONTROL */, false, name)) {
+                if (job.IsInvalid) return null;
+                uint needed;
+                GetKernelObjectSecurity(job, DACL_SECURITY_INFORMATION, null, 0, out needed);
+                var buffer = new byte[needed];
+                if (!GetKernelObjectSecurity(job, DACL_SECURITY_INFORMATION, buffer, needed, out needed)) throw Fail("GetKernelObjectSecurity");
+                IntPtr text;
+                if (!ConvertSecurityDescriptorToStringSecurityDescriptorW(buffer, 1, DACL_SECURITY_INFORMATION, out text, IntPtr.Zero)) throw Fail("ConvertSecurityDescriptorToString");
+                try { return Marshal.PtrToStringUni(text); } finally { LocalFree(text); }
+            }
+        }
+
+        // Access masks of every handle the process holds to the named job (test support: proves what the bounded
+        // process can do to its own job). Uses the process handle snapshot and CompareObjectHandles.
+        public static uint[] HandleAccessTo(int processId, string name) {
+            var found = new System.Collections.Generic.List<uint>();
+            using (var job = OpenJobObjectW(JOB_OBJECT_QUERY, false, name))
+            using (var process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_DUP_HANDLE, false, processId)) {
+                if (job.IsInvalid) throw Fail("OpenJobObject " + name);
+                if (process.IsInvalid) throw Fail("OpenProcess " + processId);
+                int size = 1 << 16, returned;
+                IntPtr buffer = IntPtr.Zero;
+                try {
+                    while (true) {
+                        buffer = Marshal.AllocHGlobal(size);
+                        int status = NtQueryInformationProcess(process, 51 /* ProcessHandleInformation */, buffer, size, out returned);
+                        if (status == 0) break;
+                        Marshal.FreeHGlobal(buffer); buffer = IntPtr.Zero;
+                        if (status != unchecked((int)0xC0000004)) throw new InvalidOperationException("NtQueryInformationProcess status 0x" + status.ToString("X8"));
+                        size = Math.Max(size * 2, returned);
+                    }
+                    long count = Marshal.ReadIntPtr(buffer).ToInt64();
+                    int entrySize = Marshal.SizeOf(typeof(HandleEntry));
+                    IntPtr first = IntPtr.Add(buffer, 2 * IntPtr.Size);
+                    for (long i = 0; i < count; i++) {
+                        var entry = (HandleEntry)Marshal.PtrToStructure(IntPtr.Add(first, (int)(i * entrySize)), typeof(HandleEntry));
+                        IntPtr mine;
+                        if (!DuplicateHandle(process, entry.HandleValue, GetCurrentProcess(), out mine, 0, false, DUPLICATE_SAME_ACCESS)) continue;
+                        try { if (CompareObjectHandles(mine, job)) found.Add(entry.GrantedAccess); } finally { CloseHandle(mine); }
+                    }
+                } finally { if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer); }
+            }
+            return found.ToArray();
         }
     }
 }
@@ -296,6 +425,20 @@ function Test-SccacheStoreProcessInJob {
     [CargoTools.StoreJob]::Contains($ProcessId, $JobName)
 }
 
+function Get-SccacheStoreJobSddl {
+    # The named job's DACL (SDDL), or $null when no such job exists.
+    param([Parameter(Mandatory)][string]$JobName)
+    Initialize-SccacheStoreJobType
+    [CargoTools.StoreJob]::GetSddl($JobName)
+}
+
+function Get-SccacheStoreJobHandleAccess {
+    # Access masks of the handles a process holds to the named job; the bounded store must hold only query access.
+    param([Parameter(Mandatory)][int]$ProcessId, [Parameter(Mandatory)][string]$JobName)
+    Initialize-SccacheStoreJobType
+    [CargoTools.StoreJob]::HandleAccessTo($ProcessId, $JobName)
+}
+
 function Get-SccacheStoreServerProcessId {
     <#
     .SYNOPSIS
@@ -312,7 +455,9 @@ function Get-SccacheStoreServerProcessId {
     if (-not $svc -or -not $svc.ProcessId) { return $null }
     $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($svc.ProcessId) AND Name='redis-server.exe'")
     if ($children.Count -ne 1) { return $null }
-    $owner = Invoke-CimMethod -InputObject $children[0] -MethodName GetOwner
-    if ($owner.ReturnValue -ne 0 -or "$($owner.Domain)\$($owner.User)" -ne "NT SERVICE\$ServiceName") { return $null }
+    # The process can exit between the query and this call (a restart in progress); treat that as not found so
+    # the watchdog retries instead of aborting.
+    $owner = try { Invoke-CimMethod -InputObject $children[0] -MethodName GetOwner -ErrorAction Stop } catch { $null }
+    if (-not $owner -or $owner.ReturnValue -ne 0 -or "$($owner.Domain)\$($owner.User)" -ne "NT SERVICE\$ServiceName") { return $null }
     return [int]$children[0].ProcessId
 }
