@@ -67,7 +67,9 @@ param(
     [Parameter(ParameterSetName = 'Install')]
     [string[]]$AllowedRemoteAddress = @(),
 
+    # Also an -Uninstall parameter: the firewall rule's name carries the port (review finding, PR #34).
     [Parameter(ParameterSetName = 'Install')]
+    [Parameter(ParameterSetName = 'Uninstall')]
     [ValidateRange(1024, 65535)]
     [int]$Port = 6390,
 
@@ -155,6 +157,7 @@ if ($Uninstall) {
     }
     $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
     if ($svc) {
+        $svc.Dispose()   # no SCM handle of ours may stay open across sc.exe delete
         if ($PSCmdlet.ShouldProcess($ServiceName, 'Stop and delete service')) {
             Stop-SccacheStoreService -Name $ServiceName
             Invoke-Sc delete $ServiceName

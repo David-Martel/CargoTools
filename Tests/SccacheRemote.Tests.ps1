@@ -75,6 +75,27 @@ Describe 'Get-SccacheRemoteConfig' {
         New-RemoteFixtureConfig -Endpoints 'cache-store.example.invalid'
         & $script:M { Get-SccacheRemoteConfig -WarningAction SilentlyContinue } | Should -BeNullOrEmpty
     }
+    It 'turns the level off for a non-numeric timeout and clamps out-of-range ones' {
+        # Review finding (PR #34): a hand-edited timeout must neither throw out of environment setup nor reach
+        # the generated config as 0 (no IO timeout) or as a probe so long that a dead store stalls every build.
+        New-RemoteFixtureConfig -Endpoints '192.0.2.10:6390' -Extra @{ ioTimeoutSecs = 'soon' }
+        $out = & $script:M { Get-SccacheRemoteConfig } 3>&1
+        @($out | Where-Object { $_ -is [System.Management.Automation.WarningRecord] }).Count | Should -Be 1
+        @($out | Where-Object { $_ -isnot [System.Management.Automation.WarningRecord] }) | Should -BeNullOrEmpty
+        New-RemoteFixtureConfig -Endpoints '192.0.2.10:6390' -Extra @{ preflightTimeoutMs = 'x' }
+        & $script:M { Get-SccacheRemoteConfig -WarningAction SilentlyContinue } | Should -BeNullOrEmpty
+        New-RemoteFixtureConfig -Endpoints '192.0.2.10:6390' -Extra @{ ioTimeoutSecs = 0; preflightTimeoutMs = 999999 }
+        $c = & $script:M { Get-SccacheRemoteConfig }
+        $c.IoTimeoutSecs | Should -Be 1
+        $c.PreflightTimeoutMs | Should -Be 60000
+        New-RemoteFixtureConfig -Endpoints '192.0.2.10:6390' -Extra @{ preflightTimeoutMs = 1 }
+        (& $script:M { Get-SccacheRemoteConfig }).PreflightTimeoutMs | Should -Be 50
+        # Positive control: in-range values pass through unchanged.
+        New-RemoteFixtureConfig -Endpoints '192.0.2.10:6390' -Extra @{ ioTimeoutSecs = 3; preflightTimeoutMs = 700 }
+        $c = & $script:M { Get-SccacheRemoteConfig }
+        $c.IoTimeoutSecs | Should -Be 3
+        $c.PreflightTimeoutMs | Should -Be 700
+    }
     It 'disables the level when the password file is missing' {
         New-RemoteFixtureConfig -Endpoints '192.0.2.10:6390' -Extra @{ passwordFile = (Join-Path $TestDrive 'absent.secret') }
         & $script:M { Get-SccacheRemoteConfig -WarningAction SilentlyContinue } | Should -BeNullOrEmpty

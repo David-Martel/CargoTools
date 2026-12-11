@@ -456,7 +456,8 @@ function Write-SccacheRemoteStateFile {
                 # wanted), which File.Replace rejects as an illegal path.
                 [System.IO.File]::Replace($tmp, $Path, [NullString]::Value)
             }
-            Set-SccacheRemoteFileAcl -Path $Path
+            # No tightening afterwards: Move keeps the temp file's owner-only DACL, and Replace copies the DACL
+            # tightened just above. A second call here would also hide a missing first one from the test.
         }
     } finally {
         if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }

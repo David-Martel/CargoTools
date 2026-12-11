@@ -94,11 +94,17 @@ function Stop-SccacheStoreService {
     # (default user off), then kills it after 10 s. Service control can report that stop as failed although
     # the service ends Stopped (seen on the store host), so a bare Stop-Service under ErrorAction Stop aborts.
     # Stop, then wait for Stopped; throw only if it never stops.
+    # The ServiceController is disposed on the way out: an open SCM handle can turn a following sc.exe delete into
+    # "marked for deletion" (review finding, PR #34).
     param([Parameter(Mandatory)][string]$Name, [int]$StopTimeoutSeconds = 60)
     $svc = Get-Service -Name $Name -ErrorAction Stop
-    if ($svc.Status -eq 'Stopped') { return }
-    try { Stop-Service -Name $Name -Force -ErrorAction Stop } catch { Write-Verbose "Stop-Service $Name reported: $($_.Exception.Message)" }
-    $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds($StopTimeoutSeconds))
+    try {
+        if ($svc.Status -eq 'Stopped') { return }
+        try { Stop-Service -Name $Name -Force -ErrorAction Stop } catch { Write-Verbose "Stop-Service $Name reported: $($_.Exception.Message)" }
+        $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds($StopTimeoutSeconds))
+    } finally {
+        if ($svc -is [System.IDisposable]) { $svc.Dispose() }
+    }
 }
 
 function Restart-SccacheStoreService {
@@ -132,7 +138,7 @@ function Set-SccacheStoreDirectoryAcl {
         $sec.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($sid, $rights, $inherit, $none, 'Allow'))
     }
     [System.IO.FileSystemAclExtensions]::SetAccessControl([System.IO.DirectoryInfo]::new($Path), $sec)
-    if (-not $NoRecurse) { Reset-SccacheStoreChildAcl -Path $Path }
+    if (-not $NoRecurse) { Reset-SccacheStoreChildAcl -Path $Path -OwnerSid $OwnerSid }
 }
 
 function Reset-SccacheStoreChildAcl {
@@ -141,15 +147,20 @@ function Reset-SccacheStoreChildAcl {
     # could not be made safe: measured on Windows 11, it resets the files behind a junction with or without /L,
     # and without /L the folder a symbolic link points at too (review finding, PR #34: the service can write its
     # data folder and so could plant either). A link swapped in between the check and the change of one item is
-    # a remaining race, narrow and open only to code already running as the service.
-    param([Parameter(Mandatory)][string]$Path)
+    # a remaining race, narrow and open only to code already running as the service. Each item's owner is set
+    # too: an owner keeps WRITE_DAC whatever the DACL says, and the installer overwrites ops files in place,
+    # which keeps their old owner (review finding, PR #34).
+    param([Parameter(Mandatory)][string]$Path, [string]$OwnerSid = 'S-1-5-32-544')
     $reparse = [System.IO.FileAttributes]::ReparsePoint
+    $owner = [System.Security.Principal.SecurityIdentifier]::new($OwnerSid)
+    $sections = [System.Security.AccessControl.AccessControlSections]'Access, Owner'
     $pending = [System.Collections.Generic.Queue[System.IO.DirectoryInfo]]::new()
     $pending.Enqueue([System.IO.DirectoryInfo]::new($Path))
     while ($pending.Count -gt 0) {
         foreach ($item in $pending.Dequeue().EnumerateFileSystemInfos()) {
             if ($item.Attributes.HasFlag($reparse)) { continue }
-            $acl = [System.IO.FileSystemAclExtensions]::GetAccessControl($item, [System.Security.AccessControl.AccessControlSections]::Access)
+            $acl = [System.IO.FileSystemAclExtensions]::GetAccessControl($item, $sections)
+            $acl.SetOwner($owner)
             $acl.SetAccessRuleProtection($false, $false)
             foreach ($rule in @($acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))) {
                 $null = $acl.RemoveAccessRuleSpecific($rule)
@@ -283,10 +294,16 @@ namespace CargoTools {
         // Opens (or creates) the named job, sets its limits, and adds the process when it is not in it yet.
         // jobMemoryLimit 0 and priorityClass 0 leave that limit off. Setting the limits again is harmless,
         // so the watchdog calls this on every run and a changed setting takes effect without a restart.
-        public static StoreJobResult Apply(int processId, string name, ulong jobMemoryLimit, uint priorityClass) {
+        // sddl is the DACL for a new job (JobSddl unless a test gives one that admits a non-elevated caller). A
+        // job that already exists keeps its own DACL, so it is used only if that DACL allows no trustee the
+        // requested one does not: the service account may create global objects and could otherwise pre-create
+        // the name with a wide DACL before the first watchdog run (review finding, PR #34). A handle opened
+        // before this check cannot be seen from here; that gap needs code already running as the service.
+        public static StoreJobResult Apply(int processId, string name, ulong jobMemoryLimit, uint priorityClass, string sddl) {
+            if (string.IsNullOrEmpty(sddl)) sddl = JobSddl;
             var result = new StoreJobResult();
             IntPtr descriptor;
-            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(JobSddl, 1, out descriptor, IntPtr.Zero)) throw Fail("ConvertStringSecurityDescriptor");
+            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, out descriptor, IntPtr.Zero)) throw Fail("ConvertStringSecurityDescriptor");
             var attributes = new SecurityAttributes { Length = Marshal.SizeOf(typeof(SecurityAttributes)), SecurityDescriptor = descriptor };
             SafeFileHandle created;
             int createError;
@@ -297,6 +314,7 @@ namespace CargoTools {
             using (var job = created) {
                 if (job.IsInvalid) throw new System.ComponentModel.Win32Exception(createError, "CreateJobObject");
                 result.OpenedExisting = createError == ERROR_ALREADY_EXISTS;
+                if (result.OpenedExisting) RequireDaclWithin(job, name, sddl);
                 var info = new ExtendedLimit();
                 if (jobMemoryLimit > 0) {
                     info.Basic.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
@@ -334,10 +352,44 @@ namespace CargoTools {
             return result;
         }
 
+        static byte[] ReadDacl(SafeFileHandle job) {
+            uint needed;
+            GetKernelObjectSecurity(job, DACL_SECURITY_INFORMATION, null, 0, out needed);
+            var buffer = new byte[needed];
+            if (!GetKernelObjectSecurity(job, DACL_SECURITY_INFORMATION, buffer, needed, out needed)) throw Fail("GetKernelObjectSecurity");
+            return buffer;
+        }
+
+        // Throws unless every allow entry of the job's DACL names a trustee that the expected SDDL also allows.
+        static void RequireDaclWithin(SafeFileHandle job, string name, string sddl) {
+            var expected = new System.Security.AccessControl.RawSecurityDescriptor(sddl);
+            var allowed = new System.Collections.Generic.HashSet<string>();
+            foreach (var ace in expected.DiscretionaryAcl) {
+                var common = ace as System.Security.AccessControl.CommonAce;
+                if (common != null && common.AceQualifier == System.Security.AccessControl.AceQualifier.AccessAllowed) allowed.Add(common.SecurityIdentifier.Value);
+            }
+            var existing = new System.Security.AccessControl.RawSecurityDescriptor(ReadDacl(job), 0);
+            if (existing.DiscretionaryAcl == null) throw new InvalidOperationException("job " + name + " already exists with no DACL (open to everyone); refusing to use it");
+            foreach (var ace in existing.DiscretionaryAcl) {
+                var common = ace as System.Security.AccessControl.CommonAce;
+                if (common == null) throw new InvalidOperationException("job " + name + " already exists with an unexpected entry in its DACL; refusing to use it");
+                if (common.AceQualifier == System.Security.AccessControl.AceQualifier.AccessAllowed && !allowed.Contains(common.SecurityIdentifier.Value))
+                    throw new InvalidOperationException("job " + name + " already exists and its DACL admits " + common.SecurityIdentifier.Value + "; refusing to use it");
+            }
+        }
+
+        // Opening a named job failed: absent (ERROR_FILE_NOT_FOUND) is an answer; anything else, such as access
+        // denied, is an error and not "no job" (review finding, PR #34).
+        static bool Absent(string what) {
+            int error = Marshal.GetLastWin32Error();
+            if (error == 2) return true;
+            throw new System.ComponentModel.Win32Exception(error, what);
+        }
+
         // True when the process is in the named job. False when the job does not exist.
         public static bool Contains(int processId, string name) {
             using (var job = OpenJobObjectW(JOB_OBJECT_QUERY, false, name)) {
-                if (job.IsInvalid) return false;
+                if (job.IsInvalid && Absent("OpenJobObject " + name)) return false;
                 using (var process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, processId)) {
                     if (process.IsInvalid) throw Fail("OpenProcess " + processId);
                     bool inJob;
@@ -350,11 +402,8 @@ namespace CargoTools {
         // The named job's DACL as SDDL, or null when the job does not exist.
         public static string GetSddl(string name) {
             using (var job = OpenJobObjectW(0x00020000 /* READ_CONTROL */, false, name)) {
-                if (job.IsInvalid) return null;
-                uint needed;
-                GetKernelObjectSecurity(job, DACL_SECURITY_INFORMATION, null, 0, out needed);
-                var buffer = new byte[needed];
-                if (!GetKernelObjectSecurity(job, DACL_SECURITY_INFORMATION, buffer, needed, out needed)) throw Fail("GetKernelObjectSecurity");
+                if (job.IsInvalid && Absent("OpenJobObject " + name)) return null;
+                var buffer = ReadDacl(job);
                 IntPtr text;
                 if (!ConvertSecurityDescriptorToStringSecurityDescriptorW(buffer, 1, DACL_SECURITY_INFORMATION, out text, IntPtr.Zero)) throw Fail("ConvertSecurityDescriptorToString");
                 try { return Marshal.PtrToStringUni(text); } finally { LocalFree(text); }
@@ -410,12 +459,15 @@ function Set-SccacheStoreProcessBound {
         [Parameter(Mandatory)][int]$ProcessId,
         [Parameter(Mandatory)][string]$JobName,
         [int64]$JobMemoryLimitBytes = 0,
-        [ValidateSet('None', 'Idle', 'BelowNormal', 'Normal')][string]$PriorityClass = 'None'
+        [ValidateSet('None', 'Idle', 'BelowNormal', 'Normal')][string]$PriorityClass = 'None',
+        # DACL for a new job; empty means CargoTools.StoreJob.JobSddl (SYSTEM and Administrators). The installer
+        # and the watchdog never pass it; tests do, to admit a non-elevated caller.
+        [string]$JobSddl = ''
     )
     if (-not $IsWindows) { throw 'Job objects exist only on Windows.' }
     $priority = @{ None = 0; Idle = 0x40; BelowNormal = 0x4000; Normal = 0x20 }[$PriorityClass]
     Initialize-SccacheStoreJobType
-    [CargoTools.StoreJob]::Apply($ProcessId, $JobName, [uint64]$JobMemoryLimitBytes, [uint32]$priority)
+    [CargoTools.StoreJob]::Apply($ProcessId, $JobName, [uint64]$JobMemoryLimitBytes, [uint32]$priority, $JobSddl)
 }
 
 function Test-SccacheStoreProcessInJob {

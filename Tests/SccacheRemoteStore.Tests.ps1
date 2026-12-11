@@ -14,7 +14,9 @@ Why these tests exist:
   that nested a second job in the first draft), and actually refuses an allocation over the limit.
 - The ACL text is the store's security boundary (the firewall is not, see the doc): the read-only user must
   have no write command, and no user may fork a save, flush or reconfigure the server.
-Every address here is an RFC 5737 documentation address. Job tests run only on Windows; they need no elevation.
+Every address here is an RFC 5737 documentation address. Job tests run only on Windows. They need no elevation:
+tests that reopen a job give it an access list that adds the calling account (the store's own list admits only
+SYSTEM and Administrators).
 #>
 
 BeforeAll {
@@ -88,6 +90,15 @@ Describe 'Installer service definition' {
             $texts = @($c.CommandElements | ForEach-Object { $_.Extent.Text })
             $texts[[array]::IndexOf($texts, 'depend=') + 1] | Should -Be 'Tcpip'
         }
+    }
+    It 'accepts -Port with -Uninstall, since the firewall rule name carries the port' {
+        # Review finding (PR #34): -Port was Install-only, so -Uninstall could not remove a non-default port's rule.
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:Tools 'Install-SccacheRemoteStore.ps1'), [ref]$null, [ref]$null)
+        $sets = { param($name) @(($ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq $name }).Attributes |
+            ForEach-Object { $_.NamedArguments } | Where-Object ArgumentName -eq 'ParameterSetName' | ForEach-Object { $_.Argument.SafeGetValue() }) }
+        & $sets 'RemoveData' | Should -Be @('Uninstall')   # positive control: the walk reads parameter sets
+        & $sets 'Port' | Should -Contain 'Uninstall'
+        & $sets 'Port' | Should -Contain 'Install'
     }
 }
 
@@ -246,16 +257,23 @@ Describe 'Set-SccacheStoreDirectoryAcl' -Skip:(-not $IsWindows) {
     }
 
     It 'changes the owner when the caller may (elevated)' -Skip:(-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        # Review finding (PR #34): the files below keep their owner otherwise, and an owner keeps WRITE_DAC; the
+        # installer overwrites ops files in place, so an old owner of the SYSTEM-run script would survive.
         $dir = Join-Path $TestDrive 'store-owner'
-        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        New-Item -ItemType Directory -Path (Join-Path $dir 'sub') -Force | Out-Null
+        $file = Join-Path $dir 'sub\Test-SccacheRemoteStoreBind.ps1'
+        Set-Content -LiteralPath $file -Value 'x'
         $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-        $ownerOf = { (Get-Acl -LiteralPath $dir).GetOwner([System.Security.Principal.SecurityIdentifier]).Value }
+        $ownerOf = { param($p) (Get-Acl -LiteralPath $p).GetOwner([System.Security.Principal.SecurityIdentifier]).Value }
         try {
             # Positive control: the owner can be moved to this account, so the next check sees a real change.
             Set-SccacheStoreDirectoryAcl -Path $dir -ServiceSid $me -ServiceRights 'ReadAndExecute' -OwnerSid $me
-            & $ownerOf | Should -Be $me
+            & $ownerOf $dir | Should -Be $me
+            & $ownerOf $file | Should -Be $me
             Set-SccacheStoreDirectoryAcl -Path $dir -ServiceSid $me -ServiceRights 'ReadAndExecute'
-            & $ownerOf | Should -Be 'S-1-5-32-544'
+            & $ownerOf $dir | Should -Be 'S-1-5-32-544'
+            & $ownerOf (Join-Path $dir 'sub') | Should -Be 'S-1-5-32-544'
+            & $ownerOf $file | Should -Be 'S-1-5-32-544'
         } finally { Grant-TestOwnerAccess $dir }
     }
 }
@@ -263,14 +281,25 @@ Describe 'Set-SccacheStoreDirectoryAcl' -Skip:(-not $IsWindows) {
 Describe 'Stop-SccacheStoreService and Restart-SccacheStoreService' {
     # The Redis wrapper's stop is reported as failed although the service ends Stopped (store host, PR #34);
     # a bare Restart-Service under ErrorAction Stop aborted. These pin the tolerant path and its limit.
+    BeforeAll {
+        # A disposable stand-in for ServiceController, so the tests can see that its SCM handle is released
+        # (review finding, PR #34: an open handle turns the uninstaller's sc.exe delete into "marked for deletion").
+        Add-Type -TypeDefinition @'
+public sealed class CargoToolsFixtureService : System.IDisposable {
+    public string Status = "Running";
+    public int Waited, Disposed;
+    public bool WaitThrows;
+    public void WaitForStatus(string status, System.TimeSpan timeout) {
+        Waited++;
+        if (WaitThrows) throw new System.TimeoutException("fixture: never stopped");
+        Status = status;
+    }
+    public void Dispose() { Disposed++; }
+}
+'@
+    }
     BeforeEach {
-        $script:Svc = [pscustomobject]@{ Status = 'Running'; Waited = 0; WaitThrows = $false }
-        $script:Svc | Add-Member -MemberType ScriptMethod -Name WaitForStatus -Value {
-            param($status, $timeout)
-            $this.Waited++
-            if ($this.WaitThrows) { throw [System.ServiceProcess.TimeoutException]::new('fixture: never stopped') }
-            $this.Status = $status
-        }
+        $script:Svc = [CargoToolsFixtureService]::new()
         Mock Get-Service { $script:Svc }
         Mock Stop-Service { throw 'fixture: Service ''x'' cannot be stopped' }
         Mock Start-Service { }
@@ -278,11 +307,13 @@ Describe 'Stop-SccacheStoreService and Restart-SccacheStoreService' {
     It 'waits for Stopped and starts again when the stop is reported as failed' {
         { Restart-SccacheStoreService -Name 'fixture-svc' } | Should -Not -Throw
         $script:Svc.Waited | Should -Be 1
+        $script:Svc.Disposed | Should -Be 1
         Should -Invoke Start-Service -Times 1 -Exactly
     }
     It 'throws and does not start when the service never stops' {
         $script:Svc.WaitThrows = $true
         { Restart-SccacheStoreService -Name 'fixture-svc' -StopTimeoutSeconds 1 } | Should -Throw
+        $script:Svc.Disposed | Should -Be 1
         Should -Invoke Start-Service -Times 0 -Exactly
     }
     It 'does not stop a service that is already stopped' {
@@ -290,10 +321,17 @@ Describe 'Stop-SccacheStoreService and Restart-SccacheStoreService' {
         Stop-SccacheStoreService -Name 'fixture-svc'
         Should -Invoke Stop-Service -Times 0 -Exactly
         $script:Svc.Waited | Should -Be 0
+        $script:Svc.Disposed | Should -Be 1
     }
 }
 
 Describe 'Set-SccacheStoreProcessBound' -Skip:(-not $IsWindows) {
+    BeforeAll {
+        # The default access list admits only SYSTEM and elevated Administrators, so an unelevated run could not
+        # reopen the job. Tests that reopen it pass this list, which adds the caller (review finding, PR #34).
+        $script:Me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $script:MineSddl = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;$($script:Me))"
+    }
     BeforeEach { $script:JobName = 'CargoTools-test-' + [guid]::NewGuid().ToString('N') }
 
     It 'puts the process in the job at BelowNormal, and a child it starts later inherits both' {
@@ -310,7 +348,7 @@ Start-Sleep -Seconds 20
             Test-SccacheStoreProcessInJob -ProcessId $child.Process.Id -JobName $script:JobName | Should -BeFalse
             (Get-Process -Id $child.Process.Id).PriorityClass | Should -Be 'Normal'
 
-            $r = Set-SccacheStoreProcessBound -ProcessId $child.Process.Id -JobName $script:JobName -JobMemoryLimitBytes 2GB -PriorityClass BelowNormal
+            $r = Set-SccacheStoreProcessBound -ProcessId $child.Process.Id -JobName $script:JobName -JobMemoryLimitBytes 2GB -PriorityClass BelowNormal -JobSddl $script:MineSddl
             $r.AssignedNow | Should -BeTrue
             $r.JobMemoryLimit | Should -Be 2GB
             Test-SccacheStoreProcessInJob -ProcessId $child.Process.Id -JobName $script:JobName | Should -BeTrue
@@ -338,10 +376,10 @@ Start-Sleep -Seconds 20
     It 'finds the same job on the next call after its handle closed, and does not nest the process again' {
         $child = Start-GatedChild -Body 'Start-Sleep -Seconds 1'
         try {
-            $first = Set-SccacheStoreProcessBound -ProcessId $child.Process.Id -JobName $script:JobName -JobMemoryLimitBytes 2GB -PriorityClass BelowNormal
+            $first = Set-SccacheStoreProcessBound -ProcessId $child.Process.Id -JobName $script:JobName -JobMemoryLimitBytes 2GB -PriorityClass BelowNormal -JobSddl $script:MineSddl
             $first.AssignedNow | Should -BeTrue
             $first.OpenedExisting | Should -BeFalse
-            $second = Set-SccacheStoreProcessBound -ProcessId $child.Process.Id -JobName $script:JobName -JobMemoryLimitBytes 3GB -PriorityClass BelowNormal
+            $second = Set-SccacheStoreProcessBound -ProcessId $child.Process.Id -JobName $script:JobName -JobMemoryLimitBytes 3GB -PriorityClass BelowNormal -JobSddl $script:MineSddl
             $second.OpenedExisting | Should -BeTrue
             $second.AssignedNow | Should -BeFalse
             $second.JobMemoryLimit | Should -Be 3GB
@@ -369,7 +407,7 @@ Start-Sleep -Seconds 20
         # full access, so the store process could clear its own memory limit (JOB_OBJECT_SET_ATTRIBUTES, 0x10).
         $child = Start-GatedChild -Body 'Start-Sleep -Seconds 1'
         try {
-            $null = Set-SccacheStoreProcessBound -ProcessId $child.Process.Id -JobName $script:JobName -JobMemoryLimitBytes 2GB
+            $null = Set-SccacheStoreProcessBound -ProcessId $child.Process.Id -JobName $script:JobName -JobMemoryLimitBytes 2GB -JobSddl $script:MineSddl
             $masks = @(Get-SccacheStoreJobHandleAccess -ProcessId $child.Process.Id -JobName $script:JobName)
             # Positive control: the handle snapshot finds the one handle the bound left in the process.
             $masks.Count | Should -Be 1
@@ -385,11 +423,51 @@ Start-Sleep -Seconds 20
         $child = Start-GatedChild -Body 'Start-Sleep -Seconds 1'
         try {
             $null = Set-SccacheStoreProcessBound -ProcessId $child.Process.Id -JobName $script:JobName -JobMemoryLimitBytes 2GB
+            # Read as the job's owner (implicit READ_CONTROL), so this needs no elevation either.
             $sddl = Get-SccacheStoreJobSddl -JobName $script:JobName
-            $sddl | Should -Match '^D:P'
+            # Exactly two allow entries, full job access, SYSTEM and Administrators; nothing else may follow.
+            $sddl | Should -Match '^D:P(\(A;;(GA|0x1f00[13]f);;;(SY|BA)\)){2}$'
             $trustees = @([regex]::Matches($sddl, '\(A;[^;]*;[^;]*;;;([^)]+)\)') | ForEach-Object { $_.Groups[1].Value } | Sort-Object)
             $trustees | Should -Be @('BA', 'SY')
         } finally { Stop-Process -Id $child.Process.Id -ErrorAction SilentlyContinue }
+    }
+
+    It 'reports a job it may not open as an error, not as absent' {
+        # Review finding (PR #34): any failed open read as "no job", so access denied looked like a missing job
+        # and the watchdog would bind the store again. A SYSTEM-only job is refused even to an elevated caller.
+        $child = Start-GatedChild -Body 'Start-Sleep -Seconds 1'
+        try {
+            $null = Set-SccacheStoreProcessBound -ProcessId $child.Process.Id -JobName $script:JobName -JobSddl 'D:P(A;;GA;;;SY)'
+            $err = $null
+            try { $null = Test-SccacheStoreProcessInJob -ProcessId $child.Process.Id -JobName $script:JobName } catch { $err = $_.Exception }
+            $err | Should -Not -BeNullOrEmpty
+            while ($err -and $err -isnot [System.ComponentModel.Win32Exception]) { $err = $err.InnerException }
+            $err.NativeErrorCode | Should -Be 5
+            # Positive control: a name that does not exist is still "absent", not an error.
+            Test-SccacheStoreProcessInJob -ProcessId $child.Process.Id -JobName ($script:JobName + '-none') | Should -BeFalse
+            Get-SccacheStoreJobSddl -JobName ($script:JobName + '-none') | Should -BeNullOrEmpty
+        } finally { Stop-Process -Id $child.Process.Id -ErrorAction SilentlyContinue }
+    }
+
+    It 'refuses an existing job whose access list admits someone the requested one does not' {
+        # Review finding (PR #34): the service account may create global objects, so it could create the job
+        # name first with a wide DACL; opening that job would leave the store able to lift its own limits.
+        $holder = Start-GatedChild -Body 'Start-Sleep -Seconds 1'
+        $target = Start-GatedChild -Body 'Start-Sleep -Seconds 1'
+        try {
+            $wide = $script:MineSddl + '(A;;GA;;;WD)'
+            $null = Set-SccacheStoreProcessBound -ProcessId $holder.Process.Id -JobName $script:JobName -JobSddl $wide
+            { Set-SccacheStoreProcessBound -ProcessId $target.Process.Id -JobName $script:JobName -JobSddl $script:MineSddl } |
+                Should -Throw -ExpectedMessage '*admits S-1-1-0*'
+            Test-SccacheStoreProcessInJob -ProcessId $target.Process.Id -JobName $script:JobName | Should -BeFalse
+            # Positive control: an existing job whose list is within the requested one is used.
+            $r = Set-SccacheStoreProcessBound -ProcessId $target.Process.Id -JobName $script:JobName -JobSddl $wide
+            $r.OpenedExisting | Should -BeTrue
+            $r.AssignedNow | Should -BeTrue
+        } finally {
+            Stop-Process -Id $holder.Process.Id -ErrorAction SilentlyContinue
+            Stop-Process -Id $target.Process.Id -ErrorAction SilentlyContinue
+        }
     }
 }
 
