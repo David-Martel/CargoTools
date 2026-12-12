@@ -166,6 +166,44 @@ or evicted, other checkouts of the same repository on that host, and hosts whose
 wrapper hides its own `CARGO_*` switches and `CARGO_TARGET_DIR` from rustc ([wrappers.md](wrappers.md)), so those
 do not split keys. A direct `cargo` call made after `Initialize-CargoEnv` still passes them, which splits the keys.
 
+## Legacy dev-profile overrides
+
+Some hand-written managed configs carry this block, which no CargoTools version writes but which
+`Initialize-RustDefaults` kept under merge-not-overwrite:
+
+```toml
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.dev.package."syn"]          # also "quote" and "proc-macro2"
+opt-level = 3
+```
+
+`package."*"` outranks `build-override` in cargo's
+[profile precedence](https://doc.rust-lang.org/cargo/reference/profiles.html#overrides), so every proc-macro
+and build script compiles optimised in dev. sccache does not cache proc-macro crates (it counts them as
+non-cacheable, not as misses), so they recompile, optimised, on every warm build.
+
+Measured on dtm-carbon-two (12 cores, rustc 1.100.1, sccache 0.21.0, `--jobs 12`). The bench is a bin crate
+using serde (derive), serde_json, tokio (macros, rt-multi-thread), thiserror, clap (derive) and regex. A is the
+block above plus `rustflags = ["-C", "link-arg=/DEBUG:FULL"]`; B is cargo defaults. Only `--config` differs.
+
+| Run | A (legacy block) | B (defaults) |
+|---|---|---|
+| Cold, wrapper off (0 sccache requests in each run), round 1 | 180.4 s | 63.8 s |
+| Cold, wrapper off, round 2 | 224.7 s | 66.0 s |
+| Warm: sccache populated, `cargo clean`, rebuild | 66.3 s (35 hits, 0 misses) | 22.4 s (35 hits, 0 misses) |
+
+A separate profile of a larger workspace on dtm-p1gen7 (sccache 0.19.0, legacy block) measured 60 to 66 s
+for a warm rebuild, against 6.1 s for the same workspace on minisforum-ms01 without the block.
+
+`Initialize-RustDefaults -Scope Cargo` now removes each of these sections when it holds exactly the values
+above and nothing else; a section with any other key or value is left alone. The removed sections are saved
+once to `config.toml.legacy-dev-profile.toml` beside the config (a later run never overwrites that file), and
+the usual `config.toml.bak` is written too. To keep the block, pass `-KeepLegacyDevProfile`. To restore it,
+paste the saved sections back into `config.toml` and run with `-KeepLegacyDevProfile` from then on.
+
 ## Host config
 
 Copy [`Config/sccache-remote.example.json`](../Config/sccache-remote.example.json) to

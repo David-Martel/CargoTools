@@ -91,6 +91,11 @@ PS C:\> Test-CargoMachineDependencies -ToolProfile Deep
 PS C:\> Initialize-RustDefaults -Scope Cargo
 ```
 
+It also removes the legacy `[profile.dev.package."*"]` and syn/quote/proc-macro2 dev overrides when they hold
+exactly the old values. Those overrides made builds about three times slower. The removed sections are saved
+beside the config, and `-KeepLegacyDevProfile` keeps them
+([details](docs/remote-sccache.md#legacy-dev-profile-overrides)).
+
 `Initialize-RustDefaults -Scope Cargo` also adds convenience aliases:
 
 ```powershell
