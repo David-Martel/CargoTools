@@ -6,10 +6,23 @@
   are removed only when a section holds exactly those values. CargoTools never wrote them, but
   merge-not-overwrite kept them. They compile every proc-macro optimised, and sccache cannot cache proc-macros.
   On dtm-carbon-two, the block alone made cold builds about 3 times slower (123 to 145 s against 42 to 43 s)
-  and warm sccache rebuilds 3.2 times slower (57.4 s against 17.7 s). The removed sections are saved once to `config.toml.legacy-dev-profile.toml`;
+  and warm sccache rebuilds 3.2 times slower (57.4 s against 17.7 s). The removed sections are saved once to
+  `config.toml.legacy-dev-profile.toml`;
   `-KeepLegacyDevProfile` keeps them. See "Legacy dev-profile overrides" in `docs/remote-sccache.md`.
   `Tests/ConfigFiles.Tests.ps1`: 5 new tests, 3 failing on the previous main; the customised-section test is
   the positive control that fails when the exact-match guard is removed.
+- **Fix: a comment after a quoted TOML value is no longer folded into the value.** `ConvertFrom-TomlValue`
+  matched `^".*"` and so read `split-debuginfo = "packed"  # Better for Windows` as the bare text
+  `"packed"  # Better for Windows`. `Initialize-RustDefaults` then wrote it back as the escaped string
+  `"\"packed\"  # Better for Windows"`, which is what dtm-p1gen7's managed `config.toml` holds today (the same
+  happened to `lto = "thin"  # ...` in `[profile.release-dev]`). The parser now finds the closing quote
+  (honouring backslash escapes) and allows only whitespace and a comment after it. The next
+  `Initialize-RustDefaults` run repairs an already-mangled file, but only for `split-debuginfo` and `lto` in a
+  `[profile.<name>]` section, and only when the stored text is one of those keys' valid words in quotes
+  followed by a comment. Those are the only mangled values found on the fleet. The same shape in any other key
+  is real data and is kept, for example `[env] BUILD_LABEL = "\"release\" #42"`. `Tests/ConfigFiles.Tests.ps1`:
+  new tests for the comment handling, the scoped repair, the `[env]` counterexample (which the first version of
+  this fix changed to `release`) and positive controls.
 - **Feature: optional fleet sccache store behind the local disk cache.** A host config
   (`~/.config/cargotools/sccache-remote.json`, shape in `Config/sccache-remote.example.json`) makes
   `Initialize-CargoEnv` probe the store, write an owner-only sccache config (disk, then Redis; disk only when the
