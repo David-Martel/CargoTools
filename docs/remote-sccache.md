@@ -214,9 +214,12 @@ block (Linux). The hosts, operating systems and sccache versions all differ, so 
 the block.
 
 `Initialize-RustDefaults -Scope Cargo` now removes each of these sections when it holds exactly the values
-above and nothing else; a section with any other key or value is left alone. The removed sections are saved
-once to `config.toml.legacy-dev-profile.toml` beside the config (a later run never overwrites that file), and
-the usual `config.toml.bak` is written too. To keep the block, pass `-KeepLegacyDevProfile`. To restore it,
+above, of the same types, and nothing else. A section with any other key, value or type is left alone (for
+example `opt-level = "2"` or `debug = 0`). Matching is case-sensitive, so a custom profile named `Dev`, which
+Cargo treats as separate from `dev`, keeps its block. The removed sections are saved once to
+`config.toml.legacy-dev-profile.toml` beside the config, and the usual `config.toml.bak` is written too. If
+that file already exists from an earlier run, it is left as it is, and that run's removed sections are only in
+`config.toml.bak`. To keep the block, pass `-KeepLegacyDevProfile`. To restore it,
 paste the saved sections back into `config.toml` and run with `-KeepLegacyDevProfile` from then on.
 
 ## Host config

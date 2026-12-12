@@ -58,6 +58,7 @@ Initialize-RustDefaults -PassThru
         $existing = $unsupportedNormalization.Config
         $legacyProfileChanges = @()
         $legacyProfileRestorePath = $null
+        $legacyProfileRestoreExisted = $null
         if (-not $KeepLegacyDevProfile) {
             $legacyProfile = Split-CargoConfigLegacyDevProfile -Config $existing
             $existing = $legacyProfile.Config
@@ -68,9 +69,12 @@ Initialize-RustDefaults -PassThru
                 if (-not (Test-Path -LiteralPath $restoreTarget)) {
                     $restoreHeader = "Removed by CargoTools Initialize-RustDefaults from $cargoConfigPath.`nTo restore, paste these sections back into that file, then run Initialize-RustDefaults with -KeepLegacyDevProfile."
                     Write-ConfigFile -Path $restoreTarget -Content (ConvertTo-TomlString -Data $legacyProfile.Removed -Header $restoreHeader) -NoBackup
+                    # Report the file only when this run created it (never under -WhatIf).
+                    if (Test-Path -LiteralPath $restoreTarget) { $legacyProfileRestorePath = $restoreTarget }
+                } else {
+                    # An earlier run's copy is kept as it is; this run's removed sections are only in config.toml.bak.
+                    $legacyProfileRestoreExisted = $restoreTarget
                 }
-                # Report the file only when it is really there (not under -WhatIf).
-                if (Test-Path -LiteralPath $restoreTarget) { $legacyProfileRestorePath = $restoreTarget }
             }
         }
         $mergeResult = Merge-TomlConfig -Existing $existing -Defaults $defaults -Force:$Force
@@ -88,6 +92,8 @@ Initialize-RustDefaults -PassThru
         }
         if ($legacyProfileRestorePath) {
             Write-Host "  cargo/config.toml: removed sections saved in $legacyProfileRestorePath" -ForegroundColor Yellow
+        } elseif ($legacyProfileRestoreExisted -and -not $WhatIfPreference) {
+            Write-Host "  cargo/config.toml: $legacyProfileRestoreExisted already holds an earlier copy and was left as it is; the previous config is in config.toml.bak" -ForegroundColor Yellow
         }
         foreach ($addition in $mergeResult.Additions) {
             Write-Host "  cargo/config.toml: $addition" -ForegroundColor Green

@@ -704,6 +704,58 @@ opt-level = 3
             # No file was written, so none is reported.
             $r.CargoConfig.LegacyDevProfileRestorePath | Should -BeNullOrEmpty
         }
+
+        It 'Keeps a legacy-shaped block in a profile named Dev, and still removes it from dev' {
+            # Protects: Cargo treats a custom profile `Dev` as distinct from `dev` (review of PR #37), so matching
+            # must be case-sensitive or a user's own `[profile.Dev.package."*"]` block is deleted. The same goes
+            # for a package or key spelled in another case.
+            $configPath = Join-Path $script:FakeCargo 'config.toml'
+            Set-Content -Path $configPath -Value "[profile.Dev]`ninherits = `"dev`"`n`n[profile.Dev.package.`"*`"]`nopt-level = 2`ndebug = false`n`n[profile.dev.package.SYN]`nopt-level = 3`n`n[profile.dev.package.quote]`nOPT-LEVEL = 3`n"
+            Initialize-RustDefaults -Scope Cargo 6>$null
+            $content = Get-Content $configPath -Raw
+            $content | Should -Match '(?ms)^\[profile\.Dev\.package\."\*"\]\s*\r?\nopt-level = 2\s*\r?\ndebug = false'
+            $content | Should -Match '(?m)^\[profile\.dev\.package\.SYN\]'
+            $content | Should -Match '(?ms)^\[profile\.dev\.package\.quote\]\s*\r?\nOPT-LEVEL = 3'
+            Test-Path "$configPath.legacy-dev-profile.toml" | Should -BeFalse
+            # Same values in the lowercase dev profile: removed.
+            Set-Content -Path $configPath -Value "[profile.dev.package.`"*`"]`nopt-level = 2`ndebug = false`n"
+            Initialize-RustDefaults -Scope Cargo 6>$null
+            Get-Content $configPath -Raw | Should -Not -Match 'profile\.dev\.package'
+        }
+
+        It 'Keeps a section whose values only coerce to the legacy ones' {
+            # PowerShell's -eq treats "2" as 2 and 0 as $false; the type check must keep these user values.
+            $configPath = Join-Path $script:FakeCargo 'config.toml'
+            Set-Content -Path $configPath -Value "[profile.dev.package.`"*`"]`nopt-level = `"2`"`ndebug = false`n`n[profile.dev.package.syn]`nopt-level = `"3`"`n"
+            Initialize-RustDefaults -Scope Cargo 6>$null
+            $content = Get-Content $configPath -Raw
+            $content | Should -Match '(?ms)^\[profile\.dev\.package\."\*"\]\s*\r?\nopt-level = "2"'
+            $content | Should -Match '(?ms)^\[profile\.dev\.package\.syn\]\s*\r?\nopt-level = "3"'
+            Set-Content -Path $configPath -Value "[profile.dev.package.`"*`"]`nopt-level = 2`ndebug = 0`n"
+            Initialize-RustDefaults -Scope Cargo 6>$null
+            Get-Content $configPath -Raw | Should -Match '(?ms)^\[profile\.dev\.package\."\*"\]\s*\r?\nopt-level = 2\s*\r?\ndebug = 0'
+            Test-Path "$configPath.legacy-dev-profile.toml" | Should -BeFalse
+        }
+
+        It 'Leaves an existing restore file verbatim and does not claim to have saved into it' {
+            $configPath = Join-Path $script:FakeCargo 'config.toml'
+            $restorePath = "$configPath.legacy-dev-profile.toml"
+            Set-Content -Path $configPath -Value $script:LegacyConfig
+            Initialize-RustDefaults -Scope Cargo 6>$null
+            $saved = [Convert]::ToBase64String([IO.File]::ReadAllBytes($restorePath))
+            # The block comes back (for example pasted in again) and a later run removes it again.
+            Set-Content -Path $configPath -Value "[profile.dev.package.syn]`nopt-level = 3`n"
+            $w = Initialize-RustDefaults -Scope Cargo -WhatIf -PassThru 6>$null
+            $w.CargoConfig.LegacyDevProfileRestorePath | Should -BeNullOrEmpty
+            $msgs = @()
+            $r = Initialize-RustDefaults -Scope Cargo -PassThru 6>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.InformationRecord]) { $msgs += [string]$_.MessageData } else { $_ } }
+            $r.CargoConfig.LegacyDevProfileRestorePath | Should -BeNullOrEmpty
+            ($msgs -join "`n") | Should -Not -Match 'removed sections saved in'
+            ($msgs -join "`n") | Should -Match 'already holds an earlier copy'
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($restorePath)) | Should -Be $saved
+            Get-Content $configPath -Raw | Should -Not -Match 'profile\.dev\.package'
+            Get-Content "$configPath.bak" -Raw | Should -Match 'profile\.dev\.package\.syn'
+        }
     }
 
     It 'Overwrites values with -Force' {

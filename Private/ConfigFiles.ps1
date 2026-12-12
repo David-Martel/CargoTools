@@ -483,15 +483,18 @@ function Split-CargoConfigLegacyDevProfile {
     $legacy = Get-LegacyDevProfileOverride
     foreach ($section in $Config.Keys) {
         $match = $null
-        if ($section -match '^profile\.dev\.package\.(?:"([^"]+)"|([A-Za-z0-9_-]+))$') {
+        # Case-sensitive throughout: Cargo treats a custom profile `Dev` as distinct from `dev`, and TOML keys and
+        # package names are case-sensitive, so `[profile.Dev.package."*"]` or `OPT-LEVEL` is user data, not this block.
+        if ($section -cmatch '^profile\.dev\.package\.(?:"([^"]+)"|([A-Za-z0-9_-]+))$') {
             $pkg = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
-            if ($legacy.Contains($pkg)) {
+            if (@($legacy.Keys) -ccontains $pkg) {
                 $want = $legacy[$pkg]
                 $have = $Config[$section]
                 $same = $have.Count -eq $want.Count
                 if ($same) {
+                    $haveKeys = @($have.Keys)
                     foreach ($k in $want.Keys) {
-                        if (-not $have.Contains($k) -or $have[$k] -isnot $want[$k].GetType() -or $have[$k] -ne $want[$k]) { $same = $false; break }
+                        if ($haveKeys -cnotcontains $k -or $have[$k] -isnot $want[$k].GetType() -or $have[$k] -ne $want[$k]) { $same = $false; break }
                     }
                 }
                 if ($same) { $match = $pkg }
