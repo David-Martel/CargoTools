@@ -629,9 +629,11 @@ opt-level = 3
             $configPath = Join-Path $script:FakeCargo 'config.toml'
             Set-Content -Path $configPath -Value $script:LegacyConfig
             $before = Get-Content $configPath -Raw
-            Initialize-RustDefaults -Scope Cargo -WhatIf 6>$null
+            $r = Initialize-RustDefaults -Scope Cargo -WhatIf -PassThru 6>$null
             Get-Content $configPath -Raw | Should -Be $before
             Test-Path "$configPath.legacy-dev-profile.toml" | Should -BeFalse
+            # No file was written, so none is reported.
+            $r.CargoConfig.LegacyDevProfileRestorePath | Should -BeNullOrEmpty
         }
     }
 

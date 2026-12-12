@@ -195,8 +195,23 @@ block above plus `rustflags = ["-C", "link-arg=/DEBUG:FULL"]`; B is cargo defaul
 | Cold, wrapper off, round 2 | 224.7 s | 66.0 s |
 | Warm: sccache populated, `cargo clean`, rebuild | 66.3 s (35 hits, 0 misses) | 22.4 s (35 hits, 0 misses) |
 
-A separate profile of a larger workspace on dtm-p1gen7 (sccache 0.19.0, legacy block) measured 60 to 66 s
-for a warm rebuild, against 6.1 s for the same workspace on minisforum-ms01 without the block.
+A second run on the same host separated the two parts of A. C is the profile block alone, the part this
+change removes. D is the `/DEBUG:FULL` link argument alone. The host was faster overall during this run, so
+compare within a table, not across tables.
+
+| Run | C (profile block only) | D (`/DEBUG:FULL` only) |
+|---|---|---|
+| Cold, wrapper off (0 sccache requests in each run), round 1 | 123.0 s | 41.7 s |
+| Cold, wrapper off, round 2 | 144.6 s | 43.0 s |
+| Warm: sccache populated, `cargo clean`, rebuild | 57.4 s (35 hits, 0 misses) | 17.7 s (35 hits, 0 misses) |
+
+The profile block alone carries the cost: about 3 times slower both cold and warm. The `/DEBUG:FULL` argument
+is not the cause, and this change leaves it alone.
+
+An earlier, uncontrolled comparison pointed the same way. A larger workspace's warm rebuild took 60 to 66 s on
+dtm-p1gen7, which has the block (Windows, sccache 0.19.0). It took 6.1 s on minisforum-ms01, which has no
+block (Linux). The hosts, operating systems and sccache versions all differ, so only the A/B above isolates
+the block.
 
 `Initialize-RustDefaults -Scope Cargo` now removes each of these sections when it holds exactly the values
 above and nothing else; a section with any other key or value is left alone. The removed sections are saved

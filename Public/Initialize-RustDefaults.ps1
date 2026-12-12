@@ -5,7 +5,8 @@ Generates or updates global Rust configuration files with optimal defaults.
 .DESCRIPTION
 Creates or merges defaults into ~/.cargo/config.toml, ~/rustfmt.toml, and
 ~/.clippy.toml. Existing user customizations are preserved (merge-not-overwrite).
-Use -Force to overwrite all values.
+Use -Force to overwrite all values. One exception: the legacy dev-profile dependency overrides are removed
+from the cargo config when they hold exactly their old values (see -KeepLegacyDevProfile).
 .PARAMETER Scope
 Which configs to generate: All, Cargo, Rustfmt, or Clippy.
 .PARAMETER Force
@@ -63,11 +64,13 @@ Initialize-RustDefaults -PassThru
             $legacyProfileChanges = @($legacyProfile.Changes)
             if ($legacyProfile.Removed.Count -gt 0) {
                 # Keep what was removed, once: a later run must not replace the first copy with an empty one.
-                $legacyProfileRestorePath = "$cargoConfigPath.legacy-dev-profile.toml"
-                if (-not (Test-Path -LiteralPath $legacyProfileRestorePath)) {
+                $restoreTarget = "$cargoConfigPath.legacy-dev-profile.toml"
+                if (-not (Test-Path -LiteralPath $restoreTarget)) {
                     $restoreHeader = "Removed by CargoTools Initialize-RustDefaults from $cargoConfigPath.`nTo restore, paste these sections back into that file, then run Initialize-RustDefaults with -KeepLegacyDevProfile."
-                    Write-ConfigFile -Path $legacyProfileRestorePath -Content (ConvertTo-TomlString -Data $legacyProfile.Removed -Header $restoreHeader) -NoBackup
+                    Write-ConfigFile -Path $restoreTarget -Content (ConvertTo-TomlString -Data $legacyProfile.Removed -Header $restoreHeader) -NoBackup
                 }
+                # Report the file only when it is really there (not under -WhatIf).
+                if (Test-Path -LiteralPath $restoreTarget) { $legacyProfileRestorePath = $restoreTarget }
             }
         }
         $mergeResult = Merge-TomlConfig -Existing $existing -Defaults $defaults -Force:$Force

@@ -5,8 +5,8 @@
   `[profile.dev.package."*"] opt-level = 2, debug = false` and `opt-level = 3` for syn, quote and proc-macro2
   are removed only when a section holds exactly those values. CargoTools never wrote them, but
   merge-not-overwrite kept them. They compile every proc-macro optimised, and sccache cannot cache proc-macros.
-  On dtm-carbon-two they made cold builds 2.8 to 3.4 times slower and warm sccache rebuilds 3 times slower
-  (66.3 s against 22.4 s). The removed sections are saved once to `config.toml.legacy-dev-profile.toml`;
+  On dtm-carbon-two, the block alone made cold builds about 3 times slower (123 to 145 s against 42 to 43 s)
+  and warm sccache rebuilds 3.2 times slower (57.4 s against 17.7 s). The removed sections are saved once to `config.toml.legacy-dev-profile.toml`;
   `-KeepLegacyDevProfile` keeps them. See "Legacy dev-profile overrides" in `docs/remote-sccache.md`.
   `Tests/ConfigFiles.Tests.ps1`: 5 new tests, 3 failing on the previous main; the customised-section test is
   the positive control that fails when the exact-match guard is removed.
