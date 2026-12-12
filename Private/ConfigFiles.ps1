@@ -85,7 +85,7 @@ function Read-TomlSections {
             }
 
             # Strip inline comments (only if not inside a quoted string)
-            $value = ConvertFrom-TomlValue $rawValue
+            $value = ConvertFrom-TomlValue -RawValue $rawValue -Section $currentSection -Key $key
 
             if (-not $result.Contains($currentSection)) {
                 $result[$currentSection] = [ordered]@{}
@@ -102,39 +102,82 @@ function Read-TomlSections {
     return $result
 }
 
+function Get-TomlMangledValueRepair {
+    <#
+    .SYNOPSIS
+    Returns the regex that recognises a value mangled by the old comment bug for this key, or $null.
+    .DESCRIPTION
+    Before the closing-quote scan in ConvertFrom-TomlValue, `split-debuginfo = "packed"  # note` was read
+    as the text `"packed"  # note` and written back as `"\"packed\"  # note"`. Only profile keys whose
+    values are a fixed set of words are repaired, and only when the stored text is one of those words in
+    quotes followed by a comment. Any other string with that shape is real user data and is kept as is,
+    for example `[env] BUILD_LABEL = "\"release\" #42"`. The keys are the ones found mangled on the fleet
+    (dtm-p1gen7, 2026-12-12; no other host had any).
+    #>
+    [CmdletBinding()]
+    param(
+        [string]$Section,
+        [string]$Key
+    )
+
+    if (-not $Section -or $Section -notmatch '^profile\.[A-Za-z0-9_-]+$') { return $null }
+    $words = switch ($Key) {
+        'split-debuginfo' { 'off|packed|unpacked' }
+        'lto' { 'thin|fat|off' }
+        default { $null }
+    }
+    if (-not $words) { return $null }
+    return "^(?:""($words)""|'($words)')\s*#"
+}
+
 function ConvertFrom-TomlValue {
     <#
     .SYNOPSIS
     Converts a raw TOML value string to a PowerShell value.
+    .PARAMETER Section
+    The section the value was read from. With Key, it enables the repair of a value mangled by the old
+    comment bug (see Get-TomlMangledValueRepair). Without them no repair is attempted.
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]
-        [string]$RawValue
+        [string]$RawValue,
+
+        [string]$Section,
+
+        [string]$Key
     )
 
     $v = $RawValue.Trim()
 
-    # Strip trailing inline comment (not inside quotes)
-    if ($v -match '^".*"' -or $v -match "^'.*'") {
-        # Quoted string - don't strip comments
+    # Quoted strings: find the closing quote (a basic string honours backslash escapes), then allow only
+    # whitespace and an optional `# comment` after it. The old check (`^".*"`) treated
+    # `"packed"  # note` as one unquoted token and wrote it back as an escaped string.
+    if ($v.StartsWith('"') -or $v.StartsWith("'")) {
+        $quote = $v[0]
+        $close = -1
+        for ($i = 1; $i -lt $v.Length; $i++) {
+            if ($quote -eq '"' -and $v[$i] -eq '\') { $i++; continue }
+            if ($v[$i] -eq $quote) { $close = $i; break }
+        }
+        $rest = if ($close -gt 0) { $v.Substring($close + 1).Trim() } else { $null }
+        if ($close -gt 0 -and ($rest -eq '' -or $rest.StartsWith('#'))) {
+            $inner = $v.Substring(1, $close - 1)
+            if ($quote -eq "'") { return $inner }
+            $inner = $inner.Replace('\\', '\').Replace('\"', '"')
+            # Repair a value the old parser already mangled (`"\"packed\"  # note"`), for the known profile
+            # keys only. Everywhere else the text is real data and is returned unchanged.
+            $repair = Get-TomlMangledValueRepair -Section $Section -Key $Key
+            if ($repair -and $inner -match $repair) {
+                return $(if ($Matches[1]) { $Matches[1] } else { $Matches[2] })
+            }
+            return $inner
+        }
     } else {
         $commentIdx = $v.IndexOf('#')
         if ($commentIdx -gt 0) {
             $v = $v.Substring(0, $commentIdx).Trim()
         }
-    }
-
-    # Quoted string (double quotes) - unescape standard TOML escapes
-    if ($v.StartsWith('"') -and $v.EndsWith('"') -and $v.Length -ge 2) {
-        $inner = $v.Substring(1, $v.Length - 2)
-        $inner = $inner.Replace('\\', '\').Replace('\"', '"')
-        return $inner
-    }
-
-    # Quoted string (single quotes / literal)
-    if ($v.StartsWith("'") -and $v.EndsWith("'") -and $v.Length -ge 2) {
-        return $v.Substring(1, $v.Length - 2)
     }
 
     # Boolean
