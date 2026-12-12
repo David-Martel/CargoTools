@@ -85,7 +85,7 @@ function Read-TomlSections {
             }
 
             # Strip inline comments (only if not inside a quoted string)
-            $value = ConvertFrom-TomlValue $rawValue
+            $value = ConvertFrom-TomlValue -RawValue $rawValue -Section $currentSection -Key $key
 
             if (-not $result.Contains($currentSection)) {
                 $result[$currentSection] = [ordered]@{}
@@ -102,15 +102,50 @@ function Read-TomlSections {
     return $result
 }
 
+function Get-TomlMangledValueRepair {
+    <#
+    .SYNOPSIS
+    Returns the regex that recognises a value mangled by the old comment bug for this key, or $null.
+    .DESCRIPTION
+    Before the closing-quote scan in ConvertFrom-TomlValue, `split-debuginfo = "packed"  # note` was read
+    as the text `"packed"  # note` and written back as `"\"packed\"  # note"`. Only profile keys whose
+    values are a fixed set of words are repaired, and only when the stored text is one of those words in
+    quotes followed by a comment. Any other string with that shape is real user data and is kept as is,
+    for example `[env] BUILD_LABEL = "\"release\" #42"`. The keys are the ones found mangled on the fleet
+    (dtm-p1gen7, 2026-12-12; no other host had any).
+    #>
+    [CmdletBinding()]
+    param(
+        [string]$Section,
+        [string]$Key
+    )
+
+    if (-not $Section -or $Section -notmatch '^profile\.[A-Za-z0-9_-]+$') { return $null }
+    $words = switch ($Key) {
+        'split-debuginfo' { 'off|packed|unpacked' }
+        'lto' { 'thin|fat|off' }
+        default { $null }
+    }
+    if (-not $words) { return $null }
+    return "^(?:""($words)""|'($words)')\s*#"
+}
+
 function ConvertFrom-TomlValue {
     <#
     .SYNOPSIS
     Converts a raw TOML value string to a PowerShell value.
+    .PARAMETER Section
+    The section the value was read from. With Key, it enables the repair of a value mangled by the old
+    comment bug (see Get-TomlMangledValueRepair). Without them no repair is attempted.
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]
-        [string]$RawValue
+        [string]$RawValue,
+
+        [string]$Section,
+
+        [string]$Key
     )
 
     $v = $RawValue.Trim()
@@ -130,10 +165,11 @@ function ConvertFrom-TomlValue {
             $inner = $v.Substring(1, $close - 1)
             if ($quote -eq "'") { return $inner }
             $inner = $inner.Replace('\\', '\').Replace('\"', '"')
-            # Repair a value the old parser already mangled: the stored string is itself a whole quoted
-            # token followed by a comment (`"\"packed\"  # note"`). Parse that token again.
-            if ($inner -match '^("(?:[^"\\]|\\.)*"|''[^'']*'')\s+#') {
-                return (ConvertFrom-TomlValue -RawValue $inner)
+            # Repair a value the old parser already mangled (`"\"packed\"  # note"`), for the known profile
+            # keys only. Everywhere else the text is real data and is returned unchanged.
+            $repair = Get-TomlMangledValueRepair -Section $Section -Key $Key
+            if ($repair -and $inner -match $repair) {
+                return $(if ($Matches[1]) { $Matches[1] } else { $Matches[2] })
             }
             return $inner
         }

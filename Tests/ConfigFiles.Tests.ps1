@@ -65,18 +65,51 @@ Describe 'ConvertFrom-TomlValue' {
     It 'Keeps an escaped quote inside a double-quoted value when a comment follows' {
         & $script:ConvertFromTomlValue '"say \"hi\"" # note' | Should -Be 'say "hi"'
     }
+    It 'Keeps an escaped backslash right before the closing quote when a comment follows' {
+        & $script:ConvertFromTomlValue '"a\\" # c' | Should -Be 'a\'
+    }
 }
 
 Describe 'Repair of values mangled by the earlier comment bug' {
     # Protects: configs already rewritten by the bug above hold `"\"packed\"  # Better for Windows"`.
-    # Reading that file must give back `packed`, so the next Initialize-RustDefaults run repairs it.
-    It 'Unwraps a stored value that is a quoted string plus a comment' {
-        & $script:ConvertFromTomlValue '"\"packed\"  # Better for Windows"' | Should -Be 'packed'
-        & $script:ConvertFromTomlValue '"\"thin\"  # Faster than full LTO"' | Should -Be 'thin'
+    # Reading that file must give back `packed`, so the next Initialize-RustDefaults run repairs it. The repair
+    # is limited to the profile keys found mangled on the fleet (split-debuginfo, lto) and to their fixed
+    # words, because the same shape in any other key is real user data (review of PR #36).
+    It 'Unwraps a mangled split-debuginfo or lto value in a profile section' {
+        & $script:ConvertFromTomlValue '"\"packed\"  # Better for Windows"' -Section 'profile.dev' -Key 'split-debuginfo' | Should -Be 'packed'
+        & $script:ConvertFromTomlValue '"\"thin\"  # Faster than full LTO"' -Section 'profile.release-dev' -Key 'lto' | Should -Be 'thin'
+    }
+    It 'Unwraps a mangled single-quoted value and one with no space before the comment' {
+        & $script:ConvertFromTomlValue """'thin' # Faster than full LTO""" -Section 'profile.release' -Key 'lto' | Should -Be 'thin'
+        & $script:ConvertFromTomlValue '"\"packed\"# note"' -Section 'profile.dev' -Key 'split-debuginfo' | Should -Be 'packed'
     }
     It 'Leaves an ordinary string that merely contains quotes and a hash alone' {
         # Positive control: only the exact mangled shape (a whole quoted token, then a comment) is unwrapped.
-        & $script:ConvertFromTomlValue '"echo \"a\" and # b"' | Should -Be 'echo "a" and # b'
+        & $script:ConvertFromTomlValue '"echo \"a\" and # b"' -Section 'profile.dev' -Key 'split-debuginfo' | Should -Be 'echo "a" and # b'
+    }
+    It 'Keeps the same shape in any other key, such as an [env] label' {
+        # The counterexample from the review: a real value, not a mangled one. It must survive unchanged.
+        & $script:ConvertFromTomlValue '"\"release\" #42"' -Section 'env' -Key 'BUILD_LABEL' | Should -Be '"release" #42'
+        & $script:ConvertFromTomlValue '"\"release\" #42"' | Should -Be '"release" #42'
+        $p = Join-Path $script:TestDir 'env-label.toml'
+        Set-Content -LiteralPath $p -Value "[env]`nBUILD_LABEL = `"\`"release\`" #42`"`n"
+        $parsed = & $script:ReadToml -Path $p
+        $parsed['env']['BUILD_LABEL'] | Should -Be '"release" #42'
+        (& $script:ToToml -Data $parsed) | Should -Match '(?m)^BUILD_LABEL = "\\"release\\" #42"\r?$'
+    }
+    It 'Keeps a word that is not a valid value for the key' {
+        & $script:ConvertFromTomlValue '"\"fast\" # note"' -Section 'profile.dev' -Key 'lto' | Should -Be '"fast" # note'
+        & $script:ConvertFromTomlValue '"\"packed\" # note"' -Section 'profile.dev.package.foo' -Key 'split-debuginfo' | Should -Be '"packed" # note'
+    }
+    It 'Repairs a mangled file through Read-TomlSections and writes the clean value back' {
+        $p = Join-Path $script:TestDir 'mangled-profile.toml'
+        Set-Content -LiteralPath $p -Value "[profile.dev]`nsplit-debuginfo = `"\`"packed\`"  # Better for Windows`"`n`n[profile.release-dev]`nlto = `"\`"thin\`"  # Faster than full LTO`"`n"
+        $parsed = & $script:ReadToml -Path $p
+        $parsed['profile.dev']['split-debuginfo'] | Should -Be 'packed'
+        $parsed['profile.release-dev']['lto'] | Should -Be 'thin'
+        $out = & $script:ToToml -Data $parsed
+        $out | Should -Match '(?m)^split-debuginfo = "packed"\r?$'
+        $out | Should -Match '(?m)^lto = "thin"\r?$'
     }
     It 'Round-trips a hand-written profile line through Read-TomlSections and ConvertTo-TomlString' {
         $p = Join-Path $script:TestDir 'comment-after-string.toml'
