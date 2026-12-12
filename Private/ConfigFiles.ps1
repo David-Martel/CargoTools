@@ -115,26 +115,33 @@ function ConvertFrom-TomlValue {
 
     $v = $RawValue.Trim()
 
-    # Strip trailing inline comment (not inside quotes)
-    if ($v -match '^".*"' -or $v -match "^'.*'") {
-        # Quoted string - don't strip comments
+    # Quoted strings: find the closing quote (a basic string honours backslash escapes), then allow only
+    # whitespace and an optional `# comment` after it. The old check (`^".*"`) treated
+    # `"packed"  # note` as one unquoted token and wrote it back as an escaped string.
+    if ($v.StartsWith('"') -or $v.StartsWith("'")) {
+        $quote = $v[0]
+        $close = -1
+        for ($i = 1; $i -lt $v.Length; $i++) {
+            if ($quote -eq '"' -and $v[$i] -eq '\') { $i++; continue }
+            if ($v[$i] -eq $quote) { $close = $i; break }
+        }
+        $rest = if ($close -gt 0) { $v.Substring($close + 1).Trim() } else { $null }
+        if ($close -gt 0 -and ($rest -eq '' -or $rest.StartsWith('#'))) {
+            $inner = $v.Substring(1, $close - 1)
+            if ($quote -eq "'") { return $inner }
+            $inner = $inner.Replace('\\', '\').Replace('\"', '"')
+            # Repair a value the old parser already mangled: the stored string is itself a whole quoted
+            # token followed by a comment (`"\"packed\"  # note"`). Parse that token again.
+            if ($inner -match '^("(?:[^"\\]|\\.)*"|''[^'']*'')\s+#') {
+                return (ConvertFrom-TomlValue -RawValue $inner)
+            }
+            return $inner
+        }
     } else {
         $commentIdx = $v.IndexOf('#')
         if ($commentIdx -gt 0) {
             $v = $v.Substring(0, $commentIdx).Trim()
         }
-    }
-
-    # Quoted string (double quotes) - unescape standard TOML escapes
-    if ($v.StartsWith('"') -and $v.EndsWith('"') -and $v.Length -ge 2) {
-        $inner = $v.Substring(1, $v.Length - 2)
-        $inner = $inner.Replace('\\', '\').Replace('\"', '"')
-        return $inner
-    }
-
-    # Quoted string (single quotes / literal)
-    if ($v.StartsWith("'") -and $v.EndsWith("'") -and $v.Length -ge 2) {
-        return $v.Substring(1, $v.Length - 2)
     }
 
     # Boolean

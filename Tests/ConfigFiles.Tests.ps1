@@ -49,6 +49,42 @@ Describe 'ConvertFrom-TomlValue' {
     It 'Preserves quoted strings with hash characters' {
         & $script:ConvertFromTomlValue '"has # inside"' | Should -Be 'has # inside'
     }
+    # Protects: a comment after a quoted value. `split-debuginfo = "packed"  # Better for Windows` was read
+    # as the literal text `"packed"  # Better for Windows` and written back as an escaped string, which
+    # gave cargo the profile value `"packed"  # Better for Windows` on every host that ran
+    # Initialize-RustDefaults over a hand-written config (found on dtm-p1gen7, 2026-12-12).
+    It 'Strips a comment that follows a double-quoted value' {
+        & $script:ConvertFromTomlValue '"packed"  # Better for Windows' | Should -Be 'packed'
+    }
+    It 'Strips a comment that follows a single-quoted value' {
+        & $script:ConvertFromTomlValue "'thin' # Faster than full LTO" | Should -Be 'thin'
+    }
+    It 'Keeps a hash inside the quotes when a comment follows' {
+        & $script:ConvertFromTomlValue '"a # b" # note' | Should -Be 'a # b'
+    }
+    It 'Keeps an escaped quote inside a double-quoted value when a comment follows' {
+        & $script:ConvertFromTomlValue '"say \"hi\"" # note' | Should -Be 'say "hi"'
+    }
+}
+
+Describe 'Repair of values mangled by the earlier comment bug' {
+    # Protects: configs already rewritten by the bug above hold `"\"packed\"  # Better for Windows"`.
+    # Reading that file must give back `packed`, so the next Initialize-RustDefaults run repairs it.
+    It 'Unwraps a stored value that is a quoted string plus a comment' {
+        & $script:ConvertFromTomlValue '"\"packed\"  # Better for Windows"' | Should -Be 'packed'
+        & $script:ConvertFromTomlValue '"\"thin\"  # Faster than full LTO"' | Should -Be 'thin'
+    }
+    It 'Leaves an ordinary string that merely contains quotes and a hash alone' {
+        # Positive control: only the exact mangled shape (a whole quoted token, then a comment) is unwrapped.
+        & $script:ConvertFromTomlValue '"echo \"a\" and # b"' | Should -Be 'echo "a" and # b'
+    }
+    It 'Round-trips a hand-written profile line through Read-TomlSections and ConvertTo-TomlString' {
+        $p = Join-Path $script:TestDir 'comment-after-string.toml'
+        Set-Content -LiteralPath $p -Value "[profile.dev]`nsplit-debuginfo = `"packed`"  # Better for Windows`n"
+        $parsed = & $script:ReadToml -Path $p
+        $parsed['profile.dev']['split-debuginfo'] | Should -Be 'packed'
+        (& $script:ToToml -Data $parsed) | Should -Match '(?m)^split-debuginfo = "packed"\r?$'
+    }
 }
 
 Describe 'Format-TomlValue' {

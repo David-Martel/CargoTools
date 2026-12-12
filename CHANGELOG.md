@@ -1,6 +1,15 @@
 # Changelog
 
 ## Unreleased
+- **Fix: a comment after a quoted TOML value is no longer folded into the value.** `ConvertFrom-TomlValue`
+  matched `^".*"` and so read `split-debuginfo = "packed"  # Better for Windows` as the bare text
+  `"packed"  # Better for Windows`. `Initialize-RustDefaults` then wrote it back as the escaped string
+  `"\"packed\"  # Better for Windows"`, which is what dtm-p1gen7's managed `config.toml` holds today (the same
+  happened to `lto = "thin"  # ...` in `[profile.release-dev]`). The parser now finds the closing quote
+  (honouring backslash escapes) and allows only whitespace and a comment after it. A stored value that is
+  exactly a quoted token plus a comment is unwrapped, so the next `Initialize-RustDefaults` run repairs an
+  already-mangled file. `Tests/ConfigFiles.Tests.ps1`: 7 new tests, 6 of them failing on the previous main,
+  plus a positive control that an ordinary string holding quotes and `#` is left alone.
 - **Feature: optional fleet sccache store behind the local disk cache.** A host config
   (`~/.config/cargotools/sccache-remote.json`, shape in `Config/sccache-remote.example.json`) makes
   `Initialize-CargoEnv` probe the store, write an owner-only sccache config (disk, then Redis; disk only when the
