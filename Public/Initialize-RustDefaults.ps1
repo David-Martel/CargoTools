@@ -5,11 +5,16 @@ Generates or updates global Rust configuration files with optimal defaults.
 .DESCRIPTION
 Creates or merges defaults into ~/.cargo/config.toml, ~/rustfmt.toml, and
 ~/.clippy.toml. Existing user customizations are preserved (merge-not-overwrite).
-Use -Force to overwrite all values.
+Use -Force to overwrite all values. One exception: the legacy dev-profile dependency overrides are removed
+from the cargo config when they hold exactly their old values (see -KeepLegacyDevProfile).
 .PARAMETER Scope
 Which configs to generate: All, Cargo, Rustfmt, or Clippy.
 .PARAMETER Force
 Overwrite existing values instead of merging (only adds missing keys by default).
+.PARAMETER KeepLegacyDevProfile
+Keep the legacy dev-profile dependency overrides (`[profile.dev.package."*"] opt-level = 2, debug = false` and
+`opt-level = 3` for syn, quote and proc-macro2). By default they are removed, and the removed sections are
+saved once to `config.toml.legacy-dev-profile.toml` next to the config so they can be pasted back.
 .PARAMETER PassThru
 Return generated config objects instead of just writing files.
 .EXAMPLE
@@ -27,6 +32,8 @@ Initialize-RustDefaults -PassThru
         [switch]$Force,
 
         [switch]$KeepUnsupportedGlobalRustfmtKeys,
+
+        [switch]$KeepLegacyDevProfile,
 
         [switch]$PassThru
     )
@@ -49,6 +56,33 @@ Initialize-RustDefaults -PassThru
         $existing = $normalization.Config
         $unsupportedNormalization = Normalize-CargoConfigUnsupportedKeys -Config $existing
         $existing = $unsupportedNormalization.Config
+        $legacyProfileChanges = @()
+        $legacyProfileRestorePath = $null
+        $legacyProfileRestoreExisted = $null
+        if (-not $KeepLegacyDevProfile) {
+            $legacyProfile = Split-CargoConfigLegacyDevProfile -Config $existing
+            $existing = $legacyProfile.Config
+            $legacyProfileChanges = @($legacyProfile.Changes)
+            if ($legacyProfile.Removed.Count -gt 0) {
+                # Keep what was removed, once: a later run must not replace the first copy with an empty one.
+                $restoreTarget = "$cargoConfigPath.legacy-dev-profile.toml"
+                if (-not (Test-Path -LiteralPath $restoreTarget)) {
+                    $restoreHeader = "Removed by CargoTools Initialize-RustDefaults from $cargoConfigPath.`nTo restore, paste these sections back into that file, then run Initialize-RustDefaults with -KeepLegacyDevProfile."
+                    # Any failure here must stop the run before config.toml is rewritten, or the removed sections
+                    # would exist nowhere but config.toml.bak. Rethrowing from catch ends the whole function.
+                    try {
+                        Write-ConfigFile -Path $restoreTarget -Content (ConvertTo-TomlString -Data $legacyProfile.Removed -Header $restoreHeader) -NoBackup -ErrorAction Stop
+                    } catch {
+                        throw "Initialize-RustDefaults: could not save the legacy dev-profile sections to '$restoreTarget'; $cargoConfigPath was not changed. $($_.Exception.Message)"
+                    }
+                    # Report the file only when this run created it (never under -WhatIf).
+                    if (Test-Path -LiteralPath $restoreTarget) { $legacyProfileRestorePath = $restoreTarget }
+                } else {
+                    # An earlier run's copy is kept as it is; this run's removed sections are only in config.toml.bak.
+                    $legacyProfileRestoreExisted = $restoreTarget
+                }
+            }
+        }
         $mergeResult = Merge-TomlConfig -Existing $existing -Defaults $defaults -Force:$Force
         $toml = ConvertTo-TomlString -Data $mergeResult.Config -Header $header
         Write-ConfigFile -Path $cargoConfigPath -Content $toml
@@ -59,17 +93,26 @@ Initialize-RustDefaults -PassThru
         foreach ($change in $unsupportedNormalization.Changes) {
             Write-Host "  cargo/config.toml: $change" -ForegroundColor Yellow
         }
+        foreach ($change in $legacyProfileChanges) {
+            Write-Host "  cargo/config.toml: $change" -ForegroundColor Yellow
+        }
+        if ($legacyProfileRestorePath) {
+            Write-Host "  cargo/config.toml: removed sections saved in $legacyProfileRestorePath" -ForegroundColor Yellow
+        } elseif ($legacyProfileRestoreExisted -and -not $WhatIfPreference) {
+            Write-Host "  cargo/config.toml: $legacyProfileRestoreExisted already holds an earlier copy and was left as it is; the previous config is in config.toml.bak" -ForegroundColor Yellow
+        }
         foreach ($addition in $mergeResult.Additions) {
             Write-Host "  cargo/config.toml: $addition" -ForegroundColor Green
         }
-        if ($mergeResult.Additions.Count -eq 0 -and $normalization.Changes.Count -eq 0 -and $unsupportedNormalization.Changes.Count -eq 0 -and -not $Force) {
+        if ($mergeResult.Additions.Count -eq 0 -and $normalization.Changes.Count -eq 0 -and $unsupportedNormalization.Changes.Count -eq 0 -and $legacyProfileChanges.Count -eq 0 -and -not $Force) {
             Write-Host "  cargo/config.toml: already up to date" -ForegroundColor Gray
         }
 
         $results['CargoConfig'] = [PSCustomObject]@{
             Path      = $cargoConfigPath
             Additions = $mergeResult.Additions
-            Changes   = @($normalization.Changes) + @($unsupportedNormalization.Changes)
+            Changes   = @($normalization.Changes) + @($unsupportedNormalization.Changes) + @($legacyProfileChanges)
+            LegacyDevProfileRestorePath = $legacyProfileRestorePath
             Config    = $mergeResult.Config
         }
     }

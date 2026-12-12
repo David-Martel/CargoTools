@@ -618,6 +618,167 @@ jobs = 977
         $content | Should -Match 'jobs = 977'
     }
 
+    # Protects: the legacy dev-profile overrides ("*" opt-level 2 / debug off, syn/quote/proc-macro2 opt-level 3)
+    # that dtm-p1gen7's managed configs carried. They made cold builds about 3x slower and recompiled every
+    # proc-macro optimised on each warm build (measured on dtm-carbon-two; docs/remote-sccache.md).
+    Context 'Legacy dev-profile overrides' {
+        BeforeEach {
+            Remove-Item (Join-Path $script:FakeCargo 'config.toml.legacy-dev-profile.toml') -ErrorAction SilentlyContinue
+            $script:LegacyConfig = @'
+[build]
+jobs = 977
+
+[profile.dev]
+opt-level = 0
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.dev.package."syn"]
+opt-level = 3
+
+[profile.dev.package.quote]
+opt-level = 3
+
+[profile.dev.package."proc-macro2"]
+opt-level = 3
+'@
+        }
+
+        It 'Removes the exact legacy sections and keeps everything else' {
+            $configPath = Join-Path $script:FakeCargo 'config.toml'
+            Set-Content -Path $configPath -Value $script:LegacyConfig
+            Initialize-RustDefaults -Scope Cargo 6>$null
+            $content = Get-Content $configPath -Raw
+            $content | Should -Not -Match 'profile\.dev\.package'
+            $content | Should -Match 'jobs = 977'
+            $content | Should -Match '(?ms)^\[profile\.dev\]\s*\r?\nopt-level = 0'
+        }
+
+        It 'Saves the removed sections once, in a file that restores them' {
+            $configPath = Join-Path $script:FakeCargo 'config.toml'
+            $restorePath = "$configPath.legacy-dev-profile.toml"
+            Set-Content -Path $configPath -Value $script:LegacyConfig
+            $r = Initialize-RustDefaults -Scope Cargo -PassThru 6>$null
+            $r.CargoConfig.LegacyDevProfileRestorePath | Should -Be $restorePath
+            $saved = & $script:ReadToml -Path $restorePath
+            $saved['profile.dev.package."*"']['opt-level'] | Should -Be 2
+            $saved['profile.dev.package."*"']['debug'] | Should -Be $false
+            $saved['profile.dev.package.quote']['opt-level'] | Should -Be 3
+            $saved.Keys.Count | Should -Be 4
+            # A second run on the cleaned config must not replace the saved copy.
+            $before = Get-Content $restorePath -Raw
+            Initialize-RustDefaults -Scope Cargo 6>$null
+            Get-Content $restorePath -Raw | Should -Be $before
+        }
+
+        It 'Leaves a customised override alone' {
+            # Positive control: only the exact legacy shape is removed.
+            $configPath = Join-Path $script:FakeCargo 'config.toml'
+            Set-Content -Path $configPath -Value "[profile.dev.package.`"*`"]`nopt-level = 1`n`n[profile.dev.package.syn]`nopt-level = 3`ndebug = true`n"
+            Initialize-RustDefaults -Scope Cargo 6>$null
+            $content = Get-Content $configPath -Raw
+            $content | Should -Match '(?ms)^\[profile\.dev\.package\."\*"\]\s*\r?\nopt-level = 1'
+            $content | Should -Match '(?ms)^\[profile\.dev\.package\.syn\]\s*\r?\nopt-level = 3\s*\r?\ndebug = true'
+            Test-Path "$configPath.legacy-dev-profile.toml" | Should -BeFalse
+        }
+
+        It 'Keeps the legacy sections with -KeepLegacyDevProfile' {
+            $configPath = Join-Path $script:FakeCargo 'config.toml'
+            Set-Content -Path $configPath -Value $script:LegacyConfig
+            Initialize-RustDefaults -Scope Cargo -KeepLegacyDevProfile 6>$null
+            $content = Get-Content $configPath -Raw
+            $content | Should -Match 'profile\.dev\.package\."\*"'
+            $content | Should -Match 'profile\.dev\.package\."syn"'
+            Test-Path "$configPath.legacy-dev-profile.toml" | Should -BeFalse
+        }
+
+        It 'Changes nothing under -WhatIf' {
+            $configPath = Join-Path $script:FakeCargo 'config.toml'
+            Set-Content -Path $configPath -Value $script:LegacyConfig
+            $before = Get-Content $configPath -Raw
+            $r = Initialize-RustDefaults -Scope Cargo -WhatIf -PassThru 6>$null
+            Get-Content $configPath -Raw | Should -Be $before
+            Test-Path "$configPath.legacy-dev-profile.toml" | Should -BeFalse
+            # No file was written, so none is reported.
+            $r.CargoConfig.LegacyDevProfileRestorePath | Should -BeNullOrEmpty
+        }
+
+        It 'Keeps a legacy-shaped block in a profile named Dev, and still removes it from dev' {
+            # Protects: Cargo treats a custom profile `Dev` as distinct from `dev` (review of PR #37), so matching
+            # must be case-sensitive or a user's own `[profile.Dev.package."*"]` block is deleted. The same goes
+            # for a package or key spelled in another case.
+            $configPath = Join-Path $script:FakeCargo 'config.toml'
+            Set-Content -Path $configPath -Value "[profile.Dev]`ninherits = `"dev`"`n`n[profile.Dev.package.`"*`"]`nopt-level = 2`ndebug = false`n`n[profile.dev.package.SYN]`nopt-level = 3`n`n[profile.dev.package.quote]`nOPT-LEVEL = 3`n"
+            Initialize-RustDefaults -Scope Cargo 6>$null
+            $content = Get-Content $configPath -Raw
+            $content | Should -Match '(?ms)^\[profile\.Dev\.package\."\*"\]\s*\r?\nopt-level = 2\s*\r?\ndebug = false'
+            $content | Should -Match '(?m)^\[profile\.dev\.package\.SYN\]'
+            $content | Should -Match '(?ms)^\[profile\.dev\.package\.quote\]\s*\r?\nOPT-LEVEL = 3'
+            Test-Path "$configPath.legacy-dev-profile.toml" | Should -BeFalse
+            # Same values in the lowercase dev profile: removed.
+            Set-Content -Path $configPath -Value "[profile.dev.package.`"*`"]`nopt-level = 2`ndebug = false`n"
+            Initialize-RustDefaults -Scope Cargo 6>$null
+            Get-Content $configPath -Raw | Should -Not -Match 'profile\.dev\.package'
+        }
+
+        It 'Stops before touching config.toml when the restore file cannot be written' {
+            # Protects: a .NET write failure is only statement-terminating, so under the default
+            # ErrorActionPreference the run used to continue, promote a stale temp file as the "restore file",
+            # and then strip the block from config.toml (review of PR #37). A read-only stale temp file forces it.
+            $configPath = Join-Path $script:FakeCargo 'config.toml'
+            $restorePath = "$configPath.legacy-dev-profile.toml"
+            $staleTmp = Join-Path $script:FakeCargo '.config.toml.legacy-dev-profile.toml.cargotools.tmp'
+            Set-Content -Path $configPath -Value $script:LegacyConfig
+            $before = Get-Content $configPath -Raw
+            Set-Content -Path $staleTmp -Value '# stale'
+            (Get-Item -LiteralPath $staleTmp).IsReadOnly = $true
+            try {
+                { $ErrorActionPreference = 'Continue'; Initialize-RustDefaults -Scope Cargo 6>$null 2>$null } | Should -Throw
+                Get-Content $configPath -Raw | Should -Be $before
+                Test-Path -LiteralPath $restorePath | Should -BeFalse
+            } finally {
+                if (Test-Path -LiteralPath $staleTmp) { (Get-Item -LiteralPath $staleTmp).IsReadOnly = $false; Remove-Item -LiteralPath $staleTmp -Force }
+                if (Test-Path -LiteralPath $restorePath) { (Get-Item -LiteralPath $restorePath).IsReadOnly = $false }
+            }
+        }
+
+        It 'Keeps a section whose values only coerce to the legacy ones' {
+            # PowerShell's -eq treats "2" as 2 and 0 as $false; the type check must keep these user values.
+            $configPath = Join-Path $script:FakeCargo 'config.toml'
+            Set-Content -Path $configPath -Value "[profile.dev.package.`"*`"]`nopt-level = `"2`"`ndebug = false`n`n[profile.dev.package.syn]`nopt-level = `"3`"`n"
+            Initialize-RustDefaults -Scope Cargo 6>$null
+            $content = Get-Content $configPath -Raw
+            $content | Should -Match '(?ms)^\[profile\.dev\.package\."\*"\]\s*\r?\nopt-level = "2"'
+            $content | Should -Match '(?ms)^\[profile\.dev\.package\.syn\]\s*\r?\nopt-level = "3"'
+            Set-Content -Path $configPath -Value "[profile.dev.package.`"*`"]`nopt-level = 2`ndebug = 0`n"
+            Initialize-RustDefaults -Scope Cargo 6>$null
+            Get-Content $configPath -Raw | Should -Match '(?ms)^\[profile\.dev\.package\."\*"\]\s*\r?\nopt-level = 2\s*\r?\ndebug = 0'
+            Test-Path "$configPath.legacy-dev-profile.toml" | Should -BeFalse
+        }
+
+        It 'Leaves an existing restore file verbatim and does not claim to have saved into it' {
+            $configPath = Join-Path $script:FakeCargo 'config.toml'
+            $restorePath = "$configPath.legacy-dev-profile.toml"
+            Set-Content -Path $configPath -Value $script:LegacyConfig
+            Initialize-RustDefaults -Scope Cargo 6>$null
+            $saved = [Convert]::ToBase64String([IO.File]::ReadAllBytes($restorePath))
+            # The block comes back (for example pasted in again) and a later run removes it again.
+            Set-Content -Path $configPath -Value "[profile.dev.package.syn]`nopt-level = 3`n"
+            $w = Initialize-RustDefaults -Scope Cargo -WhatIf -PassThru 6>$null
+            $w.CargoConfig.LegacyDevProfileRestorePath | Should -BeNullOrEmpty
+            $msgs = @()
+            $r = Initialize-RustDefaults -Scope Cargo -PassThru 6>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.InformationRecord]) { $msgs += [string]$_.MessageData } else { $_ } }
+            $r.CargoConfig.LegacyDevProfileRestorePath | Should -BeNullOrEmpty
+            ($msgs -join "`n") | Should -Not -Match 'removed sections saved in'
+            ($msgs -join "`n") | Should -Match 'already holds an earlier copy'
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($restorePath)) | Should -Be $saved
+            Get-Content $configPath -Raw | Should -Not -Match 'profile\.dev\.package'
+            Get-Content "$configPath.bak" -Raw | Should -Match 'profile\.dev\.package\.syn'
+        }
+    }
+
     It 'Overwrites values with -Force' {
         $configPath = Join-Path $script:FakeCargo 'config.toml'
         Set-Content -Path $configPath -Value @'
