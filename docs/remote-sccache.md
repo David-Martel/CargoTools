@@ -216,7 +216,10 @@ the block.
 `Initialize-RustDefaults -Scope Cargo` now removes each of these sections when it holds exactly the values
 above, of the same types, and nothing else. A section with any other key, value or type is left alone (for
 example `opt-level = "2"` or `debug = 0`). Matching is case-sensitive, so a custom profile named `Dev`, which
-Cargo treats as separate from `dev`, keeps its block. The removed sections are saved once to
+Cargo treats as separate from `dev`, keeps its block. One known limit remains: CargoTools' TOML reader keys
+sections case-insensitively, so a file that holds both `[profile.dev.package."*"]` and
+`[profile.Dev.package."*"]` has them merged when it is read, before this step runs, whether or not the block
+is removed. If the restore file cannot be written, the run stops and `config.toml` is left unchanged. The removed sections are saved once to
 `config.toml.legacy-dev-profile.toml` beside the config, and the usual `config.toml.bak` is written too. If
 that file already exists from an earlier run, it is left as it is, and that run's removed sections are only in
 `config.toml.bak`. To keep the block, pass `-KeepLegacyDevProfile`. To restore it,

@@ -68,7 +68,13 @@ Initialize-RustDefaults -PassThru
                 $restoreTarget = "$cargoConfigPath.legacy-dev-profile.toml"
                 if (-not (Test-Path -LiteralPath $restoreTarget)) {
                     $restoreHeader = "Removed by CargoTools Initialize-RustDefaults from $cargoConfigPath.`nTo restore, paste these sections back into that file, then run Initialize-RustDefaults with -KeepLegacyDevProfile."
-                    Write-ConfigFile -Path $restoreTarget -Content (ConvertTo-TomlString -Data $legacyProfile.Removed -Header $restoreHeader) -NoBackup
+                    # Any failure here must stop the run before config.toml is rewritten, or the removed sections
+                    # would exist nowhere but config.toml.bak. Rethrowing from catch ends the whole function.
+                    try {
+                        Write-ConfigFile -Path $restoreTarget -Content (ConvertTo-TomlString -Data $legacyProfile.Removed -Header $restoreHeader) -NoBackup -ErrorAction Stop
+                    } catch {
+                        throw "Initialize-RustDefaults: could not save the legacy dev-profile sections to '$restoreTarget'; $cargoConfigPath was not changed. $($_.Exception.Message)"
+                    }
                     # Report the file only when this run created it (never under -WhatIf).
                     if (Test-Path -LiteralPath $restoreTarget) { $legacyProfileRestorePath = $restoreTarget }
                 } else {

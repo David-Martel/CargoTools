@@ -638,7 +638,13 @@ function Write-ConfigFile {
         if (-not $writeDir) { $writeDir = (Get-Location).Path }
         $tmpPath = Join-Path $writeDir ".$leaf.cargotools.tmp"
         $encoding = [System.Text.UTF8Encoding]::new($false)
-        [System.IO.File]::WriteAllText($tmpPath, $Content, $encoding)
+        # A .NET method failure is only statement-terminating, so without this the Move-Item below would still run
+        # and promote a stale or truncated temp file. Rethrowing from catch stops the caller too.
+        try {
+            [System.IO.File]::WriteAllText($tmpPath, $Content, $encoding)
+        } catch {
+            throw "Write-ConfigFile: could not write '$tmpPath' for '$Path': $($_.Exception.Message)"
+        }
         $moved = $false
         for ($attempt = 1; $attempt -le 3; $attempt++) {
             try {

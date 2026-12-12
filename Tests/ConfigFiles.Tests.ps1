@@ -723,6 +723,27 @@ opt-level = 3
             Get-Content $configPath -Raw | Should -Not -Match 'profile\.dev\.package'
         }
 
+        It 'Stops before touching config.toml when the restore file cannot be written' {
+            # Protects: a .NET write failure is only statement-terminating, so under the default
+            # ErrorActionPreference the run used to continue, promote a stale temp file as the "restore file",
+            # and then strip the block from config.toml (review of PR #37). A read-only stale temp file forces it.
+            $configPath = Join-Path $script:FakeCargo 'config.toml'
+            $restorePath = "$configPath.legacy-dev-profile.toml"
+            $staleTmp = Join-Path $script:FakeCargo '.config.toml.legacy-dev-profile.toml.cargotools.tmp'
+            Set-Content -Path $configPath -Value $script:LegacyConfig
+            $before = Get-Content $configPath -Raw
+            Set-Content -Path $staleTmp -Value '# stale'
+            (Get-Item -LiteralPath $staleTmp).IsReadOnly = $true
+            try {
+                { $ErrorActionPreference = 'Continue'; Initialize-RustDefaults -Scope Cargo 6>$null 2>$null } | Should -Throw
+                Get-Content $configPath -Raw | Should -Be $before
+                Test-Path -LiteralPath $restorePath | Should -BeFalse
+            } finally {
+                if (Test-Path -LiteralPath $staleTmp) { (Get-Item -LiteralPath $staleTmp).IsReadOnly = $false; Remove-Item -LiteralPath $staleTmp -Force }
+                if (Test-Path -LiteralPath $restorePath) { (Get-Item -LiteralPath $restorePath).IsReadOnly = $false }
+            }
+        }
+
         It 'Keeps a section whose values only coerce to the legacy ones' {
             # PowerShell's -eq treats "2" as 2 and 0 as $false; the type check must keep these user values.
             $configPath = Join-Path $script:FakeCargo 'config.toml'

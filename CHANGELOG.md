@@ -9,9 +9,11 @@
   On dtm-carbon-two, the block alone made cold builds about 3 times slower (123 to 145 s against 42 to 43 s)
   and warm sccache rebuilds 3.2 times slower (57.4 s against 17.7 s). The removed sections are saved once to
   `config.toml.legacy-dev-profile.toml` (an existing copy is never overwritten); `-KeepLegacyDevProfile` keeps
-  them. See "Legacy dev-profile overrides" in `docs/remote-sccache.md`. `Tests/ConfigFiles.Tests.ps1`: 8 new
+  them. See "Legacy dev-profile overrides" in `docs/remote-sccache.md`. `Tests/ConfigFiles.Tests.ps1`: 9 new
   tests. The customised-section test is the positive control that fails when the exact-match guard is removed.
-  The `Dev`-profile and existing-restore-file tests fail on the first review head (0322461).
+  The `Dev`-profile and existing-restore-file tests fail on the first review head (0322461). `Write-ConfigFile`
+  now stops (instead of promoting a stale temp file) when the temp write fails, and a failed restore-file write
+  stops `Initialize-RustDefaults` before `config.toml` is touched; that test fails on ae7e01f.
 - **Fix: a comment after a quoted TOML value is no longer folded into the value.** `ConvertFrom-TomlValue`
   matched `^".*"` and so read `split-debuginfo = "packed"  # Better for Windows` as the bare text
   `"packed"  # Better for Windows`. `Initialize-RustDefaults` then wrote it back as the escaped string
