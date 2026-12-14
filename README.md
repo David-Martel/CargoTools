@@ -47,11 +47,13 @@ PS C:\> Import-Module CargoTools
 ### From source
 
 ```powershell
-PS C:\> git clone <repo-url> "$HOME\Documents\PowerShell\Modules\CargoTools"
+PS C:\> git clone <repo-url> "$env:LOCALAPPDATA\PowerShell\Modules\CargoTools"
 PS C:\> Import-Module CargoTools -Force
 ```
 
-Update it with `git pull --ff-only`. Run the [install check](tools/Test-CargoToolsInstall.ps1) to verify that
+Clone into `$env:LOCALAPPDATA\PowerShell\Modules`, never into `Documents\PowerShell\Modules`: PowerShell searches
+Documents first, and on these hosts Documents is a OneDrive folder that syncs to every host. A copy there can shadow
+the maintained one, and `Test-BuildEnvironment` reports it. Update with `git pull --ff-only`. Run the [install check](tools/Test-CargoToolsInstall.ps1) to verify that
 every session on the host loads one checkout at `origin/main`. A second named module entry point in a user
 module folder fails the check even when that folder is currently off `PSModulePath`. A partially synced
 folder without an entry point produces a warning. The check compiles nothing.
