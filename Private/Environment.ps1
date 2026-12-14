@@ -1489,17 +1489,22 @@ function Start-SccacheServerWithFallback {
             if ($health.Healthy) {
                 $RemoteState.Endpoint = $alt
                 $RemoteState.Store = [string]$alt.Store
+                $RemoteState.FailedStores = @($RemoteState.FailedStores) + @($failedStore)
+                $RemoteState.Alternates = @($RemoteState.Alternates | Where-Object { $_.Store -ne $alt.Store })
                 $RemoteState.ConfHash = Get-SccacheRemoteTextHash $altText
                 $RemoteState.ReadOnly = [bool](Get-SccacheRemoteStoreOf -Config $RemoteState.Config -Endpoint $alt).ReadOnly
                 Save-SccacheRemoteChoice -Endpoint $alt -SuspectStore $failedStore
                 Save-SccacheRemoteStamp -State $RemoteState -Port $Port
                 return $true
             }
+            $RemoteState.FailedStores = @($RemoteState.FailedStores) + @($failedStore)
             $failedStore = [string]$alt.Store
         }
         if (-not $health.Healthy) {
             Write-Warning "[sccache-remote] sccache would not start with the store (exit $($started.ExitCode)); starting with the local disk cache only."
             $null = Write-SccacheRemoteDiskOnlyConf -Path $RemoteState.ConfPath
+            $RemoteState.FailedStores = @($RemoteState.FailedStores) + @($failedStore)
+            $RemoteState.Fallback = 'disk'
             $started = Invoke-SccacheControl -Command '--start-server' -Port $Port
             $health = Test-SccacheHealth -Port $Port
         }

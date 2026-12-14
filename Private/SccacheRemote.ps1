@@ -239,7 +239,8 @@ function Test-SccacheRemoteEndpoint {
          name): its first endpoint that answers represents it.
     A probe that never finishes does not delay a decision that no more preferred probe can still change. Returns
     $null when nothing answers. The result is the endpoint (Address, Port, Host, and Store, Priority when the
-    caller supplied them) plus LatencyMs, the connect time to within the wake-up granularity, and Probed, one
+    caller supplied them) plus LatencyMs, the time from starting that connect to seeing it finish (name lookups
+    are not counted), and Probed, one
     record per probed address with Ok = $true, $false, or $null for a probe still pending at the decision.
     #>
     [CmdletBinding()]
@@ -301,7 +302,8 @@ function Test-SccacheRemoteEndpoint {
             $client = $null
             try {
                 $client = New-Object System.Net.Sockets.TcpClient ($c.Address.AddressFamily)
-                $probes.Add([pscustomobject]@{ Candidate = $c; Client = $client; Task = (& $script:SccacheRemoteConnect $client $c.Address $c.Port); Done = $false; Ok = $false; LatencyMs = $null })
+                $started = [int]$clock.ElapsedMilliseconds
+                $probes.Add([pscustomobject]@{ Candidate = $c; Client = $client; Task = (& $script:SccacheRemoteConnect $client $c.Address $c.Port); Started = $started; Done = $false; Ok = $false; LatencyMs = $null })
             } catch {
                 if ($client) { $client.Dispose() }
                 Write-Verbose "[sccache-remote] cannot probe $($c.Address): $($_.Exception.Message)"
@@ -345,7 +347,7 @@ function Test-SccacheRemoteEndpoint {
             foreach ($p in $probes) {
                 if (-not $p.Done -and $p.Task.IsCompleted) {
                     $p.Done = $true
-                    $p.LatencyMs = [int]$clock.ElapsedMilliseconds
+                    $p.LatencyMs = [Math]::Max(0, [int]$clock.ElapsedMilliseconds - $p.Started)
                     $p.Ok = ($p.Task.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion -and $p.Client.Connected)
                 }
             }
@@ -368,7 +370,7 @@ function Test-SccacheRemoteEndpoint {
         }
         if (-not $winner) {
             # Timed out with more preferred probes still pending: take the best address that did answer.
-            foreach ($p in $probes) { if (-not $p.Done -and $p.Task.IsCompleted) { $p.Done = $true; $p.LatencyMs = [int]$clock.ElapsedMilliseconds; $p.Ok = ($p.Task.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion -and $p.Client.Connected) } }
+            foreach ($p in $probes) { if (-not $p.Done -and $p.Task.IsCompleted) { $p.Done = $true; $p.LatencyMs = [Math]::Max(0, [int]$clock.ElapsedMilliseconds - $p.Started); $p.Ok = ($p.Task.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion -and $p.Client.Connected) } }
             $winner = @($probes | Where-Object { $_.Done -and $_.Ok } | Sort-Object { $_.Candidate.Priority }, { $_.LatencyMs }, { $_.Candidate.Seq }) | Select-Object -First 1
         }
         if (-not $winner) { return $null }
@@ -467,6 +469,7 @@ function Resolve-SccacheRemoteEndpoint {
         # The cached verdict is the last decision, misses included: an endpoint kept through grace stays.
         $kept = [bool](Get-SccacheRemoteField $previous 'use' $false)
         if (-not ($kept -and $prevEndpoint)) { return $null }
+        Add-Member -InputObject $prevEndpoint -NotePropertyName Grace -NotePropertyValue ([bool](Get-SccacheRemoteField $previous 'grace' $false)) -Force
         Add-Member -InputObject $prevEndpoint -NotePropertyName Alternates -NotePropertyValue @(Get-SccacheRemoteAlternate -Probed (Get-SccacheRemoteField $previous 'probed' @()) -ChosenStore $prevStore -SuspectStore $suspectStore)
         return $prevEndpoint
     }
@@ -476,13 +479,14 @@ function Resolve-SccacheRemoteEndpoint {
     $wasUsed = $sameConfig -and [bool](Get-SccacheRemoteField $previous 'use' $false)
     $probed = @(Get-SccacheRemoteField $found 'Probed' @())
     $reason = ''
+    $grace = $false
     if ($found) {
         $foundStore = [string](Get-SccacheRemoteField $found 'Store' '')
         $prevAnswered = @($probed | Where-Object { [string](Get-SccacheRemoteField $_ 'Store' '') -eq $prevStore -and [bool](Get-SccacheRemoteField $_ 'Ok' $false) }).Count -gt 0
         if ($wasUsed -and $prevEndpoint -and $prevStore -and $foundStore -ne $prevStore -and -not $prevAnswered `
                 -and [int](Get-SccacheRemoteField $found 'Priority' 0) -ge $prevPriority -and ($prevMisses + 1) -lt $script:SccacheRemoteMissesToDrop) {
             # The store in use missed once and only an equal or less preferred one answers: keep it one more round.
-            $use = $prevEndpoint; $misses = $prevMisses + 1; $reason = "kept '$prevStore' through one missed probe"
+            $use = $prevEndpoint; $misses = $prevMisses + 1; $grace = $true; $reason = "kept '$prevStore' through one missed probe"
         } else {
             $use = $found; $misses = 0
             $reason = if (-not $prevStore -or $foundStore -eq $prevStore) { 'answered' } elseif ($prevAnswered) { "'$foundStore' is preferred over '$prevStore'" } else { "'$prevStore' did not answer" }
@@ -490,6 +494,7 @@ function Resolve-SccacheRemoteEndpoint {
     } else {
         $misses = $prevMisses + 1
         $use = if ($wasUsed -and $prevEndpoint -and $misses -lt $script:SccacheRemoteMissesToDrop) { $prevEndpoint } else { $null }
+        $grace = [bool]$use
         $reason = if ($use) { "kept '$prevStore' through one missed probe" } else { 'no store answered' }
     }
     $chosenStore = [string](Get-SccacheRemoteField $use 'Store' '')
@@ -499,7 +504,9 @@ function Resolve-SccacheRemoteEndpoint {
         address   = if ($use) { "$($use.Address)" } elseif ($prevEndpoint) { $prevAddress } else { '' }
         port      = if ($use) { $use.Port } else { $prevPort }
         store     = if ($use) { $chosenStore } else { $prevStore }
-        latencyMs = if ($use) { Get-SccacheRemoteField $use 'LatencyMs' $null } else { $null }
+        # A store kept through a missed probe has no fresh latency; the old figure would be a stale claim.
+        latencyMs = if ($use -and -not $grace) { Get-SccacheRemoteField $use 'LatencyMs' $null } else { $null }
+        grace     = $grace
         use       = [bool]$use
         misses    = $misses
         reason    = $reason
@@ -513,6 +520,8 @@ function Resolve-SccacheRemoteEndpoint {
         Write-Verbose "[sccache-remote] could not record the probe verdict: $($_.Exception.Message)"
     }
     if ($use) {
+        if ($grace) { $use.LatencyMs = $null }
+        Add-Member -InputObject $use -NotePropertyName Grace -NotePropertyValue $grace -Force
         Add-Member -InputObject $use -NotePropertyName Alternates -NotePropertyValue @(Get-SccacheRemoteAlternate -Probed $probed -ChosenStore $chosenStore -SuspectStore $suspectStore) -Force
     }
     return $use
@@ -768,6 +777,10 @@ function New-SccacheRemoteState {
         Config        = $Config
         DiskDir       = $DiskDir
         DiskSize      = $DiskSize
+        # What actually happened at server start, which can differ from the plan: stores the server refused,
+        # and 'disk' once it fell back to the local disk only.
+        FailedStores  = @()
+        Fallback      = ''
     }
 }
 
@@ -875,13 +888,19 @@ function Get-SccacheRemoteChoiceText {
         $tried = if ($names.Count -gt 0) { " (probed: $($names -join ', '))" } else { '' }
         return "Remote cache: no store answered$tried; local disk cache only$tail"
     }
+    $failed = @(Get-SccacheRemoteField $State 'FailedStores' @())
+    $failedText = if ($failed.Count -gt 0) { "; the server refused store(s) $(($failed | ForEach-Object { "'$_'" }) -join ', ')" } else { '' }
+    if ((Get-SccacheRemoteField $State 'Fallback' '') -eq 'disk') {
+        return "Remote cache: the server would not start with any store$failedText; local disk cache only$tail"
+    }
     $label = if ($State.Store) { $State.Store } else { 'default' }
     $lat = Get-SccacheRemoteField $State.Endpoint 'LatencyMs' $null
     $latText = if ($null -ne $lat) { ", $lat ms" } else { '' }
-    $others = @($State.Alternates | ForEach-Object { $_.Store } | Where-Object { $_ })
+    $graceText = if ([bool](Get-SccacheRemoteField $State.Endpoint 'Grace' $false)) { ', missed its last probe and kept for one more round' } else { '' }
+    $others = @($State.Alternates | ForEach-Object { $_.Store } | Where-Object { $_ -and $_ -ne $State.Store })
     $alt = if ($others.Count -gt 0) { "; also answering: $($others -join ', ')" } else { '' }
     $mode = if ($State.ReadOnly) { ', read-only' } else { '' }
-    return "Remote cache: store '$label'$latText$mode (2 levels)$alt$tail"
+    return "Remote cache: store '$label'$latText$graceText$mode (2 levels)$alt$failedText$tail"
 }
 
 function Get-SccacheCacheLevelCount {

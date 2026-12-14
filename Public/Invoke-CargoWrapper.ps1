@@ -551,7 +551,7 @@ PowerShell resolves '-p' as an ambiguous prefix of common parameters (-PipelineV
         try {
             $remoteText = Get-SccacheRemoteChoiceText
             if ($remoteText) {
-                $remoteType = if ($remoteText -like '*no store answered*') { 'Warning' } else { 'Info' }
+                $remoteType = if ($remoteText -like '*no store answered*' -or $remoteText -like '*would not start*') { 'Warning' } else { 'Info' }
                 Write-CargoStatus -Phase 'Cache' -Message $remoteText -Type $remoteType -MinVerbosity 1
             }
         } catch { Write-Verbose "[sccache-remote] could not describe the store choice: $($_.Exception.Message)" }

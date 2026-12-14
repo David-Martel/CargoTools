@@ -227,6 +227,22 @@ Describe 'Test-SccacheRemoteEndpoint store selection' {
         $r.Store | Should -Be 'slow'
         $r.LatencyMs | Should -BeGreaterOrEqual 200
     }
+    It 'does not count a stalled name lookup in another store''s latency' {
+        # The probe waits up to half its budget for names to resolve before it connects. LatencyMs is the connect
+        # time, so a store with an address literal must not be reported as slow because another store's name hung.
+        $fast = New-OpenListener
+        & $script:M { $script:SccacheRemoteDnsLookup = { param([string]$HostName) [System.Threading.Tasks.Task]::Delay(1500) } }
+        try {
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            $r = Probe @((New-EndpointFixture -Store 'named' -Priority 10 -HostName 'stalled.example.invalid' -Port 6390), (New-EndpointFixture -Store 'literal' -Priority 10 -Port $fast.LocalEndpoint.Port)) -TimeoutMs 2000
+            $sw.Stop()
+            $r.Store | Should -Be 'literal'
+            $sw.ElapsedMilliseconds | Should -BeGreaterThan 700 -Because 'control: the lookup really did hold the probe back'
+            $r.LatencyMs | Should -BeLessThan 300
+        } finally {
+            & $script:M { $script:SccacheRemoteDnsLookup = { param([string]$HostName) [System.Net.Dns]::GetHostAddressesAsync($HostName) } }
+        }
+    }
     It 'prefers the higher-priority store even when a lower-priority store is much faster' {
         $preferred = New-OpenListener; $fast = New-OpenListener
         Set-ConnectDelay @{ $preferred.LocalEndpoint.Port = 250 }
@@ -327,8 +343,15 @@ Describe 'Resolve-SccacheRemoteEndpoint with several stores' {
         $script:Next = New-Answer -Store 'ms01' -Ip '192.0.2.10' -Priority 10
         (Resolve).Store | Should -Be 'ms01'
         $script:Next = New-Answer -Store 'work' -Ip '192.0.2.20' -Priority 20 -Down 'ms01'
-        (Resolve).Store | Should -Be 'ms01' -Because 'one missed probe must not restart a working server'
+        $kept = Resolve
+        $kept.Store | Should -Be 'ms01' -Because 'one missed probe must not restart a working server'
         (Record).misses | Should -Be 1
+        # A store kept through a missed probe carries no latency (the figure would be stale) and says so.
+        $kept.Grace | Should -BeTrue
+        $kept.LatencyMs | Should -BeNullOrEmpty
+        (Record).latencyMs | Should -BeNullOrEmpty
+        (Record).grace | Should -BeTrue
+        (Resolve).Grace | Should -BeFalse -Because 'positive control: the switch itself is not a grace round'
         (Resolve).Store | Should -Be 'work'
         (Record).store | Should -Be 'work'
     }
@@ -415,7 +438,12 @@ Describe 'Store failover when the server will not start' {
         # The stamp matches the config now on disk, so the next build sees no mismatch and does not restart.
         $stamp = Get-Content -LiteralPath (& $script:M { Get-SccacheRemoteStampPath -Port 43124 }) -Raw | ConvertFrom-Json
         $stamp.confHash | Should -Be (& $script:M { param($t) Get-SccacheRemoteTextHash $t } $text)
-        (& $script:M { Get-SccacheRemoteChoiceText }) | Should -Match "store 'work'"
+        # The line describes the server that runs, not the plan: the failed store is named, and the store now in
+        # use is not listed as another one answering.
+        $line = & $script:M { Get-SccacheRemoteChoiceText }
+        $line | Should -Match "store 'work'"
+        $line | Should -Match "refused store\(s\) 'ms01'"
+        $line | Should -Not -Match 'also answering'
     }
     It 'does not restart the shared server on later builds after a failover' {
         $script:Fake.FailStarts = 1
@@ -436,6 +464,11 @@ Describe 'Store failover when the server will not start' {
         $text | Should -Match 'chain = \["disk"\]'
         $text | Should -Not -Match 'cache\.redis'
         Test-Path -LiteralPath (& $script:M { Get-SccacheRemoteStampPath -Port 43124 }) | Should -BeFalse
+        # The line must not claim a store or two levels on a server that runs on the disk only.
+        $line = & $script:M { Get-SccacheRemoteChoiceText }
+        $line | Should -Match "would not start with any store; the server refused store\(s\) 'ms01', 'work'|refused store\(s\) 'ms01', 'work'"
+        $line | Should -Match 'local disk cache only'
+        $line | Should -Not -Match '2 levels'
     }
 }
 
@@ -461,6 +494,19 @@ Describe 'Get-SccacheRemoteChoiceText' {
         $line | Should -Match 'also answering: work'
         $line | Should -Match 'skipped on this host: lab \(password file'
         $line | Should -Not -Match '192\.0\.2|user-a|fixture-'
+    }
+    It 'says when the store in use was kept through a missed probe, without a stale latency' {
+        New-StoresFixtureConfig -Stores @(@{ Name = 'ms01'; Priority = 10; Endpoints = @('192.0.2.10:6390'); Secret = $script:SecretA; KeyPrefix = 'p' })
+        $config = & $script:M { Get-SccacheRemoteConfig }
+        $ep = [pscustomobject]@{ Address = [System.Net.IPAddress]::Parse('192.0.2.10'); Port = 6390; Host = 'x'; Store = 'ms01'; Priority = 10; LatencyMs = $null; Grace = $true; Alternates = @() }
+        $line = & $script:M { param($c, $e) Get-SccacheRemoteChoiceText -State (New-SccacheRemoteState -Configured $true -DesiredLevels 2 -Endpoint $e -Config $c) } $config $ep
+        $line | Should -Match "store 'ms01', missed its last probe and kept for one more round"
+        $line | Should -Not -Match ' ms\b' -Because 'no latency is claimed for a store that did not answer'
+        # Positive control: a store that answered shows its latency and no grace text.
+        $ep.Grace = $false; $ep.LatencyMs = 7
+        $line = & $script:M { param($c, $e) Get-SccacheRemoteChoiceText -State (New-SccacheRemoteState -Configured $true -DesiredLevels 2 -Endpoint $e -Config $c) } $config $ep
+        $line | Should -Match "store 'ms01', 7 ms \(2 levels\)"
+        $line | Should -Not -Match 'kept for one more round'
     }
     It 'says that no store answered, and which were probed, instead of staying silent' {
         New-StoresFixtureConfig -Stores @(@{ Name = 'ms01'; Priority = 10; Endpoints = @('192.0.2.10:6390'); Secret = $script:SecretA; KeyPrefix = 'p' })
