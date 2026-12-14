@@ -1,6 +1,15 @@
 # Changelog
 
 ## Unreleased
+- **Feature: a free-space guard for the target drive.** On 2026-12-14 `T:` reached 0.0 GB free and every build on
+  DTM-P1GEN9 died with `os error 112` or `LNK1318`. `Initialize-CargoEnv` now checks the drive that holds
+  `CARGO_TARGET_DIR` before creating it: below 20 GB it warns, below 10 GB it points the process at the first
+  optional overflow directory (`CARGOTOOLS_TARGET_OVERFLOW_DIRS`, default
+  `%LOCALAPPDATA%\RustCache\cargo-target`) whose drive is present and has room, and when nothing can take the
+  build it says so. Process scope only; a target outside the `RustCache` layout is never moved; an absent
+  overflow drive is skipped. `CARGOTOOLS_DISK_GUARD_TRIM=1` (opt-in) first removes incremental session dirs idle
+  for two days. Off with `CARGOTOOLS_DISK_GUARD=0`. See `docs/disk-space-guard.md`; tests in
+  `Tests/DiskSpaceGuard.Tests.ps1`.
 - **Fix: a comment after a quoted TOML value is no longer folded into the value.** `ConvertFrom-TomlValue`
   matched `^".*"` and so read `split-debuginfo = "packed"  # Better for Windows` as the bare text
   `"packed"  # Better for Windows`. `Initialize-RustDefaults` then wrote it back as the escaped string
