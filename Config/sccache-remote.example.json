@@ -1,16 +1,34 @@
 {
-  "_comment": "Copy to ~/.config/cargotools/sccache-remote.json (or point CARGOTOOLS_SCCACHE_REMOTE_CONFIG at it) and replace the documentation values. Real host names and the password file stay local; see docs/remote-sccache.md.",
+  "_comment": "Copy to ~/.config/cargotools/sccache-remote.json (or point CARGOTOOLS_SCCACHE_REMOTE_CONFIG at it) and replace the documentation values. The same file can go to every host: a store whose password file is absent on a host is skipped there. Real host names and the password files stay local; see docs/remote-sccache.md.",
   "enabled": true,
-  "backend": "redis",
-  "endpoints": [
-    "cache-store.example.invalid:6390",
-    "192.0.2.10:6390"
-  ],
-  "username": "sccache-rw",
-  "passwordFile": "~/.config/cargotools/sccache-remote.secret",
-  "readOnly": false,
-  "keyPrefix": "sccache",
   "ioTimeoutSecs": 1,
   "preflightTimeoutMs": 400,
-  "verbatimEnvDeps": "CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH"
+  "verbatimEnvDeps": "CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH",
+  "stores": [
+    {
+      "name": "primary",
+      "backend": "redis",
+      "priority": 10,
+      "endpoints": [
+        "cache-store.example.invalid:6390",
+        "192.0.2.10:6390"
+      ],
+      "username": "sccache-rw",
+      "passwordFile": "~/.config/cargotools/sccache-primary.secret",
+      "readOnly": false,
+      "keyPrefix": "cargotools"
+    },
+    {
+      "name": "secondary",
+      "backend": "redis",
+      "priority": 20,
+      "endpoints": [
+        "cache-store-2.example.invalid:6390"
+      ],
+      "username": "sccache-rw",
+      "passwordFile": "~/.config/cargotools/sccache-secondary.secret",
+      "readOnly": false,
+      "keyPrefix": "cargotools"
+    }
+  ]
 }

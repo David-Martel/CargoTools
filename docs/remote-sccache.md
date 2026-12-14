@@ -68,9 +68,9 @@ Every local miss waits for the store's IO timeout, so CargoTools never hands the
 answering:
 
 1. **Probe.** Before each wrapped build, `Set-SccacheRemoteEnv` opens a TCP connection to each configured
-   endpoint (all at once, 400 ms by default). The address already in use is preferred, then configuration
-   order, then DNS order. The verdict is reused for 20 s, and a store that answered before is dropped only
-   after two misses in a row, so one lost probe does not restart a working server.
+   endpoint (all at once, 400 ms by default) and chooses a store as described under "Fleet stores". The
+   verdict is reused for 20 s, and a store that answered before is dropped only after two misses in a row,
+   so one lost probe does not restart a working server.
 2. **Generated config.** It writes an owner-only sccache config (`%LOCALAPPDATA%\CargoTools\sccache-remote.conf`):
    disk then store when the store answered, disk only when it did not. `SCCACHE_CONF` points at it. The
    write is atomic (temporary file, then rename).
@@ -100,6 +100,68 @@ The state of each server is kept per port (`sccache-remote.server.<port>.json` n
 a private server on another port cannot hide a change from the shared one. `Get-SccacheRemoteStatus` reports
 the port a wrapped build uses: `SCCACHE_SERVER_PORT`, else the port persisted in
 `<cache root>\sccache\resolved-port.txt`, else 4293.
+
+## Fleet stores
+
+One host config can name several stores, so a single file can be copied unchanged to every host and each host
+uses the best store it can reach and has a credential for. The original single-store shape (top-level
+`endpoints`, `username`, `passwordFile`) is still read, as one store named `default`.
+
+```json
+{ "ioTimeoutSecs": 1, "preflightTimeoutMs": 400,
+  "stores": [
+    { "name": "primary",   "priority": 10, "endpoints": ["a.example.invalid:6390"], "username": "u", "passwordFile": "~/.config/cargotools/a.secret", "keyPrefix": "cargotools" },
+    { "name": "secondary", "priority": 20, "endpoints": ["b.example.invalid:6390"], "username": "u", "passwordFile": "~/.config/cargotools/b.secret", "keyPrefix": "cargotools" } ] }
+```
+
+**Which store a build uses.** `Test-SccacheRemoteEndpoint` probes every endpoint at once and decides in this
+order:
+
+1. **Priority.** A lower `priority` number is preferred. A less preferred store is used only when every more
+   preferred one has finished without answering. This keeps the fleet's preferred store first whenever it
+   answers; speed never overrides it.
+2. **The store in use.** Among stores of equal priority, the store the running server already uses stays while
+   it answers, so a few milliseconds of latency never restart the shared server.
+3. **Measured latency.** With no store in use, the store whose first answering endpoint connected fastest wins.
+   Endpoints of one store stay in configuration order (LAN name before tailnet name).
+
+The probe does not wait for a slow store of lower priority once a preferred one has answered.
+
+**Failing over.**
+
+- The store in use is kept through one missed probe, even when another store answers, so one lost packet
+  does not restart the shared server twice. On the second miss in a row the build moves to the next store
+  that answers, or to the local disk only. A more preferred store that answers again is taken back at once.
+- A store that accepts TCP but will not start the server (rejected credentials, a store still loading its
+  snapshot) is replaced by the next store that answered the probe, then by the local disk only. A store the
+  server was moved off this way is left out of the probe for 5 minutes (`SccacheRemoteSuspectSeconds`), so
+  following builds do not restart the shared server back onto it.
+
+**A store this host cannot use is skipped, not fatal.** A store with no password file on this host, an
+unreadable or empty one, a malformed endpoint or a backend this module does not implement is left out and
+listed in `Get-SccacheRemoteStatus` (`SkippedStores`). The level is off only when no store is usable, with one
+warning that names each store and why. A missing credential is therefore normal on a shared file and costs a
+verbose line, not a warning per build.
+
+**Seeing the choice.** Each wrapped build prints one line at verbosity 1, for example
+`Remote cache: store 'primary', 3 ms (2 levels); also answering: secondary; skipped on this host: lab (password file not found on this host)`,
+or `no store answered (probed: primary, secondary); local disk cache only` in warning colour. It names store
+labels only, never an address, user name or path. The probe file (`sccache-remote.probe.json` in the state
+folder) records the store, its latency, the reason and every probe result. `Get-SccacheRemoteStatus` adds
+`Stores`, `SkippedStores`, `AnsweringStore`, `AnsweringLatencyMs`, `LastChosenStore` and `LastChoiceReason`.
+
+**Key prefix.** sccache keys are content hashes (compiler, flags, environment, paths), so two hosts that share a
+`keyPrefix` can never receive a wrong artifact from each other; they simply hit each other's entries when their
+keys match. A prefix per host makes every entry invisible to every other host, which rules out cross-host hits
+even after the hosts' flags converge (see "Keys that match across hosts"). Use one shared prefix per store
+unless the store's ACL needs distinct ones, and expect a host that changes its prefix to start cold against the
+store.
+
+**Not covered: S3.** sccache takes S3 credentials only from the environment or an AWS profile
+(`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`) and its S3 settings only from `SCCACHE_S3_*`, `SCCACHE_BUCKET`
+and `SCCACHE_ENDPOINT` variables. That conflicts with two rules here: the password never enters the process
+environment, and any such variable turns the remote level off. A Garage or MinIO store therefore needs its own
+design (a generated per-server environment, or a credentials file) and is a follow-up.
 
 ## Keys that match across hosts
 
@@ -230,18 +292,31 @@ paste the saved sections back into `config.toml` and run with `-KeepLegacyDevPro
 Copy [`Config/sccache-remote.example.json`](../Config/sccache-remote.example.json) to
 `~/.config/cargotools/sccache-remote.json` (or point `CARGOTOOLS_SCCACHE_REMOTE_CONFIG` at another path) and
 replace the documentation values. Real host names and the password stay in local files, never in this
-repository.
+repository. Use `~/` in `passwordFile` so the same file works on every host.
+
+Top level:
 
 | Field | Meaning |
 |---|---|
+| `stores` | the stores, see below. Absent: the file describes one store with the per-store fields at top level |
+| `ioTimeoutSecs` | per-request timeout handed to sccache (default 1); a store can override it |
+| `preflightTimeoutMs` | TCP probe timeout (default 400) |
+| `verbatimEnvDeps` | see "Keys that match across hosts" |
+| `enabled` | `false` turns the level off without deleting the file |
+
+Per store:
+
+| Field | Meaning |
+|---|---|
+| `name` | label shown in the build line, the probe file and the status (default `default`, or `storeN`) |
+| `backend` | `redis` (the only one implemented) |
+| `priority` | lower is preferred (default 100); see "Fleet stores" |
 | `endpoints` | `host:port` list, most preferred first (LAN name before tailnet name) |
 | `username` | `sccache-rw` for trusted hosts, `sccache-ro` for read-only clients |
 | `passwordFile` | file holding only the password; make it readable by its owner only |
 | `readOnly` | `true` for read-only clients; the store also refuses their writes |
-| `ioTimeoutSecs` | per-request timeout handed to sccache (default 1) |
-| `preflightTimeoutMs` | TCP probe timeout (default 400) |
-| `verbatimEnvDeps` | see "Keys that match across hosts" |
-| `enabled` | `false` turns the level off without deleting the file |
+| `keyPrefix` | key prefix inside the store (default `sccache`) |
+| `enabled` | `false` skips this store |
 
 Public and fork-PR CI runners get no config and no credential.
 

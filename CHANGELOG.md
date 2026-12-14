@@ -1,6 +1,17 @@
 # Changelog
 
 ## Unreleased
+- **Feature: the remote sccache level can name several stores and picks one by priority and measured latency.**
+  The host config takes a `stores` array (name, priority, endpoints, credentials, key prefix per store), so one
+  file can be copied to every host. The original single-store shape is read unchanged, as a store named
+  `default`. A build uses the lowest-numbered priority that answers; among equal priorities the store in use
+  stays, otherwise the fastest to connect wins. A store this host has no credential for is skipped and listed,
+  not fatal. When the server will not start with the chosen store it moves to the next store that answered and
+  holds the failed one back for 5 minutes, then to the local disk only. Each wrapped build prints one line
+  naming the store (or that none answered), the probe file records the choice and the probe results, and
+  `Get-SccacheRemoteStatus` reports them. `Tests/SccacheRemote.Stores.Tests.ps1`: 27 new tests with loopback
+  fakes (one slow through the connect seam, one down, one fast); the priority and latency tests fail when their
+  rule is removed. S3 is not supported (see "Fleet stores" in `docs/remote-sccache.md`).
 - **Perf: `Initialize-RustDefaults -Scope Cargo` removes the legacy dev-profile dependency overrides.**
   `[profile.dev.package."*"] opt-level = 2, debug = false` and `opt-level = 3` for syn, quote and proc-macro2
   are removed only when a section holds exactly those values and types, matched case-sensitively, so a custom

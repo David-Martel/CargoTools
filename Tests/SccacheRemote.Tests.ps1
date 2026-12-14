@@ -102,17 +102,22 @@ Describe 'Get-SccacheRemoteConfig' {
     }
     It 'ships an example that parses and holds only documentation values' {
         # Fleet rule: real addresses and host names stay in local config; examples use RFC 5737 / .invalid.
+        # The example is in the fleet shape (a stores array); Tests/SccacheRemote.Stores.Tests.ps1 covers the
+        # shape in detail, and the original single-store shape is covered there as well.
         $examplePath = Join-Path (Split-Path -Parent $PSScriptRoot) 'Config/sccache-remote.example.json'
         $example = Get-Content -LiteralPath $examplePath -Raw | ConvertFrom-Json
-        foreach ($ep in $example.endpoints) {
+        $allEndpoints = @($example.stores | ForEach-Object { $_.endpoints })
+        $allEndpoints.Count | Should -BeGreaterThan 0
+        foreach ($ep in $allEndpoints) {
             $hostPart = ($ep -split ':')[0]
             ($hostPart -like '*.invalid' -or $hostPart -match '^(192\.0\.2|198\.51\.100|203\.0\.113)\.\d+$') | Should -BeTrue -Because "$ep must be a documentation value"
         }
-        $copy = $example | ConvertTo-Json | ConvertFrom-Json
-        $copy.passwordFile = Join-Path $TestDrive 'example.secret'
-        Set-Content -LiteralPath $copy.passwordFile -Value 'x'
-        $copy | ConvertTo-Json | Set-Content -LiteralPath $env:CARGOTOOLS_SCCACHE_REMOTE_CONFIG
-        (& $script:M { Get-SccacheRemoteConfig }).Endpoints.Count | Should -Be $example.endpoints.Count
+        $copy = $example | ConvertTo-Json -Depth 6 | ConvertFrom-Json
+        $secret = Join-Path $TestDrive 'example.secret'
+        Set-Content -LiteralPath $secret -Value 'x'
+        foreach ($st in $copy.stores) { $st.passwordFile = $secret }
+        $copy | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $env:CARGOTOOLS_SCCACHE_REMOTE_CONFIG
+        (& $script:M { Get-SccacheRemoteConfig }).Endpoints.Count | Should -Be $allEndpoints.Count
     }
 }
 

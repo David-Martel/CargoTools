@@ -546,6 +546,15 @@ PowerShell resolves '-p' as an ambiguous prefix of common parameters (-PipelineV
         } else {
             Write-CargoStatus -Phase 'Environment' -Message 'sccache server started' -Type 'Success' -MinVerbosity 2
         }
+        # Which fleet store the cache uses (or that none answered): a silent fall-back to the local disk is a
+        # slower build nobody sees. Informational only, never able to fail the build.
+        try {
+            $remoteText = Get-SccacheRemoteChoiceText
+            if ($remoteText) {
+                $remoteType = if ($remoteText -like '*no store answered*') { 'Warning' } else { 'Info' }
+                Write-CargoStatus -Phase 'Cache' -Message $remoteText -Type $remoteType -MinVerbosity 1
+            }
+        } catch { Write-Verbose "[sccache-remote] could not describe the store choice: $($_.Exception.Message)" }
 
         $shouldQueue = -not $rawMode -and (Test-CargoCommandNeedsQueue $primaryCmd -or $preflight.Enabled -or $fix)
         if ($shouldQueue) {

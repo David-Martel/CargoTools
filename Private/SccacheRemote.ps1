@@ -34,6 +34,12 @@ $script:SccacheRemoteProbeTtlSeconds = 20
 $script:SccacheRemoteMissesToDrop = 2
 # Name lookup used by the probe; returns a Task[IPAddress[]]. Tests replace it to simulate a stalled resolver.
 $script:SccacheRemoteDnsLookup = { param([string]$HostName) [System.Net.Dns]::GetHostAddressesAsync($HostName) }
+# TCP connect used by the probe; returns a Task. Tests replace it to give a loopback listener a measurable delay,
+# which a real loopback connect never has.
+$script:SccacheRemoteConnect = { param([System.Net.Sockets.TcpClient]$Client, [System.Net.IPAddress]$Address, [int]$Port) $Client.ConnectAsync($Address, $Port) }
+# A store that rejected the server's start but then gave way to another store is not tried again for this long,
+# so the shared server is not restarted on every build.
+$script:SccacheRemoteSuspectSeconds = 300
 
 function Get-SccacheRemoteConfigPath {
     if ($env:CARGOTOOLS_SCCACHE_REMOTE_CONFIG) { return $env:CARGOTOOLS_SCCACHE_REMOTE_CONFIG }
@@ -78,10 +84,34 @@ function Get-SccacheRemoteField {
     return $Default
 }
 
+function ConvertTo-SccacheRemoteEndpoint {
+    # "host:port" strings -> endpoint objects tagged with their store. Returns $null for a malformed entry.
+    param($Raw, [string]$StoreName, [int]$Priority, [string]$Path)
+    $parsed = [System.Collections.Generic.List[object]]::new()
+    foreach ($e in @($Raw)) {
+        if (-not $e) { continue }
+        if ([string]$e -notmatch '^(?<host>\[[^\]]+\]|[^:\[\]]+):(?<port>\d{1,5})$' -or [int]$Matches['port'] -notin 1..65535) {
+            Write-Warning "[sccache-remote] Endpoint '$e' of store '$StoreName' in $Path must be host:port; that store is skipped."
+            return $null
+        }
+        $parsed.Add([pscustomobject]@{ Host = $Matches['host'].Trim('[', ']'); Port = [int]$Matches['port']; Store = $StoreName; Priority = $Priority })
+    }
+    # The leading comma keeps a one-element (or empty) array an array on its way out of the function.
+    return ,$parsed.ToArray()
+}
+
 function Get-SccacheRemoteConfig {
     <#
     .SYNOPSIS
     Reads and validates the host's remote-cache config. Returns $null when none is configured or it is off.
+    .DESCRIPTION
+    Two shapes. The original one describes a single store with top-level endpoints, username, passwordFile and
+    keyPrefix; it is read as a store named "default". The fleet shape adds a "stores" array, each entry with its
+    own name, priority, endpoints, credentials and key prefix, so one file can be copied unchanged to every host.
+    A store this host cannot use (no password file here, a backend this module does not implement, a malformed
+    endpoint) is skipped and listed in .Skipped; it never turns the other stores off. The level is off only when
+    no store is usable. The top-level Endpoints, Username, PasswordFile, ReadOnly, KeyPrefix and IoTimeoutSecs
+    are the first store's values, kept for callers of the original shape; Endpoints holds every store's.
     #>
     [CmdletBinding()]
     param([string]$Path = (Get-SccacheRemoteConfigPath))
@@ -96,56 +126,97 @@ function Get-SccacheRemoteConfig {
     if ($null -eq $raw) { return $null }
     if (-not [bool](Get-SccacheRemoteField $raw 'enabled' $true)) { return $null }
 
-    $backend = [string](Get-SccacheRemoteField $raw 'backend' 'redis')
-    if ($backend -ne 'redis') {
-        Write-Warning "[sccache-remote] Unsupported backend '$backend' in $Path; only 'redis' is implemented."
-        return $null
-    }
-    $parsed = [System.Collections.Generic.List[object]]::new()
-    foreach ($e in @(Get-SccacheRemoteField $raw 'endpoints' @())) {
-        if (-not $e) { continue }
-        if ([string]$e -notmatch '^(?<host>\[[^\]]+\]|[^:\[\]]+):(?<port>\d{1,5})$' -or [int]$Matches['port'] -notin 1..65535) {
-            Write-Warning "[sccache-remote] Endpoint '$e' in $Path must be host:port; remote level disabled."
-            return $null
-        }
-        $parsed.Add([pscustomobject]@{ Host = $Matches['host'].Trim('[', ']'); Port = [int]$Matches['port'] })
-    }
-    if ($parsed.Count -eq 0) {
-        Write-Warning "[sccache-remote] $Path lists no endpoints; remote level disabled."
-        return $null
-    }
-    $passwordFile = Resolve-SccacheRemoteUserPath ([string](Get-SccacheRemoteField $raw 'passwordFile' ''))
-    if (-not $passwordFile -or -not (Test-Path -LiteralPath $passwordFile -PathType Leaf)) {
-        Write-Warning "[sccache-remote] Password file named in $Path not found; remote level disabled."
-        return $null
-    }
     try {
-        $passwordText = "$(Get-Content -LiteralPath $passwordFile -Raw -ErrorAction Stop)"
-    } catch {
-        Write-Warning "[sccache-remote] Password file named in $Path cannot be read; remote level disabled."
-        return $null
-    }
-    if (-not $passwordText.Trim()) {
-        Write-Warning "[sccache-remote] Password file named in $Path is empty; remote level disabled."
-        return $null
-    }
-    $passwordText = $null
-    try {
-        $ioTimeout = [int](Get-SccacheRemoteField $raw 'ioTimeoutSecs' 1)
+        $defaultIo = [int](Get-SccacheRemoteField $raw 'ioTimeoutSecs' 1)
         $preflight = [int](Get-SccacheRemoteField $raw 'preflightTimeoutMs' 400)
     } catch {
         Write-Warning "[sccache-remote] ioTimeoutSecs and preflightTimeoutMs in $Path must be whole numbers; remote level disabled."
         return $null
     }
+
+    $storeRaws = @(Get-SccacheRemoteField $raw 'stores' @())
+    $legacy = ($storeRaws.Count -eq 0)
+    if ($legacy) { $storeRaws = @($raw) }
+
+    $stores = [System.Collections.Generic.List[object]]::new()
+    $skipped = [System.Collections.Generic.List[object]]::new()
+    $seen = @{}
+    $order = 0
+    foreach ($sr in $storeRaws) {
+        $order++
+        $name = [string](Get-SccacheRemoteField $sr 'name' $(if ($legacy) { 'default' } else { "store$order" }))
+        if ($seen.ContainsKey($name)) {
+            Write-Warning "[sccache-remote] Store name '$name' appears twice in $Path; the second entry is skipped."
+            $skipped.Add([pscustomobject]@{ Store = $name; Reason = 'duplicate name' }); continue
+        }
+        $seen[$name] = $true
+        if (-not [bool](Get-SccacheRemoteField $sr 'enabled' $true)) {
+            $skipped.Add([pscustomobject]@{ Store = $name; Reason = 'disabled in the config' }); continue
+        }
+        $backend = [string](Get-SccacheRemoteField $sr 'backend' 'redis')
+        if ($backend -ne 'redis') {
+            Write-Warning "[sccache-remote] Unsupported backend '$backend' for store '$name' in $Path; only 'redis' is implemented."
+            $skipped.Add([pscustomobject]@{ Store = $name; Reason = "backend '$backend' is not implemented" }); continue
+        }
+        try { $priority = [int](Get-SccacheRemoteField $sr 'priority' 100) } catch {
+            Write-Warning "[sccache-remote] priority of store '$name' in $Path must be a whole number; remote level disabled."
+            return $null
+        }
+        $endpoints = ConvertTo-SccacheRemoteEndpoint -Raw (Get-SccacheRemoteField $sr 'endpoints' @()) -StoreName $name -Priority $priority -Path $Path
+        if ($null -eq $endpoints) { $skipped.Add([pscustomobject]@{ Store = $name; Reason = 'malformed endpoint' }); continue }
+        if (@($endpoints).Count -eq 0) {
+            Write-Warning "[sccache-remote] Store '$name' in $Path lists no endpoints; that store is skipped."
+            $skipped.Add([pscustomobject]@{ Store = $name; Reason = 'no endpoints' }); continue
+        }
+        $passwordFile = Resolve-SccacheRemoteUserPath ([string](Get-SccacheRemoteField $sr 'passwordFile' ''))
+        if (-not $passwordFile -or -not (Test-Path -LiteralPath $passwordFile -PathType Leaf)) {
+            Write-Verbose "[sccache-remote] Password file of store '$name' not found on this host; store skipped."
+            $skipped.Add([pscustomobject]@{ Store = $name; Reason = 'password file not found on this host' }); continue
+        }
+        try {
+            $passwordText = "$(Get-Content -LiteralPath $passwordFile -Raw -ErrorAction Stop)"
+        } catch {
+            $skipped.Add([pscustomobject]@{ Store = $name; Reason = 'password file cannot be read' }); continue
+        }
+        if (-not $passwordText.Trim()) {
+            $skipped.Add([pscustomobject]@{ Store = $name; Reason = 'password file is empty' }); continue
+        }
+        $passwordText = $null
+        try { $io = [int](Get-SccacheRemoteField $sr 'ioTimeoutSecs' $defaultIo) } catch {
+            Write-Warning "[sccache-remote] ioTimeoutSecs of store '$name' in $Path must be a whole number; remote level disabled."
+            return $null
+        }
+        $stores.Add([pscustomobject]@{
+            Name          = $name
+            Backend       = $backend
+            Priority      = $priority
+            Order         = $order
+            Endpoints     = $endpoints
+            Username      = [string](Get-SccacheRemoteField $sr 'username' '')
+            PasswordFile  = $passwordFile
+            ReadOnly      = [bool](Get-SccacheRemoteField $sr 'readOnly' $false)
+            KeyPrefix     = [string](Get-SccacheRemoteField $sr 'keyPrefix' 'sccache')
+            IoTimeoutSecs = [Math]::Max(1, $io)
+        })
+    }
+    if ($stores.Count -eq 0) {
+        # The common reason on a fresh host is a missing password file; say which stores and why, never a path value.
+        $why = ($skipped | ForEach-Object { "$($_.Store): $($_.Reason)" }) -join '; '
+        Write-Warning "[sccache-remote] $Path has no usable store on this host ($why); remote level disabled."
+        return $null
+    }
+    $first = $stores[0]
     [pscustomobject]@{
         Path               = $Path
-        Backend            = $backend
-        Endpoints          = $parsed.ToArray()
-        Username           = [string](Get-SccacheRemoteField $raw 'username' '')
-        PasswordFile       = $passwordFile
-        ReadOnly           = [bool](Get-SccacheRemoteField $raw 'readOnly' $false)
-        KeyPrefix          = [string](Get-SccacheRemoteField $raw 'keyPrefix' 'sccache')
-        IoTimeoutSecs      = [Math]::Max(1, $ioTimeout)
+        Backend            = $first.Backend
+        Stores             = $stores.ToArray()
+        Skipped            = $skipped.ToArray()
+        Endpoints          = @($stores | ForEach-Object { $_.Endpoints })
+        Username           = $first.Username
+        PasswordFile       = $first.PasswordFile
+        ReadOnly           = $first.ReadOnly
+        KeyPrefix          = $first.KeyPrefix
+        IoTimeoutSecs      = $first.IoTimeoutSecs
         PreflightTimeoutMs = [Math]::Min(60000, [Math]::Max(50, $preflight))
         VerbatimEnvDeps    = [string](Get-SccacheRemoteField $raw 'verbatimEnvDeps' 'CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH')
     }
@@ -154,13 +225,22 @@ function Get-SccacheRemoteConfig {
 function Test-SccacheRemoteEndpoint {
     <#
     .SYNOPSIS
-    Returns the preferred address of the given endpoints that accepts a TCP connection within the timeout.
+    Returns the best store endpoint that accepts a TCP connection within the timeout, with the measured latency.
     .DESCRIPTION
-    All candidate addresses are probed at once, so the total wait is at most one timeout. Preference is
-    -PreferAddress first (the address already in use, so a working server is not restarted because DNS
-    reordered), then configuration order, then DNS order, so a LAN address wins over a tailnet one when both
-    answer. The result is returned as soon as a probe succeeds and every more-preferred probe has finished.
-    Returns $null when nothing answers.
+    All candidate addresses are probed at once, so the total wait is at most one timeout. The choice is made in
+    this order:
+      1. Priority. An endpoint's Priority (its store's, lower is preferred; absent counts as equal) is the first
+         key: a less preferred store is considered only when every more preferred one has finished without
+         answering.
+      2. The address in use. Within a priority, -PreferAddress (the address already in use, so a working server
+         is not restarted because another store is a few milliseconds faster) wins whenever it answers.
+      3. Measured latency. Without an answering address in use, the store whose first answering endpoint
+         connected fastest wins. A store's own endpoints stay in configuration order (LAN name before tailnet
+         name): its first endpoint that answers represents it.
+    A probe that never finishes does not delay a decision that no more preferred probe can still change. Returns
+    $null when nothing answers. The result is the endpoint (Address, Port, Host, and Store, Priority when the
+    caller supplied them) plus LatencyMs, the connect time to within the wake-up granularity, and Probed, one
+    record per probed address with Ok = $true, $false, or $null for a probe still pending at the decision.
     #>
     [CmdletBinding()]
     param(
@@ -188,6 +268,7 @@ function Test-SccacheRemoteEndpoint {
     }
     $connectDeadlineMs = [Math]::Max($TimeoutMs, [int]$clock.ElapsedMilliseconds + [int]($TimeoutMs / 2))
     $candidates = [System.Collections.Generic.List[object]]::new()
+    $seq = 0
     foreach ($l in $lookups) {
         $ep = $l.Endpoint
         $addresses = $l.Addresses
@@ -198,56 +279,113 @@ function Test-SccacheRemoteEndpoint {
         }
         foreach ($a in $addresses) {
             if ($a.AddressFamily -in [System.Net.Sockets.AddressFamily]::InterNetwork, [System.Net.Sockets.AddressFamily]::InterNetworkV6) {
-                $candidates.Add([pscustomobject]@{ Address = $a; Port = [int]$ep.Port; Host = $ep.Host })
+                $seq++
+                $candidates.Add([pscustomobject]@{
+                    Address  = $a; Port = [int]$ep.Port; Host = $ep.Host
+                    Store    = [string](Get-SccacheRemoteField $ep 'Store' '')
+                    Priority = [int](Get-SccacheRemoteField $ep 'Priority' 0)
+                    Seq      = $seq
+                })
             }
-        }
-    }
-    if ($PreferAddress) {
-        $preferred = @($candidates | Where-Object { "$($_.Address)" -eq $PreferAddress })
-        if ($preferred) {
-            $rest = @($candidates | Where-Object { "$($_.Address)" -ne $PreferAddress })
-            $candidates = [System.Collections.Generic.List[object]]::new()
-            foreach ($c in @($preferred + $rest)) { $candidates.Add($c) }
         }
     }
     if ($candidates.Count -eq 0) { return $null }
 
+    # Probe order: priority, then configuration order. Stores of one priority are then raced on latency.
+    $ordered = @($candidates | Sort-Object -Property Priority, Seq)
     $probes = [System.Collections.Generic.List[object]]::new()
     $winner = $null
     try {
-        foreach ($c in $candidates) {
+        foreach ($c in $ordered) {
             # A candidate whose socket cannot be made (an IPv6 address on an IPv4-only host) is skipped, not fatal.
             $client = $null
             try {
                 $client = New-Object System.Net.Sockets.TcpClient ($c.Address.AddressFamily)
-                $probes.Add([pscustomobject]@{ Candidate = $c; Client = $client; Task = $client.ConnectAsync($c.Address, $c.Port) })
+                $probes.Add([pscustomobject]@{ Candidate = $c; Client = $client; Task = (& $script:SccacheRemoteConnect $client $c.Address $c.Port); Done = $false; Ok = $false; LatencyMs = $null })
             } catch {
                 if ($client) { $client.Dispose() }
                 Write-Verbose "[sccache-remote] cannot probe $($c.Address): $($_.Exception.Message)"
             }
         }
-        while ($probes.Count -gt 0) {
-            # Settled once some probe succeeded and every probe ahead of it in preference order has finished;
-            # a slow or black-holed later address need not be waited for.
-            $settled = $false
-            foreach ($p in $probes) {
-                if (-not $p.Task.IsCompleted) { break }
-                if ($p.Task.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion -and $p.Client.Connected) {
-                    $winner = $p.Candidate; $settled = $true; break
+        # Stores in probe order, each with its probes in configuration order. Endpoints with no store name (a
+        # caller that passes plain endpoints) form one store, which keeps the original configuration-order rule.
+        $groups = [System.Collections.Generic.List[object]]::new()
+        $byKey = @{}
+        foreach ($p in $probes) {
+            $key = "$($p.Candidate.Priority)|$($p.Candidate.Store)"
+            if (-not $byKey.ContainsKey($key)) {
+                $g = [pscustomobject]@{ Priority = $p.Candidate.Priority; Probes = [System.Collections.Generic.List[object]]::new(); First = $groups.Count }
+                $byKey[$key] = $g; $groups.Add($g)
+            }
+            $byKey[$key].Probes.Add($p)
+        }
+        if ($PreferAddress) {
+            # Within a store the address in use is tried first, so a working server is not restarted because DNS
+            # or configuration order would put another address of the same store ahead of it.
+            foreach ($g in $groups) {
+                $first = @($g.Probes | Where-Object { "$($_.Candidate.Address)" -eq $PreferAddress })
+                if ($first.Count -gt 0) {
+                    $rest = @($g.Probes | Where-Object { "$($_.Candidate.Address)" -ne $PreferAddress })
+                    $g.Probes = [System.Collections.Generic.List[object]]::new()
+                    foreach ($p in @($first + $rest)) { $g.Probes.Add($p) }
                 }
             }
-            if ($settled) { break }
-            $pending = [System.Threading.Tasks.Task[]]@($probes | Where-Object { -not $_.Task.IsCompleted } | ForEach-Object { $_.Task })
+        }
+        $resolve = {
+            # A store is settled by its first answering endpoint in configuration order, once every earlier
+            # endpoint has finished; it has failed when all of its endpoints finished without answering.
+            param($Group)
+            foreach ($p in $Group.Probes) {
+                if (-not $p.Done) { return [pscustomobject]@{ State = 'pending'; Probe = $null } }
+                if ($p.Ok) { return [pscustomobject]@{ State = 'ok'; Probe = $p } }
+            }
+            return [pscustomobject]@{ State = 'failed'; Probe = $null }
+        }
+        while ($probes.Count -gt 0) {
+            foreach ($p in $probes) {
+                if (-not $p.Done -and $p.Task.IsCompleted) {
+                    $p.Done = $true
+                    $p.LatencyMs = [int]$clock.ElapsedMilliseconds
+                    $p.Ok = ($p.Task.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion -and $p.Client.Connected)
+                }
+            }
+            $decided = $false
+            foreach ($prio in @($groups | ForEach-Object { $_.Priority } | Sort-Object -Unique)) {
+                $tier = @($groups | Where-Object { $_.Priority -eq $prio })
+                $verdicts = @($tier | ForEach-Object { [pscustomobject]@{ Group = $_; V = (& $resolve $_) } })
+                $inUse = @($verdicts | Where-Object { $PreferAddress -and @($_.Group.Probes | Where-Object { "$($_.Candidate.Address)" -eq $PreferAddress }).Count -gt 0 })
+                if ($inUse.Count -gt 0 -and $inUse[0].V.State -eq 'ok') { $winner = $inUse[0].V.Probe; $decided = $true; break }
+                if ($inUse.Count -gt 0 -and $inUse[0].V.State -eq 'pending') { break }
+                $answering = @($verdicts | Where-Object { $_.V.State -eq 'ok' } | Sort-Object { $_.V.Probe.LatencyMs }, { $_.Group.First })
+                if ($answering.Count -gt 0) { $winner = $answering[0].V.Probe; $decided = $true; break }
+                if (@($verdicts | Where-Object { $_.V.State -eq 'pending' }).Count -gt 0) { break }
+            }
+            if ($decided) { break }
+            $pending = [System.Threading.Tasks.Task[]]@($probes | Where-Object { -not $_.Done } | ForEach-Object { $_.Task })
             $remaining = $connectDeadlineMs - [int]$clock.ElapsedMilliseconds
             if ($pending.Count -eq 0 -or $remaining -le 0) { break }
             $null = [System.Threading.Tasks.Task]::WaitAny($pending, $remaining)
         }
         if (-not $winner) {
-            # Timed out with more-preferred probes still pending: take the best address that did answer.
-            foreach ($p in $probes) {
-                if ($p.Task.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion -and $p.Client.Connected) { $winner = $p.Candidate; break }
-            }
+            # Timed out with more preferred probes still pending: take the best address that did answer.
+            foreach ($p in $probes) { if (-not $p.Done -and $p.Task.IsCompleted) { $p.Done = $true; $p.LatencyMs = [int]$clock.ElapsedMilliseconds; $p.Ok = ($p.Task.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion -and $p.Client.Connected) } }
+            $winner = @($probes | Where-Object { $_.Done -and $_.Ok } | Sort-Object { $_.Candidate.Priority }, { $_.LatencyMs }, { $_.Candidate.Seq }) | Select-Object -First 1
         }
+        if (-not $winner) { return $null }
+        $probed = @($probes | ForEach-Object {
+            [pscustomobject]@{
+                Store     = $_.Candidate.Store
+                Address   = "$($_.Candidate.Address)"
+                Port      = $_.Candidate.Port
+                Priority  = $_.Candidate.Priority
+                Ok        = if ($_.Done) { [bool]$_.Ok } else { $null }
+                LatencyMs = if ($_.Done -and $_.Ok) { $_.LatencyMs } else { $null }
+            }
+        })
+        $result = $winner.Candidate | Select-Object -Property Address, Port, Host, Store, Priority
+        Add-Member -InputObject $result -NotePropertyName LatencyMs -NotePropertyValue $winner.LatencyMs
+        Add-Member -InputObject $result -NotePropertyName Probed -NotePropertyValue $probed
+        return $result
     } finally {
         foreach ($p in $probes) {
             $p.Client.Dispose()
@@ -255,7 +393,39 @@ function Test-SccacheRemoteEndpoint {
             if ($p.Task.IsFaulted) { $null = $p.Task.Exception }
         }
     }
-    return $winner
+}
+
+function Get-SccacheRemoteConfigKey {
+    # Identity of the configured stores: a cached verdict is reused only for the same stores and endpoints.
+    param([Parameter(Mandatory)]$Config)
+    $stores = @(Get-SccacheRemoteField $Config 'Stores' @())
+    if ($stores.Count -eq 0) { return ($Config.Endpoints | ForEach-Object { "$($_.Host):$($_.Port)" }) -join ',' }
+    return (($stores | ForEach-Object { "$($_.Name)@$($_.Priority)=" + (($_.Endpoints | ForEach-Object { "$($_.Host):$($_.Port)" }) -join ',') }) -join ';')
+}
+
+function ConvertTo-SccacheRemoteEndpointObject {
+    param([string]$Address, [int]$Port, [string]$Store, [int]$Priority = 0, $LatencyMs = $null)
+    $ip = $null
+    if (-not $Address -or -not $Port -or -not [System.Net.IPAddress]::TryParse($Address, [ref]$ip)) { return $null }
+    [pscustomobject]@{ Address = $ip; Port = $Port; Host = $Address; Store = $Store; Priority = $Priority; LatencyMs = $LatencyMs }
+}
+
+function Get-SccacheRemoteAlternate {
+    <#
+    .SYNOPSIS
+    The other stores that answered the last probe, best first, one endpoint each. Start-SccacheServer falls over
+    to these, in order, when the chosen store accepts TCP but the server will not start with it.
+    #>
+    param($Probed, [string]$ChosenStore, [string]$SuspectStore)
+    $seen = @{ $ChosenStore = $true }
+    if ($SuspectStore) { $seen[$SuspectStore] = $true }
+    $alts = foreach ($p in @($Probed)) {
+        $st = [string](Get-SccacheRemoteField $p 'Store' '')
+        if (-not $st -or $seen.ContainsKey($st) -or -not [bool](Get-SccacheRemoteField $p 'Ok' $false)) { continue }
+        $seen[$st] = $true
+        ConvertTo-SccacheRemoteEndpointObject -Address ([string]$p.Address) -Port ([int]$p.Port) -Store $st -Priority ([int](Get-SccacheRemoteField $p 'Priority' 0)) -LatencyMs (Get-SccacheRemoteField $p 'LatencyMs' $null)
+    }
+    return @($alts | Where-Object { $_ })
 }
 
 function Resolve-SccacheRemoteEndpoint {
@@ -263,53 +433,119 @@ function Resolve-SccacheRemoteEndpoint {
     .SYNOPSIS
     The store endpoint this build should use, or $null for local only, with probe caching and hysteresis.
     .DESCRIPTION
-    Reuses a verdict younger than the probe TTL. Otherwise probes, preferring the address in use. A store that
-    answered last time but misses now keeps its endpoint until the miss count reaches the drop threshold: one
-    lost probe on a busy network should not restart a working server twice.
+    Reuses a verdict younger than the probe TTL. Otherwise probes (Test-SccacheRemoteEndpoint: priority, then
+    the address in use, then measured latency). The verdict, the store chosen, its latency and every probed
+    address are written to the probe file, so a build can say which store it used and why.
+
+    A store that answered last time but misses now keeps its endpoint until the miss count reaches the drop
+    threshold, unless a more preferred store answers: one lost probe on a busy network should not restart a
+    working server twice, and a store that returns to a better priority is taken back at once. A store that
+    answered TCP but rejected the server's start (Save-SccacheRemoteChoice -Suspect) is left out of the probe for
+    SccacheRemoteSuspectSeconds, so the server is not restarted on every build.
+    The endpoint carries .Alternates, the other stores that answered, for failover at server start.
     #>
     param([Parameter(Mandatory)]$Config, [string]$ProbePath = (Get-SccacheRemoteProbePath))
 
     $previous = Read-SccacheRemoteJson -Path $ProbePath
     $prevAddress = [string](Get-SccacheRemoteField $previous 'address' '')
     $prevPort = [int](Get-SccacheRemoteField $previous 'port' 0)
+    $prevStore = [string](Get-SccacheRemoteField $previous 'store' '')
     $prevMisses = [int](Get-SccacheRemoteField $previous 'misses' 0)
     $prevAt = [long](Get-SccacheRemoteField $previous 'at' 0)
-    $prevEndpoint = $null
-    $parsedIp = $null
-    if ($prevAddress -and $prevPort -and [System.Net.IPAddress]::TryParse($prevAddress, [ref]$parsedIp)) {
-        $prevEndpoint = [pscustomobject]@{ Address = $parsedIp; Port = $prevPort; Host = $prevAddress }
-    }
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-    $configKey = ($Config.Endpoints | ForEach-Object { "$($_.Host):$($_.Port)" }) -join ','
+    $configKey = Get-SccacheRemoteConfigKey -Config $Config
     $sameConfig = [string](Get-SccacheRemoteField $previous 'config' '') -eq $configKey
+    $suspect = Get-SccacheRemoteField $previous 'suspect' $null
+    $suspectStore = ''
+    if ($sameConfig -and $suspect -and ($now - [long](Get-SccacheRemoteField $suspect 'at' 0)) -lt ($script:SccacheRemoteSuspectSeconds * 1000)) {
+        $suspectStore = [string](Get-SccacheRemoteField $suspect 'store' '')
+    }
+    $prevPriority = 0
+    foreach ($st in @(Get-SccacheRemoteField $Config 'Stores' @())) { if ($st.Name -eq $prevStore) { $prevPriority = [int]$st.Priority } }
+    $prevEndpoint = ConvertTo-SccacheRemoteEndpointObject -Address $prevAddress -Port $prevPort -Store $prevStore -Priority $prevPriority -LatencyMs (Get-SccacheRemoteField $previous 'latencyMs' $null)
     if ($previous -and $sameConfig -and ($now - $prevAt) -ge 0 -and ($now - $prevAt) -lt ($script:SccacheRemoteProbeTtlSeconds * 1000)) {
         # The cached verdict is the last decision, misses included: an endpoint kept through grace stays.
         $kept = [bool](Get-SccacheRemoteField $previous 'use' $false)
-        return $(if ($kept) { $prevEndpoint } else { $null })
+        if (-not ($kept -and $prevEndpoint)) { return $null }
+        Add-Member -InputObject $prevEndpoint -NotePropertyName Alternates -NotePropertyValue @(Get-SccacheRemoteAlternate -Probed (Get-SccacheRemoteField $previous 'probed' @()) -ChosenStore $prevStore -SuspectStore $suspectStore)
+        return $prevEndpoint
     }
 
-    $found = Test-SccacheRemoteEndpoint -Endpoint $Config.Endpoints -TimeoutMs $Config.PreflightTimeoutMs -PreferAddress $prevAddress
+    $candidates = @($Config.Endpoints | Where-Object { -not $suspectStore -or [string](Get-SccacheRemoteField $_ 'Store' '') -ne $suspectStore })
+    $found = if ($candidates.Count -gt 0) { Test-SccacheRemoteEndpoint -Endpoint $candidates -TimeoutMs $Config.PreflightTimeoutMs -PreferAddress $prevAddress } else { $null }
     $wasUsed = $sameConfig -and [bool](Get-SccacheRemoteField $previous 'use' $false)
+    $probed = @(Get-SccacheRemoteField $found 'Probed' @())
+    $reason = ''
     if ($found) {
-        $use = $found; $misses = 0
+        $foundStore = [string](Get-SccacheRemoteField $found 'Store' '')
+        $prevAnswered = @($probed | Where-Object { [string](Get-SccacheRemoteField $_ 'Store' '') -eq $prevStore -and [bool](Get-SccacheRemoteField $_ 'Ok' $false) }).Count -gt 0
+        if ($wasUsed -and $prevEndpoint -and $prevStore -and $foundStore -ne $prevStore -and -not $prevAnswered `
+                -and [int](Get-SccacheRemoteField $found 'Priority' 0) -ge $prevPriority -and ($prevMisses + 1) -lt $script:SccacheRemoteMissesToDrop) {
+            # The store in use missed once and only an equal or less preferred one answers: keep it one more round.
+            $use = $prevEndpoint; $misses = $prevMisses + 1; $reason = "kept '$prevStore' through one missed probe"
+        } else {
+            $use = $found; $misses = 0
+            $reason = if (-not $prevStore -or $foundStore -eq $prevStore) { 'answered' } elseif ($prevAnswered) { "'$foundStore' is preferred over '$prevStore'" } else { "'$prevStore' did not answer" }
+        }
     } else {
         $misses = $prevMisses + 1
         $use = if ($wasUsed -and $prevEndpoint -and $misses -lt $script:SccacheRemoteMissesToDrop) { $prevEndpoint } else { $null }
+        $reason = if ($use) { "kept '$prevStore' through one missed probe" } else { 'no store answered' }
     }
+    $chosenStore = [string](Get-SccacheRemoteField $use 'Store' '')
     $record = [ordered]@{
-        at      = $now
-        config  = $configKey
-        address = if ($use) { "$($use.Address)" } elseif ($prevEndpoint) { $prevAddress } else { '' }
-        port    = if ($use) { $use.Port } else { $prevPort }
-        use     = [bool]$use
-        misses  = $misses
+        at        = $now
+        config    = $configKey
+        address   = if ($use) { "$($use.Address)" } elseif ($prevEndpoint) { $prevAddress } else { '' }
+        port      = if ($use) { $use.Port } else { $prevPort }
+        store     = if ($use) { $chosenStore } else { $prevStore }
+        latencyMs = if ($use) { Get-SccacheRemoteField $use 'LatencyMs' $null } else { $null }
+        use       = [bool]$use
+        misses    = $misses
+        reason    = $reason
+        probed    = $probed
+        skipped   = @(Get-SccacheRemoteField $Config 'Skipped' @() | ForEach-Object { [ordered]@{ store = $_.Store; reason = $_.Reason } })
     }
+    if ($suspectStore) { $record['suspect'] = $suspect }
     try {
-        $null = Write-SccacheRemoteStateFile -Path $ProbePath -Text ($record | ConvertTo-Json -Compress)
+        $null = Write-SccacheRemoteStateFile -Path $ProbePath -Text ($record | ConvertTo-Json -Compress -Depth 5)
     } catch {
         Write-Verbose "[sccache-remote] could not record the probe verdict: $($_.Exception.Message)"
     }
+    if ($use) {
+        Add-Member -InputObject $use -NotePropertyName Alternates -NotePropertyValue @(Get-SccacheRemoteAlternate -Probed $probed -ChosenStore $chosenStore -SuspectStore $suspectStore) -Force
+    }
     return $use
+}
+
+function Save-SccacheRemoteChoice {
+    <#
+    .SYNOPSIS
+    Records that the server runs on another store than the probe chose, and optionally marks the failed store.
+    .DESCRIPTION
+    Start-SccacheServerWithFallback calls this after it fell over to an alternate store because the server
+    would not start with the chosen one. Without it the next build would read the old verdict, regenerate the
+    config for the failed store and restart the shared server again.
+    #>
+    param([Parameter(Mandatory)]$Endpoint, [string]$SuspectStore, [string]$ProbePath = (Get-SccacheRemoteProbePath))
+    try {
+        $rec = Read-SccacheRemoteJson -Path $ProbePath
+        if (-not $rec) { return }
+        $ordered = [ordered]@{}
+        foreach ($p in $rec.PSObject.Properties) { $ordered[$p.Name] = $p.Value }
+        $ordered['at'] = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        $ordered['address'] = "$($Endpoint.Address)"
+        $ordered['port'] = [int]$Endpoint.Port
+        $ordered['store'] = [string](Get-SccacheRemoteField $Endpoint 'Store' '')
+        $ordered['latencyMs'] = Get-SccacheRemoteField $Endpoint 'LatencyMs' $null
+        $ordered['use'] = $true
+        $ordered['misses'] = 0
+        $ordered['reason'] = if ($SuspectStore) { "server would not start with '$SuspectStore'" } else { 'failover' }
+        if ($SuspectStore) { $ordered['suspect'] = [ordered]@{ store = $SuspectStore; at = $ordered['at'] } }
+        $null = Write-SccacheRemoteStateFile -Path $ProbePath -Text ($ordered | ConvertTo-Json -Compress -Depth 5)
+    } catch {
+        Write-Verbose "[sccache-remote] could not record the failover: $($_.Exception.Message)"
+    }
 }
 
 function Format-SccacheRemoteTomlString {
@@ -341,6 +577,17 @@ function ConvertTo-SccacheSizeBytes {
     return [long]30GB
 }
 
+function Get-SccacheRemoteStoreOf {
+    # The store an endpoint belongs to, from the config; the config itself for an endpoint with no store name
+    # (the original single-store shape, whose top-level fields are the store's).
+    param($Config, $Endpoint)
+    $storeName = [string](Get-SccacheRemoteField $Endpoint 'Store' '')
+    if (-not $storeName) { return $Config }
+    $match = @(Get-SccacheRemoteField $Config 'Stores' @() | Where-Object { $_.Name -eq $storeName })
+    if ($match.Count -eq 0) { throw "store '$storeName' is not in the remote-cache config" }
+    return $match[0]
+}
+
 function Get-SccacheRemoteConfText {
     <#
     .SYNOPSIS
@@ -366,16 +613,19 @@ function Get-SccacheRemoteConfText {
     $lines.Add('dir = ' + (Format-SccacheRemoteTomlString $DiskDir))
     $lines.Add('size = ' + (ConvertTo-SccacheSizeBytes $DiskSize))
     if ($remote) {
+        # The endpoint names its store; credentials, key prefix, mode and timeout are that store's. An endpoint
+        # with no store name (the original single-store shape) uses the config's own top-level values.
+        $store = Get-SccacheRemoteStoreOf -Config $Config -Endpoint $Endpoint
         $hostText = if ($Endpoint.Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) { "[$($Endpoint.Address)]" } else { "$($Endpoint.Address)" }
-        $password = (Get-Content -LiteralPath $Config.PasswordFile -Raw).Trim()
+        $password = (Get-Content -LiteralPath $store.PasswordFile -Raw).Trim()
         $lines.Add('')
         $lines.Add('[cache.redis]')
         $lines.Add('endpoint = ' + (Format-SccacheRemoteTomlString "redis://${hostText}:$($Endpoint.Port)"))
-        if ($Config.Username) { $lines.Add('username = ' + (Format-SccacheRemoteTomlString $Config.Username)) }
+        if ($store.Username) { $lines.Add('username = ' + (Format-SccacheRemoteTomlString $store.Username)) }
         $lines.Add('password = ' + (Format-SccacheRemoteTomlString $password))
-        $lines.Add('key_prefix = ' + (Format-SccacheRemoteTomlString $Config.KeyPrefix))
-        $lines.Add("io_timeout_secs = $($Config.IoTimeoutSecs)")
-        $lines.Add('rw_mode = ' + $(if ($Config.ReadOnly) { '"READ_ONLY"' } else { '"READ_WRITE"' }))
+        $lines.Add('key_prefix = ' + (Format-SccacheRemoteTomlString $store.KeyPrefix))
+        $lines.Add("io_timeout_secs = $($store.IoTimeoutSecs)")
+        $lines.Add('rw_mode = ' + $(if ($store.ReadOnly) { '"READ_ONLY"' } else { '"READ_WRITE"' }))
     }
     return ($lines -join "`n") + "`n"
 }
@@ -496,7 +746,8 @@ function Get-SccacheRemoteTextHash {
 }
 
 function New-SccacheRemoteState {
-    param([bool]$Configured, $DesiredLevels = $null, [string]$ConfPath = $null, [string]$ConfHash = $null, [bool]$ReadOnly = $false, $RollbackPort = $null, [bool]$Skipped = $false)
+    param([bool]$Configured, $DesiredLevels = $null, [string]$ConfPath = $null, [string]$ConfHash = $null, [bool]$ReadOnly = $false, $RollbackPort = $null, [bool]$Skipped = $false,
+        $Endpoint = $null, $Config = $null, [string]$DiskDir = $null, [string]$DiskSize = $null)
     [pscustomobject]@{
         Configured    = $Configured
         Reachable     = ($DesiredLevels -eq 2)
@@ -509,6 +760,14 @@ function New-SccacheRemoteState {
         # This build skipped the remote level (a caller's own SCCACHE_CONF); the host is still configured, so
         # the stamps must stay.
         Skipped       = $Skipped
+        # The store chosen for this build (name, address, port, latency) and what failover needs: the other
+        # stores that answered, the config to render them from, and where the local disk level lives.
+        Endpoint      = $Endpoint
+        Store         = [string](Get-SccacheRemoteField $Endpoint 'Store' '')
+        Alternates    = @(Get-SccacheRemoteField $Endpoint 'Alternates' @())
+        Config        = $Config
+        DiskDir       = $DiskDir
+        DiskSize      = $DiskSize
     }
 }
 
@@ -592,9 +851,37 @@ function Set-SccacheRemoteEnv {
     }
 
     $script:SccacheRemoteState = New-SccacheRemoteState -Configured $true -DesiredLevels $(if ($endpoint) { 2 } else { 1 }) `
-        -ConfPath $confPath -ConfHash (Get-SccacheRemoteTextHash $text) -ReadOnly $config.ReadOnly
+        -ConfPath $confPath -ConfHash (Get-SccacheRemoteTextHash $text) -ReadOnly $(if ($endpoint) { [bool](Get-SccacheRemoteStoreOf -Config $config -Endpoint $endpoint).ReadOnly } else { $config.ReadOnly }) `
+        -Endpoint $endpoint -Config $config -DiskDir $diskDir -DiskSize $diskSize
     if (-not $endpoint) { Write-Verbose '[sccache-remote] the store did not answer; using the local disk cache only' }
     return $script:SccacheRemoteState
+}
+
+function Get-SccacheRemoteChoiceText {
+    <#
+    .SYNOPSIS
+    One line saying which fleet store this build uses (or why none), for the build output.
+    .DESCRIPTION
+    Names only the store label from the host config, its measured connect latency and the other stores that
+    answered or were skipped; never an address, a user name or a path. Returns $null when the remote level is
+    not configured for this build.
+    #>
+    param($State = $script:SccacheRemoteState)
+    if (-not $State -or -not $State.Configured) { return $null }
+    $names = @(Get-SccacheRemoteField $State.Config 'Stores' @() | ForEach-Object { $_.Name })
+    $skipped = @(Get-SccacheRemoteField $State.Config 'Skipped' @() | ForEach-Object { "$($_.Store) ($($_.Reason))" })
+    $tail = if ($skipped.Count -gt 0) { "; skipped on this host: $($skipped -join ', ')" } else { '' }
+    if (-not $State.Endpoint) {
+        $tried = if ($names.Count -gt 0) { " (probed: $($names -join ', '))" } else { '' }
+        return "Remote cache: no store answered$tried; local disk cache only$tail"
+    }
+    $label = if ($State.Store) { $State.Store } else { 'default' }
+    $lat = Get-SccacheRemoteField $State.Endpoint 'LatencyMs' $null
+    $latText = if ($null -ne $lat) { ", $lat ms" } else { '' }
+    $others = @($State.Alternates | ForEach-Object { $_.Store } | Where-Object { $_ })
+    $alt = if ($others.Count -gt 0) { "; also answering: $($others -join ', ')" } else { '' }
+    $mode = if ($State.ReadOnly) { ', read-only' } else { '' }
+    return "Remote cache: store '$label'$latText$mode (2 levels)$alt$tail"
 }
 
 function Get-SccacheCacheLevelCount {
@@ -698,13 +985,23 @@ function Get-SccacheRemoteStatus {
         $stats = Invoke-SccacheControl -Command '--show-stats' -Port $port
         if ($stats.ExitCode -eq 0 -and $stats.PSObject.Properties['Output']) { $running = Get-SccacheCacheLevelCount -StatsText $stats.Output }
     }
-    $reachable = if ($config) { [bool](Test-SccacheRemoteEndpoint -Endpoint $config.Endpoints -TimeoutMs $config.PreflightTimeoutMs) } else { $false }
+    $answer = if ($config) { Test-SccacheRemoteEndpoint -Endpoint $config.Endpoints -TimeoutMs $config.PreflightTimeoutMs -PreferAddress ([string](Get-SccacheRemoteField (Read-SccacheRemoteJson -Path (Get-SccacheRemoteProbePath)) 'address' '')) } else { $null }
+    $reachable = [bool]$answer
     $userConf = if (Test-IsWindows) { [Environment]::GetEnvironmentVariable('SCCACHE_CONF', 'User') } else { $env:SCCACHE_CONF }
+    $record = Read-SccacheRemoteJson -Path (Get-SccacheRemoteProbePath)
     [pscustomobject]@{
         Configured          = [bool]$config
         ConfigPath          = Get-SccacheRemoteConfigPath
-        ReadOnly            = if ($config) { $config.ReadOnly } else { $null }
+        ReadOnly            = if ($config) { if ($answer) { [bool](Get-SccacheRemoteStoreOf -Config $config -Endpoint $answer).ReadOnly } else { $config.ReadOnly } } else { $null }
         StoreReachable      = $reachable
+        # Fleet stores: the ones this host can use, those it skipped and why, the store the last build chose
+        # and the probe results behind that choice (names, latencies and the reason; no addresses or paths).
+        Stores              = if ($config) { @($config.Stores | ForEach-Object { $_.Name }) } else { @() }
+        SkippedStores       = if ($config) { @($config.Skipped | ForEach-Object { "$($_.Store): $($_.Reason)" }) } else { @() }
+        AnsweringStore      = if ($answer) { [string](Get-SccacheRemoteField $answer 'Store' '') } else { $null }
+        AnsweringLatencyMs  = if ($answer) { Get-SccacheRemoteField $answer 'LatencyMs' $null } else { $null }
+        LastChosenStore     = if ($record -and [bool](Get-SccacheRemoteField $record 'use' $false)) { [string](Get-SccacheRemoteField $record 'store' '') } else { $null }
+        LastChoiceReason    = [string](Get-SccacheRemoteField $record 'reason' '')
         ServerPort          = $port
         RunningServerLevels = $running
         ExpectedLevels      = if (-not $config) { 1 } elseif ($reachable) { 2 } else { 1 }

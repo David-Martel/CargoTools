@@ -1469,10 +1469,40 @@ function Start-SccacheServerWithFallback {
         return $true
     }
     if ($RemoteState -and $RemoteState.Configured -and $RemoteState.DesiredLevels -gt 1 -and $RemoteState.ConfPath) {
-        Write-Warning "[sccache-remote] sccache would not start with the store (exit $($started.ExitCode)); starting with the local disk cache only."
-        $null = Write-SccacheRemoteDiskOnlyConf -Path $RemoteState.ConfPath
-        $started = Invoke-SccacheControl -Command '--start-server' -Port $Port
-        $health = Test-SccacheHealth -Port $Port
+        # The store accepted TCP but sccache would not start with it. Try the other stores that answered the
+        # probe, best first, before giving up the remote level. The failed store is marked, so the next builds
+        # do not restart the shared server back onto it.
+        $failedStore = [string]$RemoteState.Store
+        foreach ($alt in @($RemoteState.Alternates)) {
+            if ($health.Healthy) { break }
+            if (-not $alt -or -not $RemoteState.Config) { continue }
+            Write-Warning "[sccache-remote] sccache would not start with store '$failedStore' (exit $($started.ExitCode)); trying store '$($alt.Store)'."
+            try {
+                $altText = Get-SccacheRemoteConfText -DiskDir $RemoteState.DiskDir -DiskSize $RemoteState.DiskSize -Config $RemoteState.Config -Endpoint $alt
+                $null = Write-SccacheRemoteStateFile -Path $RemoteState.ConfPath -Text $altText
+            } catch {
+                Write-Warning "[sccache-remote] could not render store '$($alt.Store)': $($_.Exception.Message)"
+                continue
+            }
+            $started = Invoke-SccacheControl -Command '--start-server' -Port $Port
+            $health = Test-SccacheHealth -Port $Port
+            if ($health.Healthy) {
+                $RemoteState.Endpoint = $alt
+                $RemoteState.Store = [string]$alt.Store
+                $RemoteState.ConfHash = Get-SccacheRemoteTextHash $altText
+                $RemoteState.ReadOnly = [bool](Get-SccacheRemoteStoreOf -Config $RemoteState.Config -Endpoint $alt).ReadOnly
+                Save-SccacheRemoteChoice -Endpoint $alt -SuspectStore $failedStore
+                Save-SccacheRemoteStamp -State $RemoteState -Port $Port
+                return $true
+            }
+            $failedStore = [string]$alt.Store
+        }
+        if (-not $health.Healthy) {
+            Write-Warning "[sccache-remote] sccache would not start with the store (exit $($started.ExitCode)); starting with the local disk cache only."
+            $null = Write-SccacheRemoteDiskOnlyConf -Path $RemoteState.ConfPath
+            $started = Invoke-SccacheControl -Command '--start-server' -Port $Port
+            $health = Test-SccacheHealth -Port $Port
+        }
     }
     if (-not $health.Healthy) { Write-Warning "sccache endpoint $Port failed $Action (exit $($started.ExitCode)): $($health.Error)" }
     return $health.Healthy
