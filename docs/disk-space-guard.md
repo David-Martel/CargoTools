@@ -72,7 +72,7 @@ Without it the only candidate is `%LOCALAPPDATA%\RustCache\cargo-target`.
 
 A candidate is used only when its volume answers, differs from the full target's volume and has at least the warning level
 free, and it must be writable: the folder is created if missing and a probe file is written and deleted, so a read-only disk or
-a folder without write access is skipped and the next candidate is tried. A drive that does not answer is skipped without an
+a folder without write access is skipped and the next candidate is tried. The probe delete is retried briefly (a virus scanner can hold a new file for a moment); a probe that cannot be deleted makes the candidate unusable, and the leftover file is named in the verbose stream. A drive that does not answer is skipped without an
 error (and named in the verbose stream), so a USB disk that is unplugged or asleep costs nothing:
 
 ```powershell

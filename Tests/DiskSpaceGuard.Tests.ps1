@@ -241,6 +241,67 @@ Describe 'Test-CargoToolsDirectoryWritable' {
         (& $script:module { param($p) Test-CargoToolsDirectoryWritable -Path $p } (Join-Path $dir 'cargo-target')) | Should -BeTrue -Because 'the same path is writable once the deny is removed'
     }
 }
+# Why: a probe delete that throws after a successful write (a virus scanner or indexer still holding the new file)
+# used to leave a .cargotools-write-probe-*.tmp behind in the overflow directory with no trace. The delete is now a
+# helper that retries briefly and reports every failure.
+Describe 'Remove-CargoToolsProbeFile' {
+    It 'removes an ordinary file and returns true' {
+        $file = Join-Path $TestDrive 'plain.tmp'
+        [System.IO.File]::WriteAllText($file, 'x')
+        (& $script:module { param($p) Remove-CargoToolsProbeFile -Path $p } $file) | Should -BeTrue
+        Test-Path -LiteralPath $file | Should -BeFalse
+    }
+
+    It 'returns true for a file that is already gone' {
+        (& $script:module { param($p) Remove-CargoToolsProbeFile -Path $p } (Join-Path $TestDrive 'never-existed.tmp')) | Should -BeTrue
+    }
+
+    It 'succeeds on a retry once a transient lock is released, and fails without retries (positive control)' {
+        $file = Join-Path $TestDrive 'held.tmp'
+        [System.IO.File]::WriteAllText($file, 'x')
+        $held = [System.IO.File]::Open($file, 'Open', 'ReadWrite', 'None')
+        $job = $null
+        try {
+            # Positive control: with no retries the held file really blocks the delete, so the retry below is what succeeds.
+            (& $script:module { param($p) Remove-CargoToolsProbeFile -Path $p -Retries 0 } $file) | Should -BeFalse
+            $job = Start-ThreadJob { param($s) Start-Sleep -Milliseconds 300; $s.Dispose() } -ArgumentList $held
+            (& $script:module { param($p) Remove-CargoToolsProbeFile -Path $p -Retries 40 -PauseMilliseconds 100 } $file) | Should -BeTrue
+            Test-Path -LiteralPath $file | Should -BeFalse
+        } finally {
+            if ($job) { $job | Wait-Job -Timeout 10 | Remove-Job -Force }
+            $held.Dispose()
+            if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
+        }
+    }
+
+    It 'returns false without throwing for a file that stays locked, and reports each attempt in the verbose stream' {
+        $file = Join-Path $TestDrive 'stuck.tmp'
+        [System.IO.File]::WriteAllText($file, 'x')
+        $held = [System.IO.File]::Open($file, 'Open', 'ReadWrite', 'None')
+        try {
+            $out = & $script:module { param($p) Remove-CargoToolsProbeFile -Path $p -Retries 2 -PauseMilliseconds 10 -Verbose 4>&1 } $file
+            @($out | Where-Object { $_ -is [bool] })[0] | Should -BeFalse
+            @($out | Where-Object { $_ -is [System.Management.Automation.VerboseRecord] }).Count | Should -Be 3
+        } finally {
+            $held.Dispose()
+            Remove-Item -LiteralPath $file -Force
+        }
+    }
+}
+
+Describe 'Test-CargoToolsDirectoryWritable when the probe cannot be deleted' {
+    It 'is false and names the leftover probe file in the verbose stream' {
+        $dir = Join-Path $TestDrive 'cannot-delete'
+        Mock Remove-CargoToolsProbeFile -ModuleName CargoTools { $false }
+        try {
+            $out = & $script:module { param($p) Test-CargoToolsDirectoryWritable -Path $p -Verbose 4>&1 } $dir
+            @($out | Where-Object { $_ -is [bool] })[0] | Should -BeFalse
+            ($out | Where-Object { $_ -is [System.Management.Automation.VerboseRecord] } | Out-String) | Should -Match 'cargotools-write-probe-.*could not be deleted'
+        } finally {
+            Get-ChildItem -LiteralPath $dir -Force -Filter '.cargotools-write-probe-*' | Remove-Item -Force
+        }
+    }
+}
 Describe 'Get-CargoToolsVolumeInfo' {
     BeforeDiscovery {
         # Root of a fixed local NTFS or ReFS volume other than the one that holds the temp folder, or $null when there is none.
