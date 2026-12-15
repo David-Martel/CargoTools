@@ -1324,6 +1324,9 @@ function Initialize-CargoEnv {
     if (-not $env:RUSTUP_HOME) { $env:RUSTUP_HOME = if ($mc['RustupHome']) { $mc['RustupHome'] } else { Join-Path $CacheRoot 'rustup' } }
 
     Ensure-Directory -Path $env:SCCACHE_DIR
+    # A nearly full target drive fails builds mid-link (os error 112); check it before the directory is created.
+    # Process scope only, never fails the build. See Private/DiskSpaceGuard.ps1 and docs/disk-space-guard.md.
+    if ($env:CARGO_TARGET_DIR) { $null = Invoke-CargoToolsDiskGuard -CacheRoot $CacheRoot -ManagedTargetDir $mc['CargoTargetDir'] }
     if ($env:CARGO_TARGET_DIR) { Ensure-Directory -Path $env:CARGO_TARGET_DIR }
     Ensure-Directory -Path $env:CARGO_HOME
     Ensure-Directory -Path $env:RUSTUP_HOME
