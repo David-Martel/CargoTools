@@ -34,16 +34,33 @@ $script:SccacheRemoteProbeTtlSeconds = 20
 $script:SccacheRemoteMissesToDrop = 2
 # Name lookup used by the probe; returns a Task[IPAddress[]]. Tests replace it to simulate a stalled resolver.
 $script:SccacheRemoteDnsLookup = { param([string]$HostName) [System.Net.Dns]::GetHostAddressesAsync($HostName) }
+# The signed-in user's profile folder as the operating system records it. On Windows this is the known folder, which
+# HOME and USERPROFILE do not move; on Linux and macOS .NET returns $HOME. Tests replace it.
+$script:SccacheRemoteProfileDirLookup = { [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile) }
+
+function Get-SccacheRemoteProfileDir {
+    <#
+    .SYNOPSIS
+    Base folder for the host config and for "~" in it: the OS profile folder, else $HOME.
+    .DESCRIPTION
+    Not $HOME: agent sessions redirect HOME and USERPROFILE to a private folder while LOCALAPPDATA, where the
+    generated config and stamps live, stays shared. A build that resolved the host config under the redirected
+    home saw none and rolled the shared config back to disk-only (gen9, 2026-12-15; docs/remote-sccache.md).
+    #>
+    $dir = & $script:SccacheRemoteProfileDirLookup
+    if ($dir) { return $dir }
+    return $HOME
+}
 
 function Get-SccacheRemoteConfigPath {
     if ($env:CARGOTOOLS_SCCACHE_REMOTE_CONFIG) { return $env:CARGOTOOLS_SCCACHE_REMOTE_CONFIG }
-    return Join-Path (Join-Path (Join-Path $HOME '.config') 'cargotools') 'sccache-remote.json'
+    return Join-Path (Join-Path (Join-Path (Get-SccacheRemoteProfileDir) '.config') 'cargotools') 'sccache-remote.json'
 }
 
 function Get-SccacheRemoteStateDir {
     if ($env:CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR) { return $env:CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR }
     if ($env:LOCALAPPDATA) { return Join-Path $env:LOCALAPPDATA 'CargoTools' }
-    return Join-Path (Join-Path $HOME '.config') 'cargotools'
+    return Join-Path (Join-Path (Get-SccacheRemoteProfileDir) '.config') 'cargotools'
 }
 
 function Get-SccacheRemoteGeneratedConfPath { Join-Path (Get-SccacheRemoteStateDir) 'sccache-remote.conf' }
@@ -57,7 +74,7 @@ function Resolve-SccacheRemoteUserPath {
     param([string]$Path)
     if (-not $Path) { return $null }
     if ($Path -eq '~' -or $Path.StartsWith('~/') -or $Path.StartsWith('~\')) {
-        return Join-Path $HOME $Path.Substring([Math]::Min(2, $Path.Length))
+        return Join-Path (Get-SccacheRemoteProfileDir) $Path.Substring([Math]::Min(2, $Path.Length))
     }
     return $Path
 }
@@ -465,6 +482,15 @@ function Write-SccacheRemoteStateFile {
     return $true
 }
 
+function Test-SccacheRemoteConfMultiLevel {
+    # True when the generated config at $Path has a store level (the [cache.redis] section Get-SccacheRemoteConfText
+    # writes only for two levels). A missing or unreadable file is not multi-level.
+    param([Parameter(Mandatory)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    try { return [bool]((Read-SccacheRemoteSharedText -Path $Path) -match '(?m)^\s*\[cache\.redis\]\s*$') }
+    catch { return $false }
+}
+
 function Write-SccacheRemoteDiskOnlyConf {
     # The generated config with the local disk level only and no credential (rollback, or a store the server
     # would not start with).
@@ -533,6 +559,15 @@ function Set-SccacheRemoteEnv {
     param([string]$ConfigPath = (Get-SccacheRemoteConfigPath))
 
     $confPath = Get-SccacheRemoteGeneratedConfPath
+    if (-not (Test-Path -LiteralPath $ConfigPath) -and (Test-SccacheRemoteConfMultiLevel -Path $confPath)) {
+        # This build sees no host config, yet the shared generated config uses the store, so another build on this
+        # host does see one. A missing file cannot tell "removed" from "not visible here" (a redirected home, a
+        # caller's CARGOTOOLS_SCCACHE_REMOTE_CONFIG), so leave the shared config, stamps and server alone.
+        # Rollback is "enabled": false, which every build sees.
+        Write-Warning "[sccache-remote] no host config at $ConfigPath, but $confPath uses the fleet store; leaving it as it is. To switch the store off, set `"enabled`": false in the host config."
+        $script:SccacheRemoteState = New-SccacheRemoteState -Configured $false -Skipped $true
+        return $script:SccacheRemoteState
+    }
     $config = Get-SccacheRemoteConfig -Path $ConfigPath
     if ($config -and $env:SCCACHE_CONF -and $env:SCCACHE_CONF -ne $confPath) {
         # A build with its own sccache config is left alone entirely, before any other check: the backend
