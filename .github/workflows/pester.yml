@@ -86,8 +86,7 @@ jobs:
             -Severity @('Error','Warning') |
             Where-Object {
               $_.ScriptPath -notmatch '\\Tests\\' -and
-              $_.ScriptPath -notmatch '\\\.claude\\' -and
-              $_.ScriptPath -notmatch 'dtm-p1gen7'
+              $_.ScriptPath -notmatch '\\\.claude\\'
             }
           if ($results) {
             $results | Format-Table -AutoSize
