@@ -14,8 +14,8 @@ Two checks, both of which can fail:
     possibly-null saved value pattern. Use Set-TestEnvVariable (Tests/Support/TestEnvironment.ps1). A positive control
     feeds the scanner a line with the bad pattern and requires it to be flagged, so the scan cannot pass vacuously.
  2. Runtime: when this file runs, every test file that sorts before it has run in the same process (Pester runs files
-    in name order, and the "ZZ." prefix sorts this one last). No CARGO*, RUST*, SCCACHE* or CARGOTOOLS* variable may be
-    set to an empty string, and none may point into a test isolation directory (cargotools-scremote-*). Run on its
+    in name order, and the "ZZ." prefix sorts this one last). No variable of any name may be
+    set to an empty string unless it was already empty when Tests/AA.EnvironmentBaseline.Tests.ps1 ran first (GIT_ASKPASS is on some hosts), and none may point into a test isolation directory (cargotools-scremote-*). Run on its
     own, this check passes trivially; it only has force in a full run, which is how CI invokes the suite.
 #>
 
@@ -26,6 +26,12 @@ BeforeAll {
     # A raw SetEnvironmentVariable whose value argument is a $null literal. Restores of a variable that may hold $null
     # are caught by the runtime check below, because the static pattern cannot know what a variable holds.
     $script:BadNullPattern = '\[Environment\]::SetEnvironmentVariable\([^)]*,\s*\$null\b'
+
+    # Names of variables that are empty now and were not empty in the baseline AA.EnvironmentBaseline.Tests.ps1 recorded.
+    function script:Find-NewEmptyEnvNames {
+        param([string[]]$CurrentEmpty, [string]$Baseline)
+        foreach ($n in $CurrentEmpty) { if (-not $Baseline.Contains(";$n;")) { $n } }
+    }
 
     function script:Find-NullEnvCalls {
         param([string[]]$Lines)
@@ -51,11 +57,23 @@ Describe 'test environment hygiene (suite-wide)' {
         @($offenders) | Should -BeNullOrEmpty -Because 'use Set-TestEnvVariable (Tests/Support/TestEnvironment.ps1): $null leaves "" on PowerShell 7.6'
     }
 
-    It 'no CARGO*, RUST*, SCCACHE* or CARGOTOOLS* variable is left set to an empty string' {
-        $empty = @(Get-ChildItem Env: | Where-Object { $_.Value -eq '' -and $_.Name -match '^(CARGO|RUST|SCCACHE)' } | ForEach-Object Name)
-        $empty | Should -BeNullOrEmpty -Because 'an earlier test file unset a variable with $null; see Tests/Support/TestEnvironment.ps1'
+    It 'the empty-variable check flags a new empty variable of any name and ignores one that was already empty (positive control)' {
+        Find-NewEmptyEnvNames -CurrentEmpty @('CC', 'CMAKE_GENERATOR', 'GIT_ASKPASS') -Baseline ';GIT_ASKPASS;' | Should -Be @('CC', 'CMAKE_GENERATOR')
+        @(Find-NewEmptyEnvNames -CurrentEmpty @('GIT_ASKPASS') -Baseline ';GIT_ASKPASS;').Count | Should -Be 0
+        @(Find-NewEmptyEnvNames -CurrentEmpty @() -Baseline ';;').Count | Should -Be 0
     }
 
+    It 'no variable, of any name, was left set to an empty string by an earlier test file' {
+        $baselineVar = 'CARGOTOOLS_TEST_BASELINE_EMPTY_ENV'
+        $baseline = [Environment]::GetEnvironmentVariable($baselineVar, 'Process')
+        $current = @(Get-ChildItem Env: | Where-Object { $_.Value -eq '' } | ForEach-Object Name)
+        # Run on its own (no AA baseline) nothing has run before this file, so what is empty now is the baseline.
+        if (-not $baseline) { $baseline = ';' + ($current -join ';') + ';' }
+        $new = @(Find-NewEmptyEnvNames -CurrentEmpty $current -Baseline $baseline)
+        # Remove the record so the suite leaves the environment as it found it.
+        Set-TestEnvVariable -Name $baselineVar -Value $null
+        $new | Should -BeNullOrEmpty -Because 'an earlier test file unset a variable with $null; see Tests/Support/TestEnvironment.ps1'
+    }
     It 'no variable still points into a test isolation directory' {
         $leaked = @(Get-ChildItem Env: | Where-Object { $_.Value -match 'cargotools-scremote-' } | ForEach-Object Name)
         $leaked | Should -BeNullOrEmpty -Because 'an earlier test file did not restore what Enter-SccacheRemoteTestIsolation changed'
