@@ -116,6 +116,51 @@ Describe 'Get-SccacheRemoteConfig' {
     }
 }
 
+Describe 'Host config location' {
+    # Regression (2026-12-15, gen9): the host config was read from $HOME, but the generated config and stamps live in
+    # the shared LOCALAPPDATA\CargoTools. Agent sessions redirect HOME and USERPROFILE to a private folder, so their
+    # builds saw no host config and rolled the shared config back to disk-only. The default location now comes
+    # from the operating system's profile folder, which those variables do not move.
+    It 'resolves the default host config from the profile folder, not from HOME' {
+        $saved = $env:CARGOTOOLS_SCCACHE_REMOTE_CONFIG
+        $savedLookup = & $script:M { $script:SccacheRemoteProfileDirLookup }
+        $profileDir = Join-Path $TestDrive 'os-profile'
+        try {
+            Remove-Item Env:CARGOTOOLS_SCCACHE_REMOTE_CONFIG
+            & $script:M { param($d) $script:SccacheRemoteProfileDirLookup = { $d }.GetNewClosure() } $profileDir
+            & $script:M { Get-SccacheRemoteConfigPath } | Should -Be (Join-Path $profileDir '.config\cargotools\sccache-remote.json')
+            & $script:M { Resolve-SccacheRemoteUserPath '~/.config/x.secret' } | Should -Be (Join-Path $profileDir '.config/x.secret')
+            # Control: an explicit path still wins.
+            $env:CARGOTOOLS_SCCACHE_REMOTE_CONFIG = Join-Path $TestDrive 'explicit.json'
+            & $script:M { Get-SccacheRemoteConfigPath } | Should -Be (Join-Path $TestDrive 'explicit.json')
+        } finally {
+            & $script:M { param($l) $script:SccacheRemoteProfileDirLookup = $l } $savedLookup
+            Set-SccacheTestEnv 'CARGOTOOLS_SCCACHE_REMOTE_CONFIG' $saved
+        }
+    }
+    It 'ignores a redirected HOME and USERPROFILE in a fresh process' -Skip:(-not $IsWindows) {
+        # End to end, as an agent session starts: a new pwsh whose HOME and USERPROFILE name another folder. Only
+        # the path is computed; nothing is read or written.
+        $fake = Join-Path $TestDrive 'agent-home'
+        New-Item -ItemType Directory -Path $fake -Force | Out-Null
+        $manifest = Join-Path (Split-Path -Parent $PSScriptRoot) 'CargoTools.psd1'
+        $script = "Import-Module '$manifest' -Force; 'HOME=' + `$HOME; 'CONFIG=' + (& (Get-Module CargoTools) { Get-SccacheRemoteConfigPath })"
+        $saved = @{}; foreach ($n in 'USERPROFILE', 'HOME', 'CARGOTOOLS_SCCACHE_REMOTE_CONFIG') { $saved[$n] = [Environment]::GetEnvironmentVariable($n) }
+        try {
+            $env:USERPROFILE = $fake; $env:HOME = $fake
+            Remove-Item Env:CARGOTOOLS_SCCACHE_REMOTE_CONFIG -ErrorAction SilentlyContinue
+            $out = @(& (Get-Process -Id $PID).Path -NoLogo -NoProfile -NonInteractive -Command $script 2>&1)
+        } finally { foreach ($n in $saved.Keys) { Set-SccacheTestEnv $n $saved[$n] } }
+        $childHome = @($out | Where-Object { "$_" -like 'HOME=*' } | ForEach-Object { "$_".Substring(5) })
+        $childConfig = @($out | Where-Object { "$_" -like 'CONFIG=*' } | ForEach-Object { "$_".Substring(7) })
+        $childConfig.Count | Should -Be 1 -Because ($out -join "`n")
+        $childHome[0] | Should -Be $fake -Because 'positive control: the child process really has the redirected HOME'
+        $expected = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)) '.config\cargotools\sccache-remote.json'
+        $childConfig[0] | Should -Be $expected
+        $childConfig[0] | Should -Not -BeLike "$fake*"
+    }
+}
+
 Describe 'Test-SccacheRemoteEndpoint' {
     It 'finds a listening store (positive control for the probe)' {
         $l = New-Listener
@@ -429,7 +474,9 @@ Describe 'Set-SccacheRemoteEnv' {
     It 'on rollback strips the password from disk, drops SCCACHE_CONF and asks for a restart of a two-level server' {
         $null = & $script:M { Set-SccacheRemoteEnv }
         & $script:M { Save-SccacheRemoteStamp -State $script:SccacheRemoteState -Port 43123 }
-        Remove-Item -LiteralPath $env:CARGOTOOLS_SCCACHE_REMOTE_CONFIG
+        # Rollback is "enabled": false. Deleting the file is not: a build that cannot see the host config must
+        # leave the shared config alone (next test), so a missing file cannot mean "roll back".
+        New-RemoteFixtureConfig -Endpoints "127.0.0.1:$($script:Listener.LocalEndpoint.Port)" -Enabled $false
         $state = & $script:M { Set-SccacheRemoteEnv }
         $state.Configured | Should -BeFalse
         $state.RollbackPort | Should -Be 43123
@@ -438,6 +485,46 @@ Describe 'Set-SccacheRemoteEnv' {
         Get-Content -LiteralPath $conf -Raw | Should -Not -Match ([regex]::Escape($script:Secret))
         & $script:M { param($s) Test-SccacheRemoteRestartNeeded -State $s -RunningLevels 2 -Port 43123 } $state | Should -BeTrue
         & $script:M { param($s) Test-SccacheRemoteRestartNeeded -State $s -RunningLevels 1 -Port 43123 } $state | Should -BeFalse
+    }
+    It 'leaves a shared two-level config alone when this build cannot see the host config' {
+        # Regression (2026-12-15, gen9): agent sessions run with HOME and USERPROFILE redirected and without
+        # CARGOTOOLS_SCCACHE_REMOTE_CONFIG. Their builds found no host config, took the rollback path and rewrote
+        # the shared generated config to disk-only, switching the fleet store off for every build on the host.
+        $null = & $script:M { Set-SccacheRemoteEnv }
+        & $script:M { Save-SccacheRemoteStamp -State $script:SccacheRemoteState -Port 43126 }
+        $conf = & $script:M { Get-SccacheRemoteGeneratedConfPath }
+        $before = Get-Content -LiteralPath $conf -Raw
+        $before | Should -Match '\[cache\.redis\]'   # positive control: the shared config is two-level
+        $savedConfig = $env:CARGOTOOLS_SCCACHE_REMOTE_CONFIG
+        try {
+            # What such a build sees: no host config at the path it resolves.
+            $env:CARGOTOOLS_SCCACHE_REMOTE_CONFIG = Join-Path $TestDrive 'not-visible\sccache-remote.json'
+            $out = & $script:M { Set-SccacheRemoteEnv } 3>&1
+            $state = @($out | Where-Object { $_ -isnot [System.Management.Automation.WarningRecord] })[-1]
+            $warning = (@($out | Where-Object { $_ -is [System.Management.Automation.WarningRecord] }) | ForEach-Object Message) -join ' '
+        } finally { $env:CARGOTOOLS_SCCACHE_REMOTE_CONFIG = $savedConfig }
+        Get-Content -LiteralPath $conf -Raw | Should -BeExactly $before
+        $state.Skipped | Should -BeTrue
+        $state.RollbackPort | Should -BeNullOrEmpty
+        & $script:M { param($s) Test-SccacheRemoteRestartNeeded -State $s -RunningLevels 2 -Port 43126 } $state | Should -BeFalse
+        & $script:M { param($s) Save-SccacheRemoteStamp -State $s -Port 43126 } $state
+        Test-Path -LiteralPath (& $script:M { Get-SccacheRemoteStampPath -Port 43126 }) | Should -BeTrue
+        $warning | Should -Match 'enabled'
+        $warning | Should -Not -Match ([regex]::Escape($script:Secret))
+    }
+    It 'still refreshes a disk-only config when the host config is not visible' {
+        # Control for the test above: only a two-level config is protected; a disk-only one is rewritten as before.
+        $script:Listener.Stop()
+        New-RemoteFixtureConfig -Endpoints '192.0.2.1:6390'
+        $null = & $script:M { Set-SccacheRemoteEnv }
+        $conf = & $script:M { Get-SccacheRemoteGeneratedConfPath }
+        Get-Content -LiteralPath $conf -Raw | Should -Match 'chain = \["disk"\]'
+        Remove-Item -LiteralPath $env:CARGOTOOLS_SCCACHE_REMOTE_CONFIG
+        $savedSize = $env:SCCACHE_CACHE_SIZE
+        $env:SCCACHE_CACHE_SIZE = '7G'
+        try { $state = & $script:M { Set-SccacheRemoteEnv } } finally { Set-SccacheTestEnv 'SCCACHE_CACHE_SIZE' $savedSize }
+        $state.Skipped | Should -BeFalse
+        Get-Content -LiteralPath $conf -Raw | Should -Match ('size = ' + 7GB)
     }
     It 'stays inert and writes nothing on a host that was never configured' {
         Remove-Item -LiteralPath $env:CARGOTOOLS_SCCACHE_REMOTE_CONFIG

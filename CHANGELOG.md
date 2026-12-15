@@ -1,6 +1,15 @@
 # Changelog
 
 ## Unreleased
+- **Fix: a build that cannot see the host's remote-sccache config no longer switches the fleet store off.** The
+  host config was read from `$HOME`, but the generated config and stamps live in the shared
+  `%LOCALAPPDATA%\CargoTools`. Agent sessions redirect `HOME` and `USERPROFILE`, so their builds found no config and
+  rolled the shared generated config back to disk-only. On gen9 (2026-12-15) the store sat unused while it was
+  reachable. The default config path and `~` in `passwordFile` now come from the OS profile folder
+  (`Get-SccacheRemoteProfileDir`). A build that finds no host config leaves a generated config that uses the store
+  as it is, with a warning, so rollback is `"enabled": false`, no longer deleting the file. Tests in
+  `Tests/SccacheRemote.Tests.ps1` ("Host config location", and "leaves a shared two-level config alone...") fail
+  on the previous source; docs/remote-sccache.md ("Host config", "Rollback") updated.
 - **Fix: the disk guard's write probe no longer leaves a file behind when its delete fails.** The probe file written by `Test-CargoToolsDirectoryWritable` is now removed by `Remove-CargoToolsProbeFile`, which retries briefly (a virus scanner or indexer can hold a freshly written file) and reports every failed attempt in the verbose stream. A probe that still cannot be deleted makes the candidate unusable and the verbose message names the leftover file. Tests in `Tests/DiskSpaceGuard.Tests.ps1` hold a file open to prove both the retry and the give-up path.
 - **Tests: environment cleanup no longer leaves empty variables, and a suite-wide guard keeps it that way.** On
   PowerShell 7.5+, `[Environment]::SetEnvironmentVariable(name, $null)` leaves the variable set to an empty string.
