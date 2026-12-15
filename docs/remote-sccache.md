@@ -76,9 +76,20 @@ answering:
    write is atomic (temporary file, then rename).
 3. **Server reconciliation.** sccache reads its storage config only at server start. `Start-SccacheServer`
    reads the running server's levels from `sccache --show-stats` ("Cache location: Multi-level (2 levels)")
-   and, under the startup lock, restarts the shared server when they differ from the generated config, or
-   when the endpoint or credentials changed. Set `CARGOTOOLS_SCCACHE_REMOTE_RESTART=0` to turn the restart
-   off. A refused stop leaves the running server in use.
+   and compares them with the generated config, along with the endpoint and credentials it last started the
+   server with. sccache cannot report compiles in flight, so a restart can pull the shared server out from
+   under another build (gen9, 2026-12-15, issue #49). What happens on a mismatch depends on
+   `CARGOTOOLS_SCCACHE_REMOTE_RESTART`:
+   - unset (the default): a warning names the port and the command, and builds keep the running server.
+     Restart it when nothing is compiling: `$env:SCCACHE_SERVER_PORT = '<port>'; Start-SccacheServer -Force`.
+     `Get-SccacheRemoteStatus` shows `RunningServerLevels` against `ExpectedLevels` until then.
+   - `idle`: restart automatically, under the startup lock and only this endpoint, when the host looks idle:
+     no `rustc`, `cargo`, `clippy-driver` or `rustdoc` process, and the server's compile-request total unchanged
+     over 2 s. Otherwise the restart is deferred with a warning and the next wrapped build tries again. This is a
+     heuristic: a build between two crates can look idle, and its compiles then fall back to plain rustc (item 4).
+   - `0`: no restart and no warning.
+
+   A refused stop leaves the running server in use.
 4. **Fallback for in-flight compiles.** `SCCACHE_IGNORE_SERVER_IO_ERROR=1` is set for wrapped builds and in
    the managed `[env]` of `~/.cargo/config.toml`, so a compile whose server is being restarted runs rustc
    directly instead of failing.
@@ -268,7 +279,9 @@ Public and fork-PR CI runners get no config and no credential.
    For hits from other hosts, check that this host's rustc flags match theirs (see "What the fleet shares
    today").
 5. Run one wrapped build, then `Get-SccacheRemoteStatus`: `StoreReachable`, `RunningServerLevels = 2` and
-   `UserEnvConfMatches` should all be true.
+   `UserEnvConfMatches` should all be true. If the build warned that a server was already running with one
+   level, restart it when nothing is compiling (`Start-SccacheServer -Force`, with `SCCACHE_SERVER_PORT` set to
+   the port the warning names) and check again.
 
 Linux hosts and WSL runners have no CargoTools preflight. Give them a static sccache config only if their
 link to the store is reliable, with `io_timeout_secs = 1`, and accept the penalty above while it is down.
@@ -337,8 +350,10 @@ On a client host:
 
 1. Set `"enabled": false` in `~/.config/cargotools/sccache-remote.json`. Deleting the file is not enough: a
    build that sees no host config leaves a generated config that uses the store alone (see "Host config").
-2. Run one wrapped build. CargoTools rewrites the generated config disk-only (the password leaves the disk),
-   removes `SCCACHE_CONF` from the session and restarts a shared server that still runs the store.
+2. Run one wrapped build. CargoTools rewrites the generated config disk-only (the password leaves the disk)
+   and removes `SCCACHE_CONF` from the session. A shared server that still runs the store keeps running: when
+   nothing is compiling, restart it with `$env:SCCACHE_SERVER_PORT = '<port>'; Start-SccacheServer -Force` (see
+   "Unreachable store", item 3).
 3. Optionally delete the host config, and remove the user `SCCACHE_CONF` variable and the password file.
 
 On the store host: `tools/Install-SccacheRemoteStore.ps1 -Uninstall` removes the service, firewall rule and

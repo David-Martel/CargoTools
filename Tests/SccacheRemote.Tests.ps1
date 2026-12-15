@@ -639,7 +639,10 @@ Describe 'Start-SccacheServer applies the remote state' {
         $script:SavedDisable = $env:SCCACHE_DISABLE
         $env:SCCACHE_SERVER_PORT = '43123'
         $env:SCCACHE_DISABLE = '0'
-        $script:Fake = @{ Listening = $true; Levels = 1; Started = 0; Stopped = 0; Linger = 0; LingerAfterStop = 0; FailStarts = 0 }
+        # Requests/RequestStep: the server's compile_requests total, which grows by RequestStep on every stats read
+        # (a build compiling through the server between two reads).
+        $script:Fake = @{ Listening = $true; Levels = 1; Started = 0; Stopped = 0; Linger = 0; LingerAfterStop = 0; FailStarts = 0
+            Requests = 10; RequestStep = 0 }
         Mock Stop-Process -ModuleName CargoTools { throw 'Shared process kill attempted' }
         # Linger: the old server keeps its socket for a few checks after --stop-server returns.
         Mock Test-SccacheEndpointListening -ModuleName CargoTools {
@@ -648,8 +651,12 @@ Describe 'Start-SccacheServer applies the remote state' {
         }
         Mock Invoke-SccacheControl -ModuleName CargoTools {
             $loc = if ($script:Fake.Levels -gt 1) { "Multi-level ($($script:Fake.Levels) levels)" } else { 'Local disk: "D"' }
-            [pscustomobject]@{ ExitCode = 0; Output = "Cache location                  $loc"; Error = '' }
+            $script:Fake.Requests += $script:Fake.RequestStep
+            [pscustomobject]@{ ExitCode = 0; Output = "Compile requests                $($script:Fake.Requests)`r`nCache location                  $loc"; Error = '' }
         } -ParameterFilter { $Command -eq '--show-stats' }
+        # The idle check's host-wide inputs: no compiler on the host and no real 2 s wait, unless a test says otherwise.
+        Mock Get-SccacheForeignCompileProcess -ModuleName CargoTools { @() }
+        Mock Start-Sleep -ModuleName CargoTools { }
         Mock Invoke-SccacheControl -ModuleName CargoTools {
             $script:Fake.Started++
             if ($script:Fake.FailStarts -gt 0) {
@@ -670,8 +677,59 @@ Describe 'Start-SccacheServer applies the remote state' {
         Should -Invoke Stop-Process -ModuleName CargoTools -Times 0 -Exactly
     }
 
-    It 'restarts a disk-only server once the store answers, and records the new state' {
+    # Issue #49: by default a mismatched server is only reported, because sccache cannot say whether another
+    # build is compiling through it, and a restart under that build drops its server mid-compile.
+    It 'by default keeps a mismatched server running and names the restart command' {
         Set-RemoteState $script:WantTwo
+        $script:Fake.NextLevels = 2
+        Start-SccacheServer -WarningVariable warned -WarningAction SilentlyContinue | Should -BeTrue
+        $script:Fake.Stopped | Should -Be 0
+        $script:Fake.Started | Should -Be 0
+        ($warned -join ' ') | Should -Match 'Start-SccacheServer -Force'
+        ($warned -join ' ') | Should -Match '43123'
+        # No stamp: the next build must still see the mismatch.
+        Test-Path -LiteralPath (& $script:M { Get-SccacheRemoteStampPath -Port 43123 }) | Should -BeFalse
+    }
+    It 'applies the remote state on the explicit restart it names' {
+        Set-RemoteState $script:WantTwo
+        $script:Fake.NextLevels = 2
+        Start-SccacheServer -WarningAction SilentlyContinue | Should -BeTrue
+        $script:Fake.Stopped | Should -Be 0
+        Start-SccacheServer -Force -Confirm:$false | Should -BeTrue
+        $script:Fake.Stopped | Should -Be 1
+        $script:Fake.Levels | Should -Be 2
+        (Get-Content -LiteralPath (& $script:M { Get-SccacheRemoteStampPath -Port 43123 }) -Raw | ConvertFrom-Json).levels | Should -Be 2
+    }
+    It 'in idle mode defers while a compiler runs on the host' {
+        Set-RemoteState $script:WantTwo
+        $env:CARGOTOOLS_SCCACHE_REMOTE_RESTART = 'idle'
+        Mock Get-SccacheForeignCompileProcess -ModuleName CargoTools { [pscustomobject]@{ Name = 'rustc'; Id = 4242 } }
+        Start-SccacheServer -WarningVariable warned -WarningAction SilentlyContinue | Should -BeTrue
+        $script:Fake.Stopped | Should -Be 0
+        ($warned -join ' ') | Should -Match 'deferred'
+        ($warned -join ' ') | Should -Match 'rustc'
+    }
+    It 'in idle mode defers while the server is taking compile requests' {
+        Set-RemoteState $script:WantTwo
+        $env:CARGOTOOLS_SCCACHE_REMOTE_RESTART = 'idle'
+        $script:Fake.RequestStep = 3
+        Start-SccacheServer -WarningVariable warned -WarningAction SilentlyContinue | Should -BeTrue
+        $script:Fake.Stopped | Should -Be 0
+        ($warned -join ' ') | Should -Match 'compile requests'
+    }
+    It 'in idle mode treats unreadable stats as busy' {
+        Set-RemoteState $script:WantTwo
+        $env:CARGOTOOLS_SCCACHE_REMOTE_RESTART = 'IDLE'
+        Mock Invoke-SccacheControl -ModuleName CargoTools {
+            [pscustomobject]@{ ExitCode = 0; Output = 'Cache location                  Local disk: "D"'; Error = '' }
+        } -ParameterFilter { $Command -eq '--show-stats' }
+        Start-SccacheServer -WarningAction SilentlyContinue | Should -BeTrue
+        $script:Fake.Stopped | Should -Be 0
+    }
+    It 'in idle mode restarts a disk-only server once the store answers, and records the new state' {
+        # Positive control for the three deferrals above: the same mismatch on an idle host is restarted.
+        Set-RemoteState $script:WantTwo
+        $env:CARGOTOOLS_SCCACHE_REMOTE_RESTART = 'idle'
         $script:Fake.NextLevels = 2
         Start-SccacheServer | Should -BeTrue
         $script:Fake.Stopped | Should -Be 1
@@ -687,6 +745,7 @@ Describe 'Start-SccacheServer applies the remote state' {
         # Review finding (PR #34): the port was checked once, right after --stop-server, so a socket still
         # closing skipped the start and the build ran against a dying server.
         Set-RemoteState $script:WantTwo
+        $env:CARGOTOOLS_SCCACHE_REMOTE_RESTART = 'idle'
         $script:Fake.NextLevels = 2
         $script:Fake.LingerAfterStop = 3
         Start-SccacheServer | Should -BeTrue
@@ -694,6 +753,7 @@ Describe 'Start-SccacheServer applies the remote state' {
         $script:Fake.Levels | Should -Be 2
     }
     It 'starts a disk-only server when the two-level start fails, instead of leaving no server' {
+        $env:CARGOTOOLS_SCCACHE_REMOTE_RESTART = 'idle'
         $conf = Join-Path $env:CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR 'sccache-remote.conf'
         Set-RemoteState (& $script:M { param($c) New-SccacheRemoteState -Configured $true -DesiredLevels 2 -ConfPath $c -ConfHash 'h2' } $conf)
         $savedDir = $env:SCCACHE_DIR
@@ -743,8 +803,9 @@ Describe 'Start-SccacheServer applies the remote state' {
         $script:Fake.Stopped | Should -Be 0
         Test-Path -LiteralPath (& $script:M { Get-SccacheRemoteStampPath -Port 43123 }) | Should -BeTrue
     }
-    It 'restarts when the endpoint or credentials changed under the same level count' {
+    It 'in idle mode restarts when the endpoint or credentials changed under the same level count' {
         Set-RemoteState $script:WantTwo
+        $env:CARGOTOOLS_SCCACHE_REMOTE_RESTART = 'idle'
         $script:Fake.Levels = 2; $script:Fake.NextLevels = 2
         & $script:M { Save-SccacheRemoteStamp -State (New-SccacheRemoteState -Configured $true -DesiredLevels 2 -ConfHash 'old') -Port 43123 }
         Start-SccacheServer | Should -BeTrue
@@ -758,11 +819,13 @@ Describe 'Start-SccacheServer applies the remote state' {
     }
     It 'keeps caching on when the stop is refused' {
         Set-RemoteState $script:WantTwo
+        $env:CARGOTOOLS_SCCACHE_REMOTE_RESTART = 'idle'
         Mock Stop-SccacheServer -ModuleName CargoTools { throw 'fixture stop refused' }
         Start-SccacheServer -WarningAction SilentlyContinue | Should -BeTrue
         $script:Fake.Started | Should -Be 0
     }
-    It 'restarts a two-level server after rollback and then forgets the stamp' {
+    It 'in idle mode restarts a two-level server after rollback and then forgets the stamp' {
+        $env:CARGOTOOLS_SCCACHE_REMOTE_RESTART = 'idle'
         & $script:M { Save-SccacheRemoteStamp -State (New-SccacheRemoteState -Configured $true -DesiredLevels 2 -ConfHash 'h') -Port 43123 }
         Set-RemoteState (& $script:M { New-SccacheRemoteState -Configured $false -RollbackPort 43123 })
         $script:Fake.Levels = 2; $script:Fake.NextLevels = 1

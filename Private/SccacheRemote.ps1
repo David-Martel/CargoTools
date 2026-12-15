@@ -673,6 +673,75 @@ function Test-SccacheRemoteRestartNeeded {
     return ([int](Get-SccacheRemoteField $recorded 'port' 0) -eq $Port -and [string](Get-SccacheRemoteField $recorded 'confHash' '') -ne $State.ConfHash)
 }
 
+function Get-SccacheRemoteRestartMode {
+    <#
+    .SYNOPSIS
+    What Start-SccacheServer does with a running server that does not match the remote state (issue #49).
+    .DESCRIPTION
+    CARGOTOOLS_SCCACHE_REMOTE_RESTART:
+      unset or any other value  'explicit': warn and keep the server; `Start-SccacheServer -Force` restarts it.
+      '0'                       'off': keep the server and say nothing above Verbose (the original opt-out).
+      'idle'                    restart only when Get-SccacheHostBusyReason finds the host idle.
+    The automatic restart used to be the default. sccache 0.21 cannot report compiles in flight, so a wrapped
+    build restarted the shared server under other builds' compiles (gen9, 2026-12-15).
+    #>
+    [OutputType([string])]
+    param()
+    switch (([string]$env:CARGOTOOLS_SCCACHE_REMOTE_RESTART).Trim().ToLowerInvariant()) {
+        '0' { return 'off' }
+        'idle' { return 'idle' }
+        default { return 'explicit' }
+    }
+}
+
+function Get-SccacheForeignCompileProcess {
+    # Compiler processes on this host. Start-SccacheServer runs before the wrapper launches cargo, so none of
+    # these belong to the calling build, except when the wrapper itself runs under cargo (a build script); the
+    # restart is then deferred, which is the safe direction.
+    @(Get-Process -Name 'rustc', 'cargo', 'clippy-driver', 'rustdoc' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Id -ne $PID })
+}
+
+function Get-SccacheCompileRequestCount {
+    # The server's "Compile requests" total from `sccache --show-stats`, or $null when it cannot be read.
+    param([int]$Port)
+    try {
+        $stats = Invoke-SccacheControl -Command '--show-stats' -Port $Port
+    } catch {
+        return $null
+    }
+    if ($stats.ExitCode -ne 0 -or -not $stats.Output) { return $null }
+    foreach ($line in ($stats.Output -split "`r?`n")) {
+        if ($line -match '^\s*Compile requests\s+(?<n>\d+)\s*$') { return [long]$Matches['n'] }
+    }
+    return $null
+}
+
+function Get-SccacheHostBusyReason {
+    <#
+    .SYNOPSIS
+    Why the shared server on $Port should not be restarted now, or $null when the host looks idle.
+    .DESCRIPTION
+    A heuristic, because sccache reports totals only: any rustc/cargo/clippy-driver/rustdoc process on the host,
+    or a change in the server's compile-request total across $SampleMilliseconds, counts as busy. Stats that
+    cannot be read count as busy too. A build between two crates can still look idle; such a build's compiles
+    fall back to plain rustc while the server restarts (SCCACHE_IGNORE_SERVER_IO_ERROR=1).
+    #>
+    param([int]$Port, [int]$SampleMilliseconds = 2000)
+    $compilers = @(Get-SccacheForeignCompileProcess)
+    if ($compilers.Count -gt 0) {
+        $names = ($compilers | ForEach-Object { "$($_.Name) ($($_.Id))" } | Select-Object -First 5) -join ', '
+        return "$($compilers.Count) compiler process(es) running: $names"
+    }
+    $before = Get-SccacheCompileRequestCount -Port $Port
+    if ($null -eq $before) { return 'the server compile-request count could not be read' }
+    Start-Sleep -Milliseconds $SampleMilliseconds
+    $after = Get-SccacheCompileRequestCount -Port $Port
+    if ($null -eq $after) { return 'the server compile-request count could not be read' }
+    if ($after -ne $before) { return "the server took $($after - $before) compile requests in $SampleMilliseconds ms" }
+    return $null
+}
+
 function Save-SccacheRemoteStamp {
     <#
     .SYNOPSIS
