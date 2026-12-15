@@ -17,6 +17,7 @@
   overflow while it has the minimum free (no flapping around the minimum, no return to an unplugged or nearly full
   drive). A relative target is resolved against PowerShell's current location. The free-space probes load from their
   own cached assembly checked by type name, so a long-lived session holding an older helper library still gets them.
+  An overflow candidate must also be writable (folder created, probe file written and deleted), or the next one is tried.
 - **Perf: `Initialize-RustDefaults -Scope Cargo` removes the legacy dev-profile dependency overrides.**
   `[profile.dev.package."*"] opt-level = 2, debug = false` and `opt-level = 3` for syn, quote and proc-macro2
   are removed only when a section holds exactly those values and types, matched case-sensitively, so a custom

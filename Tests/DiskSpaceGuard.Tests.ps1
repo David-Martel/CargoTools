@@ -68,13 +68,13 @@ BeforeAll {
     }
 
     function script:Invoke-Decision {
-        param([string]$Target, [object[]]$Table, [string[]]$Overflow = @(), [string[]]$Roots = @('T:\RustCache'), [int]$MinGB = 10)
+        param([string]$Target, [object[]]$Table, [string[]]$Overflow = @(), [string[]]$Roots = @('T:\RustCache'), [int]$MinGB = 10, [scriptblock]$Writable = { $true })
         $probe = New-VolumeProbe -Table $Table
         & $script:module {
-            param($t, $o, $r, $m, $p)
+            param($t, $o, $r, $m, $p, $w)
             Resolve-CargoToolsDiskGuard -TargetDir $t -MinFreeBytes ([int64]$m * 1GB) -WarnFreeBytes ([int64]$m * 2GB) `
-                -OverflowDirs $o -MovableRoots $r -GetVolumeInfo $p
-        } $Target $Overflow $Roots $MinGB $probe
+                -OverflowDirs $o -MovableRoots $r -GetVolumeInfo $p -TestWritable $w
+        } $Target $Overflow $Roots $MinGB $probe $Writable
     }
 }
 
@@ -140,6 +140,26 @@ Describe 'Resolve-CargoToolsDiskGuard' {
         $d.NewTargetDir | Should -Be 'C:\Users\x\RustCache\cargo-target'
     }
 
+    It 'falls through to the next overflow candidate when the first is not writable' {
+        # A read-only USB disk or a folder without write access still reports plenty of free space.
+        $table = @(@{ Prefix = 'T:\'; Volume = 'VOL-T'; FreeGB = 0.1 }, @{ Prefix = 'K:\'; Volume = 'VOL-K'; FreeGB = 500 }, @{ Prefix = 'C:\'; Volume = 'VOL-C'; FreeGB = 200 })
+        $onlyC = { param($path) $path -like 'C:*' }
+        $d = Invoke-Decision -Target 'T:\RustCache\cargo-target' -Table $table -Writable $onlyC `
+            -Overflow @('K:\DevCache\cargotools-overflow\cargo-target', 'C:\Users\x\RustCache\cargo-target')
+        $d.Action | Should -Be 'Reroute'
+        $d.NewTargetDir | Should -Be 'C:\Users\x\RustCache\cargo-target'
+        ($d.Skipped -join '|') | Should -Match 'K:.*not writable'
+        # Positive control: with K: writable it is chosen, so the writability check is what rejected it.
+        (Invoke-Decision -Target 'T:\RustCache\cargo-target' -Table $table `
+            -Overflow @('K:\DevCache\cargotools-overflow\cargo-target', 'C:\Users\x\RustCache\cargo-target')).NewTargetDir | Should -Be 'K:\DevCache\cargotools-overflow\cargo-target'
+    }
+
+    It 'is Blocked when no overflow candidate is writable' {
+        $table = @(@{ Prefix = 'T:\'; Volume = 'VOL-T'; FreeGB = 0.1 }, @{ Prefix = 'K:\'; Volume = 'VOL-K'; FreeGB = 500 })
+        $d = Invoke-Decision -Target 'T:\RustCache\cargo-target' -Table $table -Writable { param($path) $false } -Overflow @('K:\o\t')
+        $d.Action | Should -Be 'Blocked'
+        $d.NewTargetDir | Should -BeNullOrEmpty
+    }
     It 'is Blocked, not an error, when nothing can take the build' {
         $d = Invoke-Decision -Target 'T:\RustCache\cargo-target' -Table @(@{ Prefix = 'T:\'; Volume = 'VOL-T'; FreeGB = 0.1 })
         $d.Action | Should -Be 'Blocked'
@@ -191,6 +211,36 @@ Describe 'Resolve-CargoToolsDiskGuard' {
     }
 }
 
+Describe 'Test-CargoToolsDirectoryWritable' {
+    It 'creates a missing directory and leaves no probe file behind (positive control)' {
+        $dir = Join-Path $TestDrive 'new\overflow\cargo-target'
+        (& $script:module { param($p) Test-CargoToolsDirectoryWritable -Path $p } $dir) | Should -BeTrue
+        Test-Path -LiteralPath $dir -PathType Container | Should -BeTrue
+        @(Get-ChildItem -LiteralPath $dir -Force).Count | Should -Be 0
+    }
+
+    It 'is false for a path whose parent is a file, and says why in the verbose stream' {
+        $blocker = Join-Path $TestDrive 'a-file'
+        [System.IO.File]::WriteAllText($blocker, 'x')
+        $out = & $script:module { param($p) Test-CargoToolsDirectoryWritable -Path $p -Verbose 4>&1 } (Join-Path $blocker 'cargo-target')
+        @($out | Where-Object { $_ -is [bool] })[0] | Should -BeFalse
+        ($out | Where-Object { $_ -is [System.Management.Automation.VerboseRecord] } | Out-String) | Should -Match 'not writable'
+    }
+
+    It 'is false for a directory the user cannot write to' {
+        # A deny ACE on the current user's write rights, removed again in finally so TestDrive can be cleaned up.
+        $dir = Join-Path $TestDrive 'locked'
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+        & icacls $dir /deny "${me}:(OI)(CI)(WD,AD,WA)" | Out-Null
+        try {
+            (& $script:module { param($p) Test-CargoToolsDirectoryWritable -Path $p } (Join-Path $dir 'cargo-target')) | Should -BeFalse
+        } finally {
+            & icacls $dir /remove:d $me | Out-Null
+        }
+        (& $script:module { param($p) Test-CargoToolsDirectoryWritable -Path $p } (Join-Path $dir 'cargo-target')) | Should -BeTrue -Because 'the same path is writable once the deny is removed'
+    }
+}
 Describe 'Get-CargoToolsVolumeInfo' {
     BeforeDiscovery {
         # Root of a fixed local NTFS or ReFS volume other than the one that holds the temp folder, or $null when there is none.
@@ -369,7 +419,7 @@ Describe 'Invoke-CargoToolsDiskGuard' {
     AfterEach { Restore-TestEnv }
 
     function script:Invoke-Guard {
-        & $script:module { param($p) Invoke-CargoToolsDiskGuard -CacheRoot 'T:\RustCache' -GetVolumeInfo $p } $script:Probe
+        & $script:module { param($p) Invoke-CargoToolsDiskGuard -CacheRoot 'T:\RustCache' -GetVolumeInfo $p -TestWritable { $true } } $script:Probe
     }
 
     It 'sets CARGO_TARGET_DIR for this process only when it reroutes' {
@@ -387,7 +437,7 @@ Describe 'Invoke-CargoToolsDiskGuard' {
 
     It 'stays rerouted and warns on every call while the original target is still full' {
         $null = Invoke-Guard -WarningVariable w1 -WarningAction SilentlyContinue
-        $second = & $script:module { param($p) Invoke-CargoToolsDiskGuard -CacheRoot 'T:\RustCache' -GetVolumeInfo $p -WarningVariable w2 -WarningAction SilentlyContinue; $w2 } $script:Probe
+        $second = & $script:module { param($p) Invoke-CargoToolsDiskGuard -CacheRoot 'T:\RustCache' -GetVolumeInfo $p -TestWritable { $true } -WarningVariable w2 -WarningAction SilentlyContinue; $w2 } $script:Probe
         $env:CARGO_TARGET_DIR | Should -Be 'K:\DevCache\cargotools-overflow\cargo-target'
         ($second | Where-Object { $_ -is [System.Management.Automation.WarningRecord] -or $_ -is [string] } | Out-String) | Should -Match 'overflow|K:'
         # The decision judged the ORIGINAL target on the second call, not the overflow dir the first call chose.
@@ -475,7 +525,7 @@ Describe 'Invoke-CargoToolsDiskGuard' {
 
     It 'names each skipped overflow candidate in the verbose stream' {
         $env:CARGOTOOLS_TARGET_OVERFLOW_DIRS = 'Q:\absent\t;K:\DevCache\cargotools-overflow\cargo-target'
-        $out = & $script:module { param($p) Invoke-CargoToolsDiskGuard -CacheRoot 'T:\RustCache' -GetVolumeInfo $p -Verbose 4>&1 3>$null } $script:Probe
+        $out = & $script:module { param($p) Invoke-CargoToolsDiskGuard -CacheRoot 'T:\RustCache' -GetVolumeInfo $p -TestWritable { $true } -Verbose 4>&1 3>$null } $script:Probe
         ($out | Where-Object { $_ -is [System.Management.Automation.VerboseRecord] } | Out-String) | Should -Match "overflow candidate skipped: 'Q:"
     }
 
@@ -526,26 +576,26 @@ Describe 'sticky reroute survives a module re-import and a child process' {
     AfterEach { Restore-TestEnv }
 
     It 'still judges the original target after Import-Module -Force and returns to it when it has room' {
-        $first = & (Get-Module CargoTools) { param($p) Invoke-CargoToolsDiskGuard -CacheRoot 'T:\RustCache' -GetVolumeInfo $p } $script:Probe 3>$null
+        $first = & (Get-Module CargoTools) { param($p) Invoke-CargoToolsDiskGuard -CacheRoot 'T:\RustCache' -GetVolumeInfo $p -TestWritable { $true } } $script:Probe 3>$null
         $first.Action | Should -Be 'Reroute'
 
         # The documented pattern: re-import in the same process. Module state is reset; the environment is not.
         Import-Module (Join-Path (Split-Path -Parent $PSScriptRoot) 'CargoTools.psd1') -Force
         $script:module = Get-Module CargoTools
 
-        $again = & $script:module { param($p) Invoke-CargoToolsDiskGuard -CacheRoot 'T:\RustCache' -GetVolumeInfo $p } $script:Probe 3>&1
+        $again = & $script:module { param($p) Invoke-CargoToolsDiskGuard -CacheRoot 'T:\RustCache' -GetVolumeInfo $p -TestWritable { $true } } $script:Probe 3>&1
         ($again | Where-Object { $_ -is [System.Management.Automation.WarningRecord] } | Out-String) | Should -Match '0\.1 GB free'
         $env:CARGO_TARGET_DIR | Should -Be 'K:\DevCache\cargotools-overflow\cargo-target'
 
         $script:Free.T = 500
-        $back = & $script:module { param($p) Invoke-CargoToolsDiskGuard -CacheRoot 'T:\RustCache' -GetVolumeInfo $p } $script:Probe
+        $back = & $script:module { param($p) Invoke-CargoToolsDiskGuard -CacheRoot 'T:\RustCache' -GetVolumeInfo $p -TestWritable { $true } } $script:Probe
         $back.Action | Should -Be 'Ok'
         $env:CARGO_TARGET_DIR | Should -Be 'T:\RustCache\cargo-target'
         [Environment]::GetEnvironmentVariable('CARGOTOOLS_DISK_GUARD_ORIGINAL_TARGET', 'Process') | Should -BeNullOrEmpty
     }
 
     It 'hands the original target to a child process through the environment' {
-        $null = & $script:module { param($p) Invoke-CargoToolsDiskGuard -CacheRoot 'T:\RustCache' -GetVolumeInfo $p } $script:Probe 3>$null
+        $null = & $script:module { param($p) Invoke-CargoToolsDiskGuard -CacheRoot 'T:\RustCache' -GetVolumeInfo $p -TestWritable { $true } } $script:Probe 3>$null
         $seen = pwsh -NoProfile -Command '$env:CARGOTOOLS_DISK_GUARD_ORIGINAL_TARGET; $env:CARGO_TARGET_DIR'
         $seen[0] | Should -Be 'T:\RustCache\cargo-target'
         $seen[1] | Should -Be 'K:\DevCache\cargotools-overflow\cargo-target'
@@ -572,6 +622,8 @@ Describe 'Initialize-CargoEnv runs the guard' {
         Mock Resolve-CacheRoot -ModuleName CargoTools { $TestDrive }
         Mock Get-MachineConfig -ModuleName CargoTools { @{ CacheRoot = (Join-Path $TestDrive 'RustCache') } }
         Mock Resolve-FreeSccachePort -ModuleName CargoTools { param($DesiredPort) $DesiredPort }
+        # No drive is touched: the real probe would create the overflow folder on K:.
+        Mock Test-CargoToolsDirectoryWritable -ModuleName CargoTools { $true }
     }
     AfterEach {
         Restore-EnvFromSnapshot -Saved $script:SavedForInit -Names @((Get-ChildItem Env:).Name + $script:SavedForInit.Keys | Sort-Object -Unique)

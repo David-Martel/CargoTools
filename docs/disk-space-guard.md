@@ -70,7 +70,10 @@ Be clear about these before relying on the guard:
 `CARGOTOOLS_TARGET_OVERFLOW_DIRS` lists candidate target directories, separated by `;`, most preferred first.
 Without it the only candidate is `%LOCALAPPDATA%\RustCache\cargo-target`.
 
-A candidate is used only when its volume answers, differs from the full target's volume and has at least the warning level\nfree. A drive that does not answer is skipped without an error (and named in the verbose stream), so a USB disk that is\nunplugged or asleep costs nothing:
+A candidate is used only when its volume answers, differs from the full target's volume and has at least the warning level
+free, and it must be writable: the folder is created if missing and a probe file is written and deleted, so a read-only disk or
+a folder without write access is skipped and the next candidate is tried. A drive that does not answer is skipped without an
+error (and named in the verbose stream), so a USB disk that is unplugged or asleep costs nothing:
 
 ```powershell
 # DTM-P1GEN9: prefer the USB SSD (K:), then the system drive.

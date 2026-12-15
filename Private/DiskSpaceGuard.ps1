@@ -16,7 +16,7 @@
       Reroute    free space is below the minimum and the target is one CargoTools manages (under the resolved
                  cache root, or equal to the machine's CargoTargetDir): CARGO_TARGET_DIR is pointed, for this
                  process only, at the first overflow directory whose volume is present, is a different volume
-                 and has at least the warning level free.
+                 and has at least the warning level free and is writable (created if missing, a probe file written and deleted).
       Blocked    free space is below the minimum and nothing could take the build, or the caller chose a target
                  CargoTools does not manage (never moved). The build still runs; the warning names the cause.
       Unmeasured the free space of the target could not be read. Never silent: verbose for every skip, and a
@@ -180,6 +180,34 @@ function Get-CargoToolsVolumeInfo {
     }
 }
 
+function Test-CargoToolsDirectoryWritable {
+    <#
+    .SYNOPSIS
+    $true when the directory exists or can be created and a file can be written and deleted in it.
+    .DESCRIPTION
+    A drive can report plenty of free space and still refuse the build: a read-only USB disk, a folder the user has no
+    write access to, a path whose parent is a file. Choosing such an overflow would trade "disk full" for "access
+    denied" after CARGO_TARGET_DIR had already been changed. The directory is created if missing (Initialize-CargoEnv
+    creates it next anyway), a probe file is written and deleted, and any failure is reported in the verbose stream.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([string]$Path)
+
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    try {
+        $full = Get-CargoToolsNormalizedPath -Path $Path
+        [void][System.IO.Directory]::CreateDirectory($full)
+        $probe = Join-Path $full (".cargotools-write-probe-$PID-$([guid]::NewGuid().ToString('N')).tmp")
+        [System.IO.File]::WriteAllText($probe, 'x')
+        [System.IO.File]::Delete($probe)
+        return $true
+    } catch [System.UnauthorizedAccessException], [System.IO.IOException], [System.NotSupportedException], [System.ArgumentException], [System.Security.SecurityException] {
+        Write-Verbose "[disk-guard] '$Path' is not writable: $($_.Exception.GetType().Name): $($_.Exception.Message)"
+        return $false
+    }
+}
+
 function Format-CargoToolsGB {
     param([int64]$Bytes)
     return ([string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:0.0}', ($Bytes / 1GB))) + ' GB'
@@ -202,7 +230,9 @@ function Resolve-CargoToolsDiskGuard {
         [Parameter(Mandatory)][int64]$WarnFreeBytes,
         [string[]]$OverflowDirs = @(),
         [string[]]$MovableRoots = @(),
-        [scriptblock]$GetVolumeInfo = { param($path) Get-CargoToolsVolumeInfo -Path $path }
+        [scriptblock]$GetVolumeInfo = { param($path) Get-CargoToolsVolumeInfo -Path $path },
+        # Called with a candidate path; $false rejects the candidate (read-only drive, no write access).
+        [scriptblock]$TestWritable = { param($path) Test-CargoToolsDirectoryWritable -Path $path }
     )
 
     $skipped = New-Object System.Collections.Generic.List[string]
@@ -241,6 +271,9 @@ function Resolve-CargoToolsDiskGuard {
         }
         if ([int64]$info.FreeBytes -lt $WarnFreeBytes) {
             $skipped.Add("'$candidate': only $(Format-CargoToolsGB ([int64]$info.FreeBytes)) free"); continue
+        }
+        if (-not (& $TestWritable $candidate)) {
+            $skipped.Add("'$candidate': not writable (read-only drive or no write access)"); continue
         }
         return (& $result 'Reroute' $candidate $free "$lowReason; using '$candidate' ($(Format-CargoToolsGB ([int64]$info.FreeBytes)) free) for this process")
     }
@@ -322,7 +355,8 @@ function Invoke-CargoToolsDiskGuard {
     param(
         [string]$CacheRoot,
         [string]$ManagedTargetDir,
-        [scriptblock]$GetVolumeInfo = { param($path) Get-CargoToolsVolumeInfo -Path $path }
+        [scriptblock]$GetVolumeInfo = { param($path) Get-CargoToolsVolumeInfo -Path $path },
+        [scriptblock]$TestWritable = { param($path) Test-CargoToolsDirectoryWritable -Path $path }
     )
 
     if ($env:CARGOTOOLS_DISK_GUARD -and -not (Test-Truthy $env:CARGOTOOLS_DISK_GUARD)) {
@@ -366,7 +400,7 @@ function Invoke-CargoToolsDiskGuard {
 
         $probe = $GetVolumeInfo
         $decide = {
-            Resolve-CargoToolsDiskGuard -TargetDir $target -MinFreeBytes $min -WarnFreeBytes $warn -OverflowDirs $overflow -MovableRoots $roots -GetVolumeInfo $probe
+            Resolve-CargoToolsDiskGuard -TargetDir $target -MinFreeBytes $min -WarnFreeBytes $warn -OverflowDirs $overflow -MovableRoots $roots -GetVolumeInfo $probe -TestWritable $TestWritable
         }
         $decision = & $decide
 
