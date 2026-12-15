@@ -109,8 +109,19 @@ sccache lets environment variables override the config file per backend. If any 
 
 The state of each server is kept per port (`sccache-remote.server.<port>.json` next to the generated config), so
 a private server on another port cannot hide a change from the shared one. `Get-SccacheRemoteStatus` reports
-the port a wrapped build uses: `SCCACHE_SERVER_PORT`, else the port persisted in
-`<cache root>\sccache\resolved-port.txt`, else 4293.
+the port a wrapped build uses, in this order:
+
+1. a port that `$CARGO_HOME/config` or `$CARGO_HOME/config.toml` forces;
+2. `SCCACHE_SERVER_PORT`;
+3. the port persisted in `<cache root>\sccache\resolved-port.txt`;
+4. 4293.
+
+A forced port is written either as `[env] SCCACHE_SERVER_PORT = { value = "4810", force = true }` or as an
+`[env.SCCACHE_SERVER_PORT]` table with `force = true`. cargo hands that port to rustc, and so to the sccache
+client, whatever the process environment says. `Initialize-CargoEnv` therefore uses it too, and warns when an
+explicit `SCCACHE_SERVER_PORT` disagrees. Without that, the wrapper checked, restarted and stamped one server
+while every compile went to another (gen7, issue #51). When both files exist, cargo reads `config`, so CargoTools
+does too. Project `.cargo/config.toml` files are not checked.
 
 ## Keys that match across hosts
 

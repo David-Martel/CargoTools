@@ -1244,8 +1244,10 @@ function Initialize-CargoEnv {
     if (-not $env:SCCACHE_DIRECT) { $env:SCCACHE_DIRECT = 'true' }
     # The default port is validated and converged on the shared server (a stale/inherited default may sit in
     # a Windows excluded range and break `sccache --start-server` with os error 10013). An explicit
-    # SCCACHE_SERVER_PORT is the caller's choice and is kept; see Set-SccacheServerPortEnv.
-    Set-SccacheServerPortEnv -DefaultPort '4293' -CacheRoot $CacheRoot -SkipValidation:$sccacheDisabled
+    # SCCACHE_SERVER_PORT is the caller's choice and is kept, unless $CARGO_HOME's cargo config forces a port, which
+    # cargo hands to rustc regardless; see Set-SccacheServerPortEnv. CARGO_HOME is settled first for that check.
+    if (-not $env:CARGO_HOME) { $env:CARGO_HOME = if ($mc['CargoHome']) { $mc['CargoHome'] } else { Join-Path $CacheRoot 'cargo-home' } }
+    Set-SccacheServerPortEnv -DefaultPort '4293' -CacheRoot $CacheRoot -CargoHome $env:CARGO_HOME -SkipValidation:$sccacheDisabled
     if (-not $env:SCCACHE_LOG) { $env:SCCACHE_LOG = 'warn' }
     if (-not $env:SCCACHE_ERROR_LOG) { $env:SCCACHE_ERROR_LOG = (Join-Path $CacheRoot 'sccache\error.log') }
     if (-not $env:SCCACHE_NO_DAEMON) { $env:SCCACHE_NO_DAEMON = '0' }
@@ -1320,7 +1322,6 @@ function Initialize-CargoEnv {
     # Use machine-config-aware defaults for shared caches, but keep project target dirs local by default.
     $targetMode = Get-CargoTargetMode
     if (-not $env:CARGO_TARGET_DIR -and $targetMode -eq 'shared') { $env:CARGO_TARGET_DIR = if ($mc['CargoTargetDir']) { $mc['CargoTargetDir'] } else { Join-Path $CacheRoot 'cargo-target' } }
-    if (-not $env:CARGO_HOME) { $env:CARGO_HOME = if ($mc['CargoHome']) { $mc['CargoHome'] } else { Join-Path $CacheRoot 'cargo-home' } }
     if (-not $env:RUSTUP_HOME) { $env:RUSTUP_HOME = if ($mc['RustupHome']) { $mc['RustupHome'] } else { Join-Path $CacheRoot 'rustup' } }
 
     Ensure-Directory -Path $env:SCCACHE_DIR

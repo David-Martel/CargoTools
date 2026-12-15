@@ -371,6 +371,58 @@ Describe 'Initialize-CargoEnv SCCACHE_SERVER_PORT' {
         Initialize-CargoEnv -CacheRoot $script:StateDir
         $env:SCCACHE_SERVER_PORT | Should -Be '4811'
     }
+
+    # Issue #51: cargo applies an [env] entry with force = true over the process environment, so rustc and the
+    # sccache client it runs use that port whatever CargoTools chose. gen7's cargo config forces 4810 while its
+    # resolved-port.txt says 4293: the wrapper checked, restarted and stamped 4293 while every compile went to 4810.
+    Context 'a cargo config that forces SCCACHE_SERVER_PORT' {
+        BeforeEach {
+            New-Item -ItemType Directory -Path $env:CARGO_HOME -Force | Out-Null
+            # TestDrive persists across this Context's tests; a `config` left by one test outranks every later config.toml.
+            Remove-Item -LiteralPath (Join-Path $env:CARGO_HOME 'config'), (Join-Path $env:CARGO_HOME 'config.toml') -ErrorAction SilentlyContinue
+            Set-Content -LiteralPath $script:StateFile -Value '4293' -NoNewline
+            function script:Set-CargoHomeConfig {
+                param([string]$Text, [string]$Name = 'config.toml')
+                Set-Content -LiteralPath (Join-Path $env:CARGO_HOME $Name) -Value $Text -Encoding utf8
+            }
+        }
+
+        It 'uses the forced port instead of the shared state, and leaves the state alone' {
+            Set-CargoHomeConfig "[env]`nSCCACHE_SERVER_PORT = { value = `"4810`", force = true } # pinned"
+            Initialize-CargoEnv -CacheRoot $script:StateDir
+            $env:SCCACHE_SERVER_PORT | Should -Be '4810'
+            (Get-Content -LiteralPath $script:StateFile -Raw).Trim() | Should -Be '4293'
+        }
+        It 'uses the forced port over an explicit SCCACHE_SERVER_PORT and warns' {
+            Set-CargoHomeConfig "[env]`nSCCACHE_SERVER_PORT = { value = `"4810`", force = true }"
+            $env:SCCACHE_SERVER_PORT = '4899'
+            Mock Write-Warning -ModuleName CargoTools {}
+            Initialize-CargoEnv -CacheRoot $script:StateDir
+            $env:SCCACHE_SERVER_PORT | Should -Be '4810'
+            Should -Invoke Write-Warning -ModuleName CargoTools -Times 1 -Exactly -ParameterFilter { $Message -like '*4899*forces 4810*' }
+        }
+        It 'reads the [env.SCCACHE_SERVER_PORT] table form' {
+            Set-CargoHomeConfig "[env.SCCACHE_SERVER_PORT]`nvalue = `"4810`"`nforce = true"
+            Initialize-CargoEnv -CacheRoot $script:StateDir
+            $env:SCCACHE_SERVER_PORT | Should -Be '4810'
+        }
+        It 'reads the legacy extensionless config first, as cargo does when both exist' {
+            Set-CargoHomeConfig "[env]`nSCCACHE_SERVER_PORT = { value = `"4810`", force = true }"
+            Set-CargoHomeConfig "[env]`nSCCACHE_SERVER_PORT = { value = `"4811`", force = true }" -Name 'config'
+            Initialize-CargoEnv -CacheRoot $script:StateDir
+            $env:SCCACHE_SERVER_PORT | Should -Be '4811'
+        }
+        It 'ignores a port the config sets without force (positive control)' {
+            # Without force cargo keeps the process value, which CargoTools always sets, so there is no split.
+            Set-CargoHomeConfig "[env]`nSCCACHE_SERVER_PORT = `"4810`"`nOTHER = { value = `"4810`", force = true }"
+            Initialize-CargoEnv -CacheRoot $script:StateDir
+            $env:SCCACHE_SERVER_PORT | Should -Be '4293'
+        }
+        It 'reports the forced port in Get-SccacheRemoteStatus' {
+            Set-CargoHomeConfig "[env]`nSCCACHE_SERVER_PORT = { value = `"4810`", force = true }"
+            & $script:CargoModule { Get-SccacheRemoteStatusPort } | Should -Be 4810
+        }
+    }
 }
 
 Describe 'Add-RustFlags' {

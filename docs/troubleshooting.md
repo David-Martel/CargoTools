@@ -96,7 +96,7 @@ session come from `tools/Test-CargoToolsInstall.ps1`.
 
 ### SCCACHE_DEAD
 
-**Meaning:** the selected sccache endpoint is unhealthy. The port comes from the current process's `SCCACHE_SERVER_PORT`, or the native default `4226` when unset. Other sccache processes may belong to different endpoints or be compiler clients.
+**Meaning:** the selected sccache endpoint is unhealthy. The port comes from the current process's `SCCACHE_SERVER_PORT`, or the native default `4226` when unset. `Initialize-CargoEnv` sets that variable to the port `$CARGO_HOME`'s cargo config forces, if it forces one (see [remote-sccache.md](remote-sccache.md)), because cargo gives rustc that port regardless. Other sccache processes may belong to different endpoints or be compiler clients.
 
 **When emitted:** During `Initialize-CargoEnv` (startup probe) or after a build failure when `Test-SccacheHealth` reports unhealthy + not running.
 

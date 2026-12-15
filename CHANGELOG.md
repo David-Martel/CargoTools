@@ -1,6 +1,14 @@
 # Changelog
 
 ## Unreleased
+- **Fix: CargoTools manages the sccache server that cargo actually compiles through (#51).** cargo applies an
+  `[env]` entry with `force = true` over the process environment. On gen7, `$CARGO_HOME/config.toml` forced
+  `SCCACHE_SERVER_PORT=4810` while `resolved-port.txt` said 4293, so a session without the user variable checked,
+  restarted and stamped the server on 4293 while every compile went to 4810. `Initialize-CargoEnv` and
+  `Get-SccacheRemoteStatus` now use a port forced by `$CARGO_HOME/config` or `config.toml` (inline or table form,
+  `config` first as cargo does), and warn when an explicit `SCCACHE_SERVER_PORT` disagrees. The forced port is not
+  written to the shared state file. `Tests/SccacheCacheKey.Tests.ps1`: five cases that failed before, with a
+  non-forced key as positive control.
 - **Changed: a wrapped build no longer restarts the shared sccache server on its own (#49).** When the running
   server did not match the remote-cache config, `Start-SccacheServer` stopped and restarted it under the startup
   lock. sccache cannot report compiles in flight, so on gen9 (2026-12-15) the first build after a module update
