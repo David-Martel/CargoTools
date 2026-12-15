@@ -60,11 +60,12 @@ en-US/*.help.txt
 .env.local
 *.local.ps1
 
-# NOTE: Per-machine Private/Environment-<host>.ps1 variants are intentionally
-# TRACKED so build issues on a specific machine can be reproduced. Add new
-# variants with a hyphenated host suffix (e.g. -dtm-p1gen7). Per-machine
-# manifests (CargoTools-<host>.psd1) are not kept: nothing loads one, and the
-# dtm-p1gen7 copy had drifted from CargoTools.psd1 (older exports, no new files).
+# NOTE: No per-machine copies of module files. CargoTools.psm1 dot-sources every
+# Private/*.ps1 on every host in name order, so a Private/Environment-<host>.ps1
+# copy is either replaced by Environment.ps1 (the dtm-p1gen7 one never ran, #48)
+# or replaces it everywhere. Put host-specific behaviour in the one file behind a
+# host check. Per-machine manifests (CargoTools-<host>.psd1) are not kept either:
+# nothing loads one, and the dtm-p1gen7 copy had drifted from CargoTools.psd1.
 
 # Internal helper scripts
 .claude/_run-full-tests.ps1

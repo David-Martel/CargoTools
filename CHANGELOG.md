@@ -1,6 +1,12 @@
 # Changelog
 
 ## Unreleased
+- **Removed: `Private/Environment-dtm-p1gen7.ps1` (#48).** It never ran. The module dot-sources every `Private`
+  file on every host in name order, and `Environment.ps1` loads after it and replaced all 22 of its functions,
+  each one an older, diverged copy. The `.gitignore` note that kept per-host copies "to reproduce a machine's build
+  issues" is replaced: host-specific behaviour goes in the one file behind a host check. The PSScriptAnalyzer step
+  no longer filters the file out, and `Tests/ModuleStructure.Tests.ps1` now scans every source file with no
+  exclusion.
 - **New: `Test-BuildEnvironment` reports another CargoTools that could win on PSModulePath.** PowerShell searches
   `[MyDocuments]\PowerShell\Modules` before `$env:LOCALAPPDATA\PowerShell\Modules`, and Documents is a OneDrive
   folder on the fleet's Windows hosts, so a CargoTools folder there (inert without a manifest, a silent

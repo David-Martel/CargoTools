@@ -8,9 +8,9 @@ files is silently replaced by the later one. On 2026-12-15 Private/ModuleResolut
 the disk guard landed) defined its own Test-CargoToolsPathUnder. That replaced the disk guard's version, which resolves
 a relative path against PowerShell's location, and DiskSpaceGuard.Tests caught only the symptom.
 
-Private/Environment-dtm-p1gen7.ps1 is left out on purpose. It is a whole-file host variant that repeats about 23
-functions of Environment.ps1, which loads after it and replaces every one. That predates this check and is tracked
-separately; listing the one file here keeps the check failing for any new duplicate.
+The same check found Private/Environment-dtm-p1gen7.ps1, a whole-file host copy whose 22 functions Environment.ps1
+replaced on every host, so it never ran (#48, removed). Host-specific behaviour belongs in one file behind a host
+check, so the scan has no exceptions.
 #>
 
 BeforeAll {
@@ -35,10 +35,7 @@ BeforeAll {
 
 Describe 'Module source structure' {
     It 'defines each top-level function in one Private or Public file only' {
-        $hostVariant = 'Environment-dtm-p1gen7.ps1'
-        $all = @(Get-ChildItem -Path (Join-Path $script:Root 'Private'), (Join-Path $script:Root 'Public') -Filter *.ps1 -File)
-        $all.Name | Should -Contain $hostVariant -Because 'drop the exclusion once the host variant is gone'
-        $files = @($all | Where-Object Name -ne $hostVariant | ForEach-Object FullName)
+        $files = @(Get-ChildItem -Path (Join-Path $script:Root 'Private'), (Join-Path $script:Root 'Public') -Filter *.ps1 -File | ForEach-Object FullName)
         $files.Count | Should -BeGreaterThan 10 -Because 'positive control: the scan must see the module source'
         Get-DuplicateTopLevelFunction -Path $files | Should -BeNullOrEmpty
     }
