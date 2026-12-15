@@ -10,6 +10,7 @@ without sccache startup races, file copy corruption, or env var bleed.
 #>
 
 BeforeAll {
+    . (Join-Path $PSScriptRoot 'Support/TestEnvironment.ps1')
     $modulePath = Split-Path -Parent $PSScriptRoot
     Import-Module (Join-Path $modulePath 'CargoTools.psd1') -Force
 
@@ -406,7 +407,7 @@ Describe 'Concurrent sccache startup simulation' {
             Should -Invoke Invoke-SccacheControl -ModuleName CargoTools -Times 0 -Exactly -ParameterFilter { $Command -ne '--show-stats' }
             Should -Invoke Stop-Process -ModuleName CargoTools -Times 0 -Exactly
         } finally {
-            [Environment]::SetEnvironmentVariable('SCCACHE_DISABLE', $savedDisabled)
+            Set-TestEnvVariable -Name 'SCCACHE_DISABLE' -Value $savedDisabled
         }
     }
 

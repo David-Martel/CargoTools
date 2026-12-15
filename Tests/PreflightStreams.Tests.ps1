@@ -14,6 +14,7 @@ BeforeDiscovery {
 }
 
 BeforeAll {
+    . (Join-Path $PSScriptRoot 'Support/TestEnvironment.ps1')
     . (Join-Path $PSScriptRoot 'Support/SccacheRemoteIsolation.ps1'); Enter-SccacheRemoteTestIsolation
     $script:StreamModule = Import-Module (Join-Path (Split-Path -Parent $PSScriptRoot) 'CargoTools.psd1') -Force -PassThru
     $script:StreamChild = Join-Path $TestDrive 'native-stream.cmd'
@@ -56,12 +57,12 @@ exit /b %result%
 
 AfterAll {
     Exit-SccacheRemoteTestIsolation
-    foreach ($name in $script:StreamEnvironmentNames) { [Environment]::SetEnvironmentVariable($name,$script:StreamSavedEnvironment[$name]) }
+    foreach ($name in $script:StreamEnvironmentNames) { Set-TestEnvVariable -Name $name -Value ($script:StreamSavedEnvironment[$name]) }
 }
 
 Describe 'Preflight native output and integer status are independent' -Tag 'Unit' {
     BeforeEach {
-        foreach ($name in $script:StreamEnvironmentNames) { [Environment]::SetEnvironmentVariable($name,$null) }
+        foreach ($name in $script:StreamEnvironmentNames) { Set-TestEnvVariable -Name $name -Value $null }
         $env:PCAI_STREAM_EXIT='0'
         $env:PCAI_STREAM_CHILD=$script:StreamChild
         $script:StreamDirectory=Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))

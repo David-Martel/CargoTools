@@ -20,6 +20,11 @@ or behaves differently.
 #>
 
 BeforeAll {
+    . (Join-Path $PSScriptRoot 'Support/TestEnvironment.ps1')
+    # Snapshot BEFORE the isolation sets CARGOTOOLS_SCCACHE_REMOTE_* : a snapshot taken after it would put those
+    # variables back in AfterAll, after Exit-SccacheRemoteTestIsolation had removed them.
+    $script:SavedEnvironment = @{}
+    Get-ChildItem Env: | ForEach-Object { $script:SavedEnvironment[$_.Name] = $_.Value }
     . (Join-Path $PSScriptRoot 'Support/SccacheRemoteIsolation.ps1'); Enter-SccacheRemoteTestIsolation
     $script:ModuleRoot = Split-Path -Parent $PSScriptRoot
     Import-Module (Join-Path $script:ModuleRoot 'CargoTools.psd1') -Force
@@ -29,19 +34,17 @@ BeforeAll {
 
     function Read-Call { Get-Content -LiteralPath $script:Log | ForEach-Object { $_ | ConvertFrom-Json } | Select-Object -Last 1 }
 
-    $script:SavedEnvironment = @{}
-    Get-ChildItem Env: | ForEach-Object { $script:SavedEnvironment[$_.Name] = $_.Value }
 }
 
 AfterAll {
     Exit-SccacheRemoteTestIsolation
     foreach ($item in @(Get-ChildItem Env:)) {
         if (-not $script:SavedEnvironment.ContainsKey($item.Name)) {
-            [Environment]::SetEnvironmentVariable($item.Name, [NullString]::Value)
+            Set-TestEnvVariable -Name $item.Name -Value $null
         }
     }
     foreach ($item in $script:SavedEnvironment.GetEnumerator()) {
-        [Environment]::SetEnvironmentVariable($item.Key, $item.Value)
+        Set-TestEnvVariable -Name $item.Key -Value $item.Value
     }
 }
 
@@ -259,9 +262,9 @@ Describe 'Initialize-CargoEnv wrapper spelling' {
     }
     AfterEach {
         foreach ($item in @(Get-ChildItem Env:)) {
-            if (-not $script:SavedForInit.ContainsKey($item.Name)) { [Environment]::SetEnvironmentVariable($item.Name, [NullString]::Value) }
+            if (-not $script:SavedForInit.ContainsKey($item.Name)) { Set-TestEnvVariable -Name $item.Name -Value $null }
         }
-        foreach ($item in $script:SavedForInit.GetEnumerator()) { [Environment]::SetEnvironmentVariable($item.Key, $item.Value) }
+        foreach ($item in $script:SavedForInit.GetEnumerator()) { Set-TestEnvVariable -Name $item.Key -Value $item.Value }
     }
 
     It 'rewrites a full-path CARGO_BUILD_RUSTC_WRAPPER for sccache to the bare name' {
@@ -313,9 +316,9 @@ Describe 'Initialize-CargoEnv SCCACHE_SERVER_PORT' {
     }
     AfterEach {
         foreach ($item in @(Get-ChildItem Env:)) {
-            if (-not $script:SavedForPort.ContainsKey($item.Name)) { [Environment]::SetEnvironmentVariable($item.Name, [NullString]::Value) }
+            if (-not $script:SavedForPort.ContainsKey($item.Name)) { Set-TestEnvVariable -Name $item.Name -Value $null }
         }
-        foreach ($item in $script:SavedForPort.GetEnumerator()) { [Environment]::SetEnvironmentVariable($item.Key, $item.Value) }
+        foreach ($item in $script:SavedForPort.GetEnumerator()) { Set-TestEnvVariable -Name $item.Key -Value $item.Value }
     }
 
     It 'keeps an explicit port when the shared state names another usable port' {

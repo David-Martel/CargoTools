@@ -2,6 +2,7 @@
 # All lifecycle calls use mocked external boundaries. Only the listener tests
 # bind real sockets, on ephemeral ports owned and closed by this test process.
 BeforeAll {
+    . (Join-Path $PSScriptRoot 'Support/TestEnvironment.ps1')
     Import-Module (Join-Path (Split-Path -Parent $PSScriptRoot) 'CargoTools.psd1') -Force
     $module = Get-Module CargoTools
     $script:Health = & $module { ${function:Test-SccacheHealth} }
@@ -28,8 +29,8 @@ Describe 'Selected sccache endpoint lifecycle' {
         }
     }
     AfterEach {
-        [Environment]::SetEnvironmentVariable('SCCACHE_SERVER_PORT', $script:SavedPort)
-        [Environment]::SetEnvironmentVariable('SCCACHE_DISABLE', $script:SavedDisable)
+        Set-TestEnvVariable -Name 'SCCACHE_SERVER_PORT' -Value $script:SavedPort
+        Set-TestEnvVariable -Name 'SCCACHE_DISABLE' -Value $script:SavedDisable
         Should -Invoke Stop-Process -ModuleName CargoTools -Times 0 -Exactly
         Should -Invoke Resolve-UserScript -ModuleName CargoTools -Times 0 -Exactly
     }
@@ -254,7 +255,7 @@ Describe 'Bounded native sccache control client' {
             $script:ProcessFixture.StartInfo.EnvironmentVariables.ContainsKey('SCCACHE_SERVER_UDS') | Should -BeFalse
             $env:SCCACHE_SERVER_UDS | Should -Be 'fixture-unrelated.sock'
         } finally {
-            [Environment]::SetEnvironmentVariable('SCCACHE_SERVER_UDS', $beforeSocket)
+            Set-TestEnvVariable -Name 'SCCACHE_SERVER_UDS' -Value $beforeSocket
         }
         $script:ProcessFixture.StartInfo.FileName | Should -Be 'fixture-sccache.exe'
         $script:ProcessFixture.StartInfo.Arguments | Should -Be '--show-stats'

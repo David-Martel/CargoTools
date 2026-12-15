@@ -16,6 +16,7 @@ drive letter that is verified to be unused; "mapped" uses a temporary subst driv
 #>
 
 BeforeAll {
+    . (Join-Path $PSScriptRoot 'Support/TestEnvironment.ps1')
     $modulePath = Split-Path -Parent $PSScriptRoot
     Import-Module (Join-Path $modulePath 'CargoTools.psd1') -Force
     $script:module = Get-Module CargoTools
@@ -40,7 +41,7 @@ BeforeAll {
 
 AfterAll {
     foreach ($name in $script:savedEnv.Keys) {
-        [Environment]::SetEnvironmentVariable($name, $script:savedEnv[$name], 'Process')
+        Set-TestEnvVariable -Name $name -Value ($script:savedEnv[$name])
     }
 }
 
@@ -163,7 +164,7 @@ Describe 'Resolve-CargoToolsUnavailableCacheValue' {
 Describe 'Repair-CargoToolsCacheEnvironment' {
     BeforeEach {
         foreach ($name in 'CARGO_HOME', 'RUSTUP_HOME', 'SCCACHE_DIR') {
-            [Environment]::SetEnvironmentVariable($name, $null, 'Process')
+            Set-TestEnvVariable -Name $name -Value $null
         }
     }
 
