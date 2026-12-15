@@ -37,7 +37,7 @@ AfterAll {
     Exit-SccacheRemoteTestIsolation
     foreach ($item in @(Get-ChildItem Env:)) {
         if (-not $script:SavedEnvironment.ContainsKey($item.Name)) {
-            [Environment]::SetEnvironmentVariable($item.Name, $null)
+            [Environment]::SetEnvironmentVariable($item.Name, [NullString]::Value)
         }
     }
     foreach ($item in $script:SavedEnvironment.GetEnumerator()) {
@@ -259,7 +259,7 @@ Describe 'Initialize-CargoEnv wrapper spelling' {
     }
     AfterEach {
         foreach ($item in @(Get-ChildItem Env:)) {
-            if (-not $script:SavedForInit.ContainsKey($item.Name)) { [Environment]::SetEnvironmentVariable($item.Name, $null) }
+            if (-not $script:SavedForInit.ContainsKey($item.Name)) { [Environment]::SetEnvironmentVariable($item.Name, [NullString]::Value) }
         }
         foreach ($item in $script:SavedForInit.GetEnumerator()) { [Environment]::SetEnvironmentVariable($item.Key, $item.Value) }
     }
@@ -313,7 +313,7 @@ Describe 'Initialize-CargoEnv SCCACHE_SERVER_PORT' {
     }
     AfterEach {
         foreach ($item in @(Get-ChildItem Env:)) {
-            if (-not $script:SavedForPort.ContainsKey($item.Name)) { [Environment]::SetEnvironmentVariable($item.Name, $null) }
+            if (-not $script:SavedForPort.ContainsKey($item.Name)) { [Environment]::SetEnvironmentVariable($item.Name, [NullString]::Value) }
         }
         foreach ($item in $script:SavedForPort.GetEnumerator()) { [Environment]::SetEnvironmentVariable($item.Key, $item.Value) }
     }

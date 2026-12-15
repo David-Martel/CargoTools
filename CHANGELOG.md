@@ -1,6 +1,23 @@
 # Changelog
 
 ## Unreleased
+- **Feature: a free-space guard for the target drive.** On 2026-12-14 `T:` reached 0.0 GB free and every build on
+  DTM-P1GEN9 died with `os error 112` or `LNK1318`. `Initialize-CargoEnv` now checks the drive that holds
+  `CARGO_TARGET_DIR` before creating it: below 20 GB it warns, below 10 GB it points the process at the first
+  optional overflow directory (`CARGOTOOLS_TARGET_OVERFLOW_DIRS`, default
+  `%LOCALAPPDATA%\RustCache\cargo-target`) whose drive is present and has room, and when nothing can take the
+  build it says so. Process scope only; only a target under the cache root or the machine's `CargoTargetDir` is
+  moved (paths compared normalized); an overflow must be on a different volume (measured with
+  `GetDiskFreeSpaceEx`, junctions and mount points followed); an absent overflow drive is skipped. A reroute is
+  re-decided on every call and returns to the original target when it has room. Unmeasurable targets warn.
+  Local target mode, `CARGO_HOME` and `SCCACHE_DIR` are not guarded. `CARGOTOOLS_DISK_GUARD_TRIM=1` (opt-in) first removes incremental session dirs idle
+  for two days. Off with `CARGOTOOLS_DISK_GUARD=0`. See `docs/disk-space-guard.md`; tests in
+  `Tests/DiskSpaceGuard.Tests.ps1`.
+  While rerouted, the process returns to the original only at or above the warning level and otherwise stays on the
+  overflow while it has the minimum free (no flapping around the minimum, no return to an unplugged or nearly full
+  drive). A relative target is resolved against PowerShell's current location. The free-space probes load from their
+  own cached assembly checked by type name, so a long-lived session holding an older helper library still gets them.
+  An overflow candidate must also be writable (folder created, probe file written and deleted), or the next one is tried.
 - **Perf: `Initialize-RustDefaults -Scope Cargo` removes the legacy dev-profile dependency overrides.**
   `[profile.dev.package."*"] opt-level = 2, debug = false` and `opt-level = 3` for syn, quote and proc-macro2
   are removed only when a section holds exactly those values and types, matched case-sensitively, so a custom

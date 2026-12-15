@@ -150,6 +150,58 @@ namespace CargoTools
 '@
 
 
+# The target-drive guard's free-space and volume probes live in their own assembly, not in the helpers above: a
+# long-lived session (an editor host, a service) may already hold an older CargoTools.ShellEscape from before these
+# existed, and a type name that is loaded cannot be redefined. Each source is cached and loaded on its own, keyed by
+# its own hash, so a missing DiskSpace type is detected and repaired without touching the other helpers.
+$script:CargoToolsDiskSpaceSource = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace CargoTools
+{
+    /// <summary>
+    /// Free space and volume identity of an existing path, for the target-drive guard.
+    /// GetDiskFreeSpaceEx follows junctions and volume mount points, which DriveInfo does not.
+    /// Both calls return a sentinel (-1 or null) on failure so the caller can tell "unknown" from "full".
+    /// </summary>
+    public static class DiskSpace
+    {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool GetDiskFreeSpaceEx(string directory, out ulong freeToCaller, out ulong total, out ulong totalFree);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool GetVolumePathName(string path, StringBuilder volumePathName, int bufferLength);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool GetVolumeNameForVolumeMountPoint(string mountPoint, StringBuilder volumeName, int bufferLength);
+
+        /// <summary>Bytes available to the calling user on the volume that holds an existing directory, or -1.</summary>
+        public static long FreeBytes(string existingDirectory)
+        {
+            ulong free, total, totalFree;
+            if (!GetDiskFreeSpaceEx(existingDirectory, out free, out total, out totalFree)) return -1;
+            return free > long.MaxValue ? long.MaxValue : (long)free;
+        }
+
+        /// <summary>
+        /// Identity of the volume that holds an existing path: its \\?\Volume{guid}\ name when it has one, else its
+        /// mount point (a network share has no GUID name). Two paths on one volume give the same string, whatever
+        /// letter or folder mounts it. Null on failure.
+        /// </summary>
+        public static string VolumeId(string existingPath)
+        {
+            var mount = new StringBuilder(1024);
+            if (!GetVolumePathName(existingPath, mount, mount.Capacity)) return null;
+            var guid = new StringBuilder(1024);
+            if (GetVolumeNameForVolumeMountPoint(mount.ToString(), guid, guid.Capacity)) return guid.ToString();
+            return mount.ToString();
+        }
+    }
+}
+'@
+
 function Import-CargoToolsNativeHelpers {
     <#
     .SYNOPSIS
@@ -165,9 +217,13 @@ function Import-CargoToolsNativeHelpers {
     #>
     [CmdletBinding()]
     [OutputType([string])]
-    param([string]$Source = $script:CargoToolsNativeSource)
+    param(
+        [string]$Source = $script:CargoToolsNativeSource,
+        # A type the source defines; the source is loaded only when this one is missing.
+        [string]$TypeName = 'CargoTools.ShellEscape'
+    )
 
-    $typeName = 'CargoTools.ShellEscape'
+    $typeName = $TypeName
     if (([System.Management.Automation.PSTypeName]$typeName).Type) { return 'present' }
 
     $cacheDir = if ($env:CARGOTOOLS_NATIVE_CACHE) { $env:CARGOTOOLS_NATIVE_CACHE }
@@ -212,6 +268,8 @@ function Import-CargoToolsNativeHelpers {
 }
 
 $script:CargoToolsNativeLoad = Import-CargoToolsNativeHelpers
+# Loaded separately and checked by type name, so a session that already holds an older ShellEscape still gets DiskSpace.
+$script:CargoToolsDiskSpaceLoad = Import-CargoToolsNativeHelpers -Source $script:CargoToolsDiskSpaceSource -TypeName 'CargoTools.DiskSpace'
 function Test-Truthy {
     param([string]$Value)
     if ([string]::IsNullOrWhiteSpace($Value)) { return $false }

@@ -30,6 +30,10 @@ read that file and load it with `Assembly.Load(byte[])`.
   in-memory `Add-Type`, and if that fails too, to the PowerShell fallbacks the callers already had.
   `$script:CargoToolsNativeLoad` records which path was taken (`present`, `cache`, `compiled-cache`,
   `inline`, `unavailable`).
+* **Separate assemblies per source.** The free-space probes used by the target-drive guard (`CargoTools.DiskSpace`, see
+  [disk-space-guard.md](disk-space-guard.md)) are a second source with their own hash and cache file, and the loader
+  checks each by type name. A long-lived session that already holds an older `CargoTools.ShellEscape` therefore still
+  loads `DiskSpace`; a loaded type name cannot be redefined, so one combined source would never have been loaded there.
 * **Override.** `CARGOTOOLS_NATIVE_CACHE` names another directory (the tests use it).
 
 The cache directory is under the user's profile, the same trust level as the module files themselves.

@@ -42,6 +42,7 @@ function global:Add-Type { `$global:AddTypeCalls++; Microsoft.PowerShell.Utility
 Import-Module '$($script:ModuleManifest)' -Force
 `$module = Get-Module CargoTools
 `$how = & `$module { `$script:CargoToolsNativeLoad }
+`$diskHow = & `$module { `$script:CargoToolsDiskSpaceLoad }
 `$copyDir = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory(`$copyDir)
 `$src = Join-Path `$copyDir 'a.txt'; [IO.File]::WriteAllText(`$src, 'payload')
@@ -49,6 +50,8 @@ Import-Module '$($script:ModuleManifest)' -Force
 Remove-Item -LiteralPath `$copyDir -Recurse -Force
 [pscustomobject]@{
     How = `$how
+    DiskSpaceHow = `$diskHow
+    DiskFreeOk = ([CargoTools.DiskSpace]::FreeBytes((Get-Location).Path) -gt 0)
     AddTypeCalls = `$global:AddTypeCalls
     Quote = [CargoTools.ShellEscape]::QuoteArg("it's a b")
     Join = [CargoTools.ShellEscape]::JoinArgs([string[]]@('x', 'y z', ''))
@@ -77,13 +80,17 @@ Describe 'CargoTools native helper cache' -Tag 'Unit', 'NativeCache' -Skip:([Env
             $cold = Invoke-ImportChild -Host_ pwsh -Cache $script:Cache
             $cold.How | Should -Be 'compiled-cache'
             $cold.AddTypeCalls | Should -BeGreaterThan 0 -Because 'a cold import must compile, or the warm assertion below proves nothing'
-            @(Get-ChildItem -LiteralPath $script:Cache -Filter 'CargoTools.Native-*-core.dll').Count | Should -Be 1
+            # Two sources, two cache files: the shell helpers and the DiskSpace probes (see docs/native-helper-cache.md).
+            @(Get-ChildItem -LiteralPath $script:Cache -Filter 'CargoTools.Native-*-core.dll').Count | Should -Be 2
+            $cold.DiskSpaceHow | Should -Be 'compiled-cache'
+            $cold.DiskFreeOk | Should -BeTrue
         }
 
         It 'loads the cached assembly without calling Add-Type on a warm import' {
             [void](Invoke-ImportChild -Host_ pwsh -Cache $script:Cache)
             $warm = Invoke-ImportChild -Host_ pwsh -Cache $script:Cache
             $warm.How | Should -Be 'cache'
+            $warm.DiskSpaceHow | Should -Be 'cache'
             $warm.AddTypeCalls | Should -Be 0
             $warm.Quote | Should -Be "'it'`"'`"'s a b'"
         }
@@ -106,10 +113,14 @@ Describe 'CargoTools native helper cache' -Tag 'Unit', 'NativeCache' -Skip:([Env
 
         It 'recovers when the cached assembly is damaged' {
             [void](Invoke-ImportChild -Host_ pwsh -Cache $script:Cache)
-            $dll = Get-ChildItem -LiteralPath $script:Cache -Filter 'CargoTools.Native-*-core.dll' | Select-Object -First 1
-            [IO.File]::WriteAllBytes($dll.FullName, [byte[]](1..64))
+            # Damage every cached assembly: each source is cached on its own and must recover on its own.
+            $dlls = @(Get-ChildItem -LiteralPath $script:Cache -Filter 'CargoTools.Native-*-core.dll')
+            $dlls.Count | Should -Be 2
+            foreach ($dll in $dlls) { [IO.File]::WriteAllBytes($dll.FullName, [byte[]](1..64)) }
             $damaged = Invoke-ImportChild -Host_ pwsh -Cache $script:Cache
             $damaged.How | Should -Be 'inline'
+            $damaged.DiskSpaceHow | Should -Be 'inline'
+            $damaged.DiskFreeOk | Should -BeTrue
             $damaged.AddTypeCalls | Should -BeGreaterThan 0
             $damaged.CopyOk | Should -BeTrue
             $damaged.Quote | Should -Be "'it'`"'`"'s a b'"
@@ -127,9 +138,10 @@ Describe 'CargoTools native helper cache' -Tag 'Unit', 'NativeCache' -Skip:([Env
             $cold.How | Should -Be 'compiled-cache'
             $warm = Invoke-ImportChild -Host_ powershell -Cache $script:Cache
             $warm.How | Should -Be 'cache'
+            $warm.DiskSpaceHow | Should -Be 'cache'
             $warm.AddTypeCalls | Should -Be 0
             $warm.CopyOk | Should -BeTrue
-            @(Get-ChildItem -LiteralPath $script:Cache -Filter 'CargoTools.Native-*-desktop.dll').Count | Should -Be 1
+            @(Get-ChildItem -LiteralPath $script:Cache -Filter 'CargoTools.Native-*-desktop.dll').Count | Should -Be 2
         }
 
         It 'does not reuse a cache that PowerShell 7 wrote into the same directory' -Skip:(-not $script:HasPwsh) {
