@@ -10,7 +10,6 @@
 $script:CargoToolsNativeSource = @'
 using System;
 using System.IO;
-using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -139,6 +138,29 @@ namespace CargoTools
         }
     }
 
+    public class CopyResult
+    {
+        public string Source { get; set; }
+        public string Destination { get; set; }
+        public bool Success { get; set; }
+        public int Attempts { get; set; }
+        public string LastError { get; set; }
+    }
+}
+'@
+
+
+# The target-drive guard's free-space and volume probes live in their own assembly, not in the helpers above: a
+# long-lived session (an editor host, a service) may already hold an older CargoTools.ShellEscape from before these
+# existed, and a type name that is loaded cannot be redefined. Each source is cached and loaded on its own, keyed by
+# its own hash, so a missing DiskSpace type is detected and repaired without touching the other helpers.
+$script:CargoToolsDiskSpaceSource = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace CargoTools
+{
     /// <summary>
     /// Free space and volume identity of an existing path, for the target-drive guard.
     /// GetDiskFreeSpaceEx follows junctions and volume mount points, which DriveInfo does not.
@@ -177,18 +199,8 @@ namespace CargoTools
             return mount.ToString();
         }
     }
-
-    public class CopyResult
-    {
-        public string Source { get; set; }
-        public string Destination { get; set; }
-        public bool Success { get; set; }
-        public int Attempts { get; set; }
-        public string LastError { get; set; }
-    }
 }
 '@
-
 
 function Import-CargoToolsNativeHelpers {
     <#
@@ -205,9 +217,13 @@ function Import-CargoToolsNativeHelpers {
     #>
     [CmdletBinding()]
     [OutputType([string])]
-    param([string]$Source = $script:CargoToolsNativeSource)
+    param(
+        [string]$Source = $script:CargoToolsNativeSource,
+        # A type the source defines; the source is loaded only when this one is missing.
+        [string]$TypeName = 'CargoTools.ShellEscape'
+    )
 
-    $typeName = 'CargoTools.ShellEscape'
+    $typeName = $TypeName
     if (([System.Management.Automation.PSTypeName]$typeName).Type) { return 'present' }
 
     $cacheDir = if ($env:CARGOTOOLS_NATIVE_CACHE) { $env:CARGOTOOLS_NATIVE_CACHE }
@@ -252,6 +268,8 @@ function Import-CargoToolsNativeHelpers {
 }
 
 $script:CargoToolsNativeLoad = Import-CargoToolsNativeHelpers
+# Loaded separately and checked by type name, so a session that already holds an older ShellEscape still gets DiskSpace.
+$script:CargoToolsDiskSpaceLoad = Import-CargoToolsNativeHelpers -Source $script:CargoToolsDiskSpaceSource -TypeName 'CargoTools.DiskSpace'
 function Test-Truthy {
     param([string]$Value)
     if ([string]::IsNullOrWhiteSpace($Value)) { return $false }

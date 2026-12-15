@@ -11,6 +11,8 @@
 
       Ok         free space is at or above the warning level; nothing changes.
       Warn       free space is below the warning level (twice the minimum) but at or above the minimum.
+      Stay       (only while rerouted) the original is below the warning level, but the overflow directory is still
+                 measurable with at least the minimum free: the process stays on it (hysteresis, see below).
       Reroute    free space is below the minimum and the target is one CargoTools manages (under the resolved
                  cache root, or equal to the machine's CargoTargetDir): CARGO_TARGET_DIR is pointed, for this
                  process only, at the first overflow directory whose volume is present, is a different volume
@@ -21,8 +23,12 @@
                  warning when a configured target cannot be measured.
       Skip       no target is set (the project's own target directory is not guarded; see the docs).
 
-    The reroute is sticky for the process (and its children) and is re-decided on every call: the original target is kept in the environment, and
-    a later call returns to it as soon as it has room again, while every call made during a reroute warns.
+    The reroute is sticky for the process (and its children) and is re-decided on every call: the original target is
+    kept in the environment, and every call made during a reroute warns. Hysteresis: the process returns to the original
+    ONLY when it is at or above the warning level (Ok). While it is below that (Warn, Blocked, Unmeasured), the process
+    stays on the overflow directory as long as that is measurable with at least the minimum free, so a target hovering
+    around the minimum, an unplugged T: or an overflow that shrank below the warning level does not flip the build
+    between volumes or send it back to a full drive.
 
     Measurement: free space comes from GetDiskFreeSpaceEx on the nearest existing ancestor of the path, which
     follows junctions and volume mount points (System.IO.DriveInfo does not). Volumes are compared by their
@@ -55,6 +61,9 @@
 $script:DiskGuardOriginalVar = 'CARGOTOOLS_DISK_GUARD_ORIGINAL_TARGET'
 $script:DiskGuardReroutedVar = 'CARGOTOOLS_DISK_GUARD_REROUTED_TARGET'
 
+# Set once per process when the native probe type is missing, so the fallback warns once and not on every call.
+$script:DiskSpaceMissingWarned = $false
+
 function Clear-CargoToolsDiskGuardState {
     foreach ($name in $script:DiskGuardOriginalVar, $script:DiskGuardReroutedVar) {
         [Environment]::SetEnvironmentVariable($name, [NullString]::Value, 'Process')
@@ -65,13 +74,26 @@ function Get-CargoToolsNormalizedPath {
     <#
     .SYNOPSIS
     Absolute path with forward slashes, '.', '..' and a trailing separator removed; the input when it cannot be parsed.
+    .DESCRIPTION
+    A relative path is resolved against PowerShell's current location, not the process working directory:
+    [System.IO.Path]::GetFullPath uses the folder the process started in, which Set-Location does not change (after
+    Set-Location T:\RustCache the relative 'cargo-target' was measured on C:). cargo itself runs in PowerShell's
+    location, so that is the folder a relative CARGO_TARGET_DIR means. A path on a drive PowerShell does not know
+    (an unplugged disk) cannot be resolved that way and falls back to GetFullPath, which is exact for an absolute path.
     #>
     [CmdletBinding()]
     param([string]$Path)
 
     if ([string]::IsNullOrWhiteSpace($Path)) { return $Path }
     try {
-        $full = [System.IO.Path]::GetFullPath($Path)
+        $resolved = $Path
+        try {
+            $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+        } catch [System.Management.Automation.RuntimeException] {
+            # Unknown drive or provider (for example an unmounted K:): an absolute path needs no session state.
+            Write-Verbose "[disk-guard] '$Path' is not resolvable in this session ($($_.Exception.GetType().Name)); using the path as written"
+        }
+        $full = [System.IO.Path]::GetFullPath($resolved)
         $root = [System.IO.Path]::GetPathRoot($full)
         if ($full.Length -gt $root.Length) { $full = $full.TrimEnd('\', '/') }
         return $full
@@ -95,6 +117,15 @@ function Test-CargoToolsPathUnder {
     if ([string]::Equals($p, $r, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
     $prefix = if ($r.EndsWith('\')) { $r } else { $r + '\' }
     return $p.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Test-CargoToolsDiskSpaceAvailable {
+    # True when the native probe type is loaded (see Import-CargoToolsNativeHelpers in Private/Common.ps1). A function so
+    # a test can simulate its absence.
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param()
+    return [bool]([System.Management.Automation.PSTypeName]'CargoTools.DiskSpace').Type
 }
 
 function Get-CargoToolsVolumeInfo {
@@ -124,7 +155,7 @@ function Get-CargoToolsVolumeInfo {
         return $null
     }
 
-    if (([System.Management.Automation.PSTypeName]'CargoTools.DiskSpace').Type) {
+    if (Test-CargoToolsDiskSpaceAvailable) {
         $free = [CargoTools.DiskSpace]::FreeBytes($existing)
         $volume = [CargoTools.DiskSpace]::VolumeId($existing)
         if ($free -lt 0 -or -not $volume) {
@@ -134,7 +165,10 @@ function Get-CargoToolsVolumeInfo {
         return [pscustomobject]@{ Volume = $volume; FreeBytes = [int64]$free; Path = $existing }
     }
 
-    Write-Verbose '[disk-guard] CargoTools.DiskSpace is not loaded; using DriveInfo, which does not follow junctions or mount points'
+    if (-not $script:DiskSpaceMissingWarned) {
+        $script:DiskSpaceMissingWarned = $true
+        Write-Warning '[disk-guard] CargoTools.DiskSpace could not be loaded (no C# compiler, or a damaged native cache); measuring with DriveInfo, which does not follow junctions or volume mount points, so a target reached through a link may be measured on the wrong volume.'
+    }
     try {
         $root = [System.IO.Path]::GetPathRoot($existing)
         $info = New-Object System.IO.DriveInfo($root)
@@ -345,6 +379,20 @@ function Invoke-CargoToolsDiskGuard {
             }
         }
 
+        # Hysteresis: while rerouted, go back to the original ONLY when it is at or above the warning level (Ok).
+        # Anything else (Warn, Blocked, Unmeasured, or a different overflow chosen) keeps the process on the overflow
+        # directory while that is measurable and has at least the minimum free, so a target hovering around the
+        # minimum, an unplugged T:, or an overflow that has shrunk below the warning level does not flip the build
+        # between volumes (each flip is a cold target directory) or send it back to the full drive.
+        if ($state -and $decision.Action -ne 'Ok') {
+            $overflowInfo = & $GetVolumeInfo $state.Rerouted
+            if ($overflowInfo -and [int64]$overflowInfo.FreeBytes -ge $min) {
+                $originalNow = if ($null -ne $decision.FreeBytes) { "$(Format-CargoToolsGB ([int64]$decision.FreeBytes)) free" } else { 'cannot be measured' }
+                $stayReason = "original target '$target' is still below the warning level ($originalNow); staying on '$($state.Rerouted)' ($(Format-CargoToolsGB ([int64]$overflowInfo.FreeBytes)) free)"
+                $decision = [pscustomobject]@{ Action = 'Stay'; TargetDir = $target; NewTargetDir = $state.Rerouted; FreeBytes = $decision.FreeBytes; Reason = $stayReason; Skipped = $decision.Skipped }
+            }
+        }
+
         foreach ($skip in $decision.Skipped) { Write-Verbose "[disk-guard] overflow candidate skipped: $skip" }
 
         switch ($decision.Action) {
@@ -355,6 +403,11 @@ function Invoke-CargoToolsDiskGuard {
                 $msg = "$($decision.Reason). A cold target directory rebuilds from sccache where it can."
                 Write-Warning "[disk-guard] $msg"
                 Write-CargoToolsDiskGuardStatus -Type 'Warning' -Message $msg
+            }
+            'Stay' {
+                # The reroute is still in force: the state is kept and warned about on every call.
+                Write-Warning "[disk-guard] $($decision.Reason)."
+                Write-CargoToolsDiskGuardStatus -Type 'Warning' -Message $decision.Reason
             }
             'Warn' {
                 if ($state) { $env:CARGO_TARGET_DIR = $target; Clear-CargoToolsDiskGuardState }

@@ -17,14 +17,21 @@ directory. Code: [`Private/DiskSpaceGuard.ps1`](../Private/DiskSpaceGuard.ps1). 
 | below the minimum, target inside the cache root or equal to or inside the machine's `CargoTargetDir` | `Reroute` | `CARGO_TARGET_DIR` points at the first overflow directory on a different volume with at least the warning level free; one warning says so |
 | below the minimum, nothing can take the build, or the target is not one CargoTools manages | `Blocked` | one warning that names the cause (`os error 112`), so a later failure is not a mystery; the build still runs |
 | free space of the target cannot be read (drive not mounted, not ready, access refused) | `Unmeasured` | a warning that the target is not guarded; the build still runs |
+| rerouted, and the original is still below the warning level, but the overflow is measurable with at least the minimum free | `Stay` | the process stays on the overflow; one warning per call |
 | no `CARGO_TARGET_DIR` is set | `Skip` | a verbose line |
 
 The change is for the current process only. The user and machine environment are never written.
 
 **Sticky, re-decided reroute.** The first reroute remembers the original target in a process variable. Every later
 call (each `Initialize-CargoEnv` in the same process) judges the original target again, warns again while the
-reroute is still needed, and puts `CARGO_TARGET_DIR` back as soon as the original has room. A caller who sets a
-different `CARGO_TARGET_DIR` in between drops the remembered state.
+reroute is still needed, and puts `CARGO_TARGET_DIR` back only when the original is at or above the warning level.
+A caller who sets a different `CARGO_TARGET_DIR` in between drops the remembered state.
+
+**Hysteresis.** While rerouted, `Warn`, `Blocked` and `Unmeasured` on the original all mean `Stay`, as long as the
+overflow directory is measurable with at least the minimum free. A target hovering around the minimum (9.9, 10.1,
+9.9 GB), an unplugged `T:`, or an overflow that has shrunk below the warning level therefore does not flip the build
+between volumes (every flip is a cold target directory) or send it back to the drive that is nearly full. If the
+overflow is itself below the minimum or unreadable, the normal decision applies again.
 
 **Managed targets.** A target is moved only when it equals or lies below the resolved cache root (the one
 `Initialize-CargoEnv` uses, for example `T:\RustCache` or `%LOCALAPPDATA%\RustCache`) or the machine's
@@ -32,9 +39,11 @@ different `CARGO_TARGET_DIR` in between drops the remembered state.
 separator do not matter, and a sibling such as `T:\RustCacheOther` is not managed. A target the caller chose
 elsewhere is never moved (the same rule `Repair-CargoToolsCacheEnvironment` follows for an unmounted cache drive).
 
+**Relative paths** are resolved against PowerShell's current location, not the folder the process started in (`[System.IO.Path]::GetFullPath` uses the latter, and `Set-Location` does not change it), because that is where cargo runs.
+
 **Measurement.** Free space comes from `GetDiskFreeSpaceEx` on the nearest existing ancestor of the path, so a
 target that does not exist yet is measured on the volume that would hold it, and junctions and volume mount points
-are followed. Volumes are compared by `GetVolumePathName` plus the volume GUID name, so a second path onto the full
+are followed (`CargoTools.DiskSpace`, loaded from its own cached assembly; see [native-helper-cache.md](native-helper-cache.md)). If it cannot be loaded the guard falls back to `System.IO.DriveInfo`, which does not follow links, and warns once per process. Volumes are compared by `GetVolumePathName` plus the volume GUID name, so a second path onto the full
 volume (another letter, a mount point, a junction) is never accepted as an overflow.
 
 **Never silent.** Every skipped overflow candidate is named in the verbose stream (`-Verbose`), an unmeasurable

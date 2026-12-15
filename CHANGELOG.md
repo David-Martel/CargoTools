@@ -13,6 +13,10 @@
   Local target mode, `CARGO_HOME` and `SCCACHE_DIR` are not guarded. `CARGOTOOLS_DISK_GUARD_TRIM=1` (opt-in) first removes incremental session dirs idle
   for two days. Off with `CARGOTOOLS_DISK_GUARD=0`. See `docs/disk-space-guard.md`; tests in
   `Tests/DiskSpaceGuard.Tests.ps1`.
+  While rerouted, the process returns to the original only at or above the warning level and otherwise stays on the
+  overflow while it has the minimum free (no flapping around the minimum, no return to an unplugged or nearly full
+  drive). A relative target is resolved against PowerShell's current location. The free-space probes load from their
+  own cached assembly checked by type name, so a long-lived session holding an older helper library still gets them.
 - **Perf: `Initialize-RustDefaults -Scope Cargo` removes the legacy dev-profile dependency overrides.**
   `[profile.dev.package."*"] opt-level = 2, debug = false` and `opt-level = 3` for syn, quote and proc-macro2
   are removed only when a section holds exactly those values and types, matched case-sensitively, so a custom

@@ -192,6 +192,22 @@ Describe 'Resolve-CargoToolsDiskGuard' {
 }
 
 Describe 'Get-CargoToolsVolumeInfo' {
+    BeforeDiscovery {
+        # Root of a fixed local NTFS or ReFS volume other than the one that holds the temp folder, or $null when there is none.
+        # The format filter keeps cloud-sync mounts (Google Drive, Dropbox), which also report 'Fixed', out of the test.
+        $tempRoot = [System.IO.Path]::GetPathRoot([System.IO.Path]::GetTempPath())
+        $script:OtherVolumeRoot = [System.IO.DriveInfo]::GetDrives() |
+            Where-Object { $_.DriveType -eq 'Fixed' -and $_.IsReady -and $_.Name -ne $tempRoot -and $_.DriveFormat -in 'NTFS', 'ReFS' } |
+            Select-Object -First 1 -ExpandProperty Name
+    }
+    BeforeAll {
+        # BeforeDiscovery values do not reach the run phase, so the same lookup is repeated here.
+        $tempRoot = [System.IO.Path]::GetPathRoot([System.IO.Path]::GetTempPath())
+        $script:OtherVolumeRoot = [System.IO.DriveInfo]::GetDrives() |
+            Where-Object { $_.DriveType -eq 'Fixed' -and $_.IsReady -and $_.Name -ne $tempRoot -and $_.DriveFormat -in 'NTFS', 'ReFS' } |
+            Select-Object -First 1 -ExpandProperty Name
+    }
+
     It 'reports a volume id and positive free bytes for a present drive (positive control)' {
         $info = & $script:module { param($p) Get-CargoToolsVolumeInfo -Path $p } $env:SystemDrive
         $info.FreeBytes | Should -BeGreaterThan 0
@@ -219,19 +235,90 @@ Describe 'Get-CargoToolsVolumeInfo' {
         $info | Should -BeNullOrEmpty
     }
 
-    It 'follows a junction to the volume that holds its target' -Skip:(-not (Test-Path -LiteralPath 'C:\')) {
-        # Source of truth is the junction's target: same volume here, but the call must resolve through the link.
-        $target = Join-Path $TestDrive 'real'
-        $link = Join-Path $TestDrive 'link'
-        New-Item -ItemType Directory -Path $target -Force | Out-Null
-        New-Item -ItemType Junction -Path $link -Target $target | Out-Null
-        $viaLink = & $script:module { param($p) Get-CargoToolsVolumeInfo -Path $p } (Join-Path $link 'cargo-target')
-        $direct = & $script:module { param($p) Get-CargoToolsVolumeInfo -Path $p } $target
-        $viaLink.Volume | Should -Be $direct.Volume
+    It 'resolves a relative path against PowerShell''s current location, not the process working directory' {
+        # [IO.Path]::GetFullPath('cargo-target') uses the folder the process started in; Set-Location does not change it.
+        # After Set-Location T:\RustCache the relative 'cargo-target' was measured on C:.
+        $processDir = [System.IO.Directory]::GetCurrentDirectory()
+        $here = (Get-Item -LiteralPath $TestDrive).FullName
+        $here.TrimEnd('\') | Should -Not -Be $processDir.TrimEnd('\') -Because 'the test is vacuous if the process folder is already $TestDrive'
+        Push-Location -LiteralPath $TestDrive
+        try {
+            $normalized = & $script:module { Get-CargoToolsNormalizedPath -Path 'cargo-target' }
+            $info = & $script:module { Get-CargoToolsVolumeInfo -Path 'cargo-target' }
+            $under = & $script:module { param($root) Test-CargoToolsPathUnder -Path 'cargo-target' -Root $root } $here
+        } finally { Pop-Location }
+        $normalized | Should -Be (Join-Path $here 'cargo-target')
+        $info.Path | Should -Be $here.TrimEnd('\')
+        $under | Should -BeTrue
+    }
+
+    It 'resolves a relative path differently from two different current locations (positive control)' {
+        $a = Join-Path $TestDrive 'a'; $b = Join-Path $TestDrive 'b'
+        New-Item -ItemType Directory -Path $a, $b -Force | Out-Null
+        Push-Location -LiteralPath $a; try { $na = & $script:module { Get-CargoToolsNormalizedPath -Path 'cargo-target' } } finally { Pop-Location }
+        Push-Location -LiteralPath $b; try { $nb = & $script:module { Get-CargoToolsNormalizedPath -Path 'cargo-target' } } finally { Pop-Location }
+        $na | Should -Not -Be $nb
+    }
+
+    It 'follows a junction to a DIFFERENT volume and measures the volume that holds its target' -Skip:(-not $script:OtherVolumeRoot) {
+        # The link lives on the TestDrive volume and points at the root of another fixed volume. DriveInfo, which only
+        # looks at the drive letter of the path it is given, would report the link's own volume; GetDiskFreeSpaceEx and
+        # GetVolumePathName follow the junction. Reverting to DriveInfo fails this test.
+        $link = Join-Path $TestDrive 'link-to-other-volume'
+        New-Item -ItemType Junction -Path $link -Target $script:OtherVolumeRoot | Out-Null
+        try {
+            $probe = { param($p) Get-CargoToolsVolumeInfo -Path $p }
+            $own = & $script:module $probe $TestDrive
+            $other = & $script:module $probe $script:OtherVolumeRoot
+            $viaLink = & $script:module $probe (Join-Path $link 'cargo-target')
+        } finally {
+            # Remove the junction itself, non-recursively, BEFORE Pester deletes TestDrive: a recursive delete that
+            # followed the link would walk the other volume.
+            [System.IO.Directory]::Delete($link)
+        }
+        Test-Path -LiteralPath $script:OtherVolumeRoot | Should -BeTrue -Because 'removing the junction must not touch its target'
+        $own.Volume | Should -Not -Be $other.Volume -Because 'the two volumes must differ for this test to mean anything'
+        $viaLink.Volume | Should -Be $other.Volume
+        $viaLink.Volume | Should -Not -Be $own.Volume
         $viaLink.FreeBytes | Should -BeGreaterThan 0
+        # The free space is the other volume's, not the TestDrive volume's: they differ by far more than a build moves.
+        [math]::Abs($viaLink.FreeBytes - $other.FreeBytes) | Should -BeLessThan ([math]::Abs($viaLink.FreeBytes - $own.FreeBytes) + 1GB)
+    }
+
+    It 'warns once, not on every call, when CargoTools.DiskSpace is unavailable and falls back to DriveInfo' {
+        & $script:module { $script:DiskSpaceMissingWarned = $false }
+        Mock Test-CargoToolsDiskSpaceAvailable -ModuleName CargoTools { $false }
+        try {
+            $out = & $script:module { $null = Get-CargoToolsVolumeInfo -Path $args[0]; $null = Get-CargoToolsVolumeInfo -Path $args[0] } $env:SystemDrive 3>&1
+            $warnings = @($out | Where-Object { $_ -is [System.Management.Automation.WarningRecord] })
+            $warnings.Count | Should -Be 1
+            $warnings[0].Message | Should -Match 'CargoTools\.DiskSpace could not be loaded'
+            # The fallback still measures the drive.
+            (& $script:module { Get-CargoToolsVolumeInfo -Path $args[0] } $env:SystemDrive 3>$null).FreeBytes | Should -BeGreaterThan 0
+        } finally { & $script:module { $script:DiskSpaceMissingWarned = $false } }
     }
 }
 
+Describe 'native helper loading when an older helper library is already loaded' {
+    It 'still loads CargoTools.DiskSpace in a session that already holds CargoTools.ShellEscape' {
+        # A long-lived session (an editor host, a service) can hold a CargoTools.ShellEscape from before DiskSpace
+        # existed; a loaded type name cannot be redefined, so a loader that only checked ShellEscape would never load
+        # DiskSpace and silently lose the junction-aware measurement. Run in a child so this session is untouched.
+        $cache = Join-Path $TestDrive 'native-cache'
+        $psd1 = Join-Path (Split-Path -Parent $PSScriptRoot) 'CargoTools.psd1'
+        $script = @"
+Add-Type -TypeDefinition 'namespace CargoTools { public static class ShellEscape { public static string Old() { return "old"; } } }'
+Import-Module '$psd1' -Force
+`$loaded = & (Get-Module CargoTools) { `$script:CargoToolsNativeLoad + '|' + `$script:CargoToolsDiskSpaceLoad }
+`$free = [CargoTools.DiskSpace]::FreeBytes((Get-Location).Path)
+"`$loaded|`$free"
+"@
+        $env:CARGOTOOLS_NATIVE_CACHE = $cache
+        try { $out = & pwsh -NoProfile -Command $script 2>&1 } finally { [Environment]::SetEnvironmentVariable('CARGOTOOLS_NATIVE_CACHE', [NullString]::Value, 'Process') }
+        $last = [string]($out | Select-Object -Last 1)
+        $last | Should -Match '^present\|(cache|compiled-cache|inline)\|\d+$' -Because ($out | Out-String)
+    }
+}
 Describe 'Invoke-CargoToolsIncrementalTrim' {
     BeforeEach {
         $script:root = Join-Path $TestDrive 'target'
@@ -273,8 +360,9 @@ Describe 'Invoke-CargoToolsDiskGuard' {
         $script:Free = @{ T = 0.1; K = 500 }
         $script:Probe = {
             param($path)
-            if ($path -like 'T:*') { [pscustomobject]@{ Volume = 'VOL-T'; FreeBytes = [int64]($script:Free.T * 1GB); Path = $path } }
-            elseif ($path -like 'K:*') { [pscustomobject]@{ Volume = 'VOL-K'; FreeBytes = [int64]($script:Free.K * 1GB); Path = $path } }
+            # A $null entry in the table means the drive cannot be measured (unplugged, asleep).
+            if ($path -like 'T:*') { if ($null -eq $script:Free.T) { $null } else { [pscustomobject]@{ Volume = 'VOL-T'; FreeBytes = [int64]($script:Free.T * 1GB); Path = $path } } }
+            elseif ($path -like 'K:*') { if ($null -eq $script:Free.K) { $null } else { [pscustomobject]@{ Volume = 'VOL-K'; FreeBytes = [int64]($script:Free.K * 1GB); Path = $path } } }
             else { $null }
         }
     }
@@ -317,6 +405,60 @@ Describe 'Invoke-CargoToolsDiskGuard' {
         (Invoke-Guard 3>$null).Action | Should -Be 'Reroute'
     }
 
+    # Hysteresis: while rerouted, return to the original ONLY at or above the warning level (20 GB here).
+    It 'stays on the overflow when the original is full and the overflow has shrunk to 15 GB (above the minimum, below the warning level)' {
+        $null = Invoke-Guard 3>$null
+        $overflow = 'K:\DevCache\cargotools-overflow\cargo-target'
+        $env:CARGO_TARGET_DIR | Should -Be $overflow
+        $script:Free.K = 15
+        $r = Invoke-Guard 3>$null
+        $r.Action | Should -Be 'Stay'
+        $env:CARGO_TARGET_DIR | Should -Be $overflow -Because 'going back would put the build on the drive that is 0.1 GB from full'
+        # Positive control: with the overflow below the minimum there is nowhere better to be than the original.
+        $script:Free.K = 5
+        $script:Free.T = 15
+        $r2 = Invoke-Guard 3>$null
+        $r2.Action | Should -Be 'Warn'
+        $env:CARGO_TARGET_DIR | Should -Be 'T:\RustCache\cargo-target'
+    }
+
+    It 'stays on the overflow while the original drive is unplugged' {
+        $null = Invoke-Guard 3>$null
+        $overflow = 'K:\DevCache\cargotools-overflow\cargo-target'
+        $script:Free.T = $null
+        $r = Invoke-Guard 3>&1
+        ($r | Where-Object { $_ -is [System.Management.Automation.WarningRecord] } | Out-String) | Should -Match 'cannot be measured'
+        $env:CARGO_TARGET_DIR | Should -Be $overflow
+        # And once T: is back with room, the build returns to it.
+        $script:Free.T = 500
+        (Invoke-Guard).Action | Should -Be 'Ok'
+        $env:CARGO_TARGET_DIR | Should -Be 'T:\RustCache\cargo-target'
+    }
+
+    It 'does not flap when the original hovers around the minimum (9.9, 10.1, 9.9 GB)' {
+        $overflow = 'K:\DevCache\cargotools-overflow\cargo-target'
+        $script:Free.T = 9.9
+        (Invoke-Guard 3>$null).Action | Should -Be 'Reroute'
+        $env:CARGO_TARGET_DIR | Should -Be $overflow
+        $script:Free.T = 10.1
+        (Invoke-Guard 3>$null).Action | Should -Be 'Stay'
+        $env:CARGO_TARGET_DIR | Should -Be $overflow -Because '10.1 GB is above the minimum but below the 20 GB warning level'
+        $script:Free.T = 9.9
+        (Invoke-Guard 3>$null).Action | Should -Be 'Stay'
+        $env:CARGO_TARGET_DIR | Should -Be $overflow
+        $script:Free.T = 20.5
+        (Invoke-Guard).Action | Should -Be 'Ok'
+        $env:CARGO_TARGET_DIR | Should -Be 'T:\RustCache\cargo-target'
+    }
+
+    It 'warns on every call while it stays' {
+        $null = Invoke-Guard 3>$null
+        $script:Free.T = 15
+        foreach ($i in 1..2) {
+            $w = Invoke-Guard 3>&1
+            @($w | Where-Object { $_ -is [System.Management.Automation.WarningRecord] }).Count | Should -BeGreaterThan 0
+        }
+    }
     It 'drops the sticky state when the caller sets another CARGO_TARGET_DIR meanwhile' {
         $null = Invoke-Guard 3>$null
         $env:CARGO_TARGET_DIR = 'T:\RustCache\caller-choice'
@@ -392,7 +534,7 @@ Describe 'sticky reroute survives a module re-import and a child process' {
         $script:module = Get-Module CargoTools
 
         $again = & $script:module { param($p) Invoke-CargoToolsDiskGuard -CacheRoot 'T:\RustCache' -GetVolumeInfo $p } $script:Probe 3>&1
-        ($again | Where-Object { $_ -is [System.Management.Automation.WarningRecord] } | Out-String) | Should -Match 'only 0\.1 GB free'
+        ($again | Where-Object { $_ -is [System.Management.Automation.WarningRecord] } | Out-String) | Should -Match '0\.1 GB free'
         $env:CARGO_TARGET_DIR | Should -Be 'K:\DevCache\cargotools-overflow\cargo-target'
 
         $script:Free.T = 500
