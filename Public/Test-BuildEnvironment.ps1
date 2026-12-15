@@ -236,6 +236,15 @@ function Test-BuildEnvironment {
         }
     }
 
+    # --- Which CargoTools PowerShell loads ---
+    try {
+        $resolution = Test-CargoToolsModuleResolution
+        $results['ModuleResolution'] = if ($resolution.Ok) { 'one CargoTools wins on PSModulePath' } else { "$($resolution.Findings.Count) finding(s)" }
+        foreach ($f in $resolution.Findings) { $issues += "[$($f.Kind)] $($f.Message)" }
+    } catch {
+        $results['ModuleResolution'] = "check failed: $($_.Exception.Message)"
+    }
+
     # --- Output ---
     Write-Host ''
     Write-Host '=== Rust Build Environment ===' -ForegroundColor Cyan

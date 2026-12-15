@@ -12,8 +12,8 @@ function Get-CargoToolsPsd1Path {
     $candidates = @(
         $env:CARGOTOOLS_MANIFEST,
         (Join-Path (Split-Path -Parent $PSScriptRoot) 'CargoTools.psd1'),
-        (Join-Path $env:USERPROFILE 'Documents\PowerShell\Modules\CargoTools\CargoTools.psd1'),
         (Join-Path $env:LOCALAPPDATA 'PowerShell\Modules\CargoTools\CargoTools.psd1'),
+        (Join-Path $env:USERPROFILE 'Documents\PowerShell\Modules\CargoTools\CargoTools.psd1'),
         (Join-Path $env:USERPROFILE 'OneDrive\Documents\PowerShell\Modules\CargoTools\CargoTools.psd1')
     ) | Where-Object { $_ }
     foreach ($c in $candidates) {
@@ -249,8 +249,8 @@ function Import-CargoToolsResilient {
     $candidates = @(
         $env:CARGOTOOLS_MANIFEST,
         (Join-Path (Split-Path -Parent $PSScriptRoot) 'CargoTools.psd1'),
-        (Join-Path $env:USERPROFILE 'Documents\PowerShell\Modules\CargoTools\CargoTools.psd1'),
         (Join-Path $env:LOCALAPPDATA 'PowerShell\Modules\CargoTools\CargoTools.psd1'),
+        (Join-Path $env:USERPROFILE 'Documents\PowerShell\Modules\CargoTools\CargoTools.psd1'),
         (Join-Path $env:USERPROFILE 'OneDrive\Documents\PowerShell\Modules\CargoTools\CargoTools.psd1')
     ) | Where-Object { $_ } | Select-Object -Unique
 

@@ -1,6 +1,17 @@
 # Changelog
 
 ## Unreleased
+- **New: `Test-BuildEnvironment` reports another CargoTools that could win on PSModulePath.** PowerShell searches
+  `[MyDocuments]\PowerShell\Modules` before `$env:LOCALAPPDATA\PowerShell\Modules`, and Documents is a OneDrive
+  folder on the fleet's Windows hosts, so a CargoTools folder there (inert without a manifest, a silent
+  replacement once a sync restores one) goes unnoticed. The new `ModuleResolution` line and the `Shadowed`,
+  `SyncedCopy` and `LoadedSynced` entries under Issues name both folders. A junction to the loaded copy counts as
+  that copy. Nothing is deleted. The README and troubleshooting guide now say to clone into
+  `$env:LOCALAPPDATA\PowerShell\Modules`, and the wrappers look there before Documents.
+  `Tests/ModuleResolution.Tests.ps1`: 14 tests on a fake PSModulePath, each finding with a positive control.
+  `Tests/ModuleStructure.Tests.ps1` fails when two module source files define the same function: the module
+  dot-sources them in name order, so the later one silently wins (a helper here first replaced the disk guard's
+  `Test-CargoToolsPathUnder`).
 - **Fix: a build that cannot see the host's remote-sccache config no longer switches the fleet store off.** The
   host config was read from `$HOME`, but the generated config and stamps live in the shared
   `%LOCALAPPDATA%\CargoTools`. Agent sessions redirect `HOME` and `USERPROFILE`, so their builds found no config and

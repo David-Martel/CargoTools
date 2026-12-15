@@ -47,7 +47,7 @@ Each section below documents one diagnostic code: what it means, when the wrappe
    ```
    or
    ```powershell
-   PS C:\> git clone <repo-url> "$HOME\Documents\PowerShell\Modules\CargoTools"
+   PS C:\> git clone <repo-url> "$env:LOCALAPPDATA\PowerShell\Modules\CargoTools"
    ```
 3. If installed but not found, set the override:
    ```powershell
@@ -57,7 +57,7 @@ Each section below documents one diagnostic code: what it means, when the wrappe
 
 ### ONEDRIVE_LOCK
 
-**Meaning:** The module's `.psd1` or a `Private/*.ps1` file is currently locked by OneDrive sync. The CargoTools repo lives under `~/Documents/PowerShell/Modules/CargoTools`, which is OneDrive-synced on most installs.
+**Meaning:** The module's `.psd1` or a `Private/*.ps1` file is currently locked by OneDrive sync. A CargoTools copy under `~/Documents/PowerShell/Modules` is OneDrive-synced on most installs, which is why the maintained copy lives under `$env:LOCALAPPDATA\PowerShell\Modules` (see "Module resolution" below).
 
 **When emitted:** During `Import-Module`, when PowerShell encounters a sharing violation reading a module file.
 
@@ -70,9 +70,29 @@ Each section below documents one diagnostic code: what it means, when the wrappe
 1. Pause OneDrive sync (system tray -> OneDrive -> Pause syncing -> 2 hours).
 2. Mark the module folder as "Always keep on this device" so OneDrive doesn't free files mid-import:
    ```powershell
-   PS C:\> attrib -p "$HOME\Documents\PowerShell\Modules\CargoTools\*" /s
+   PS C:\> attrib -p "$env:LOCALAPPDATA\PowerShell\Modules\CargoTools\*" /s
    ```
 3. As a one-shot fix, copy the module to `$LOCALAPPDATA\PowerShell\Modules\CargoTools` and set `CARGOTOOLS_MODULE_PATH` to point there. That copy is not OneDrive-managed.
+
+### Module resolution: another CargoTools wins
+
+**Meaning:** `Test-BuildEnvironment` (the `ModuleResolution` line and the `[Shadowed]`, `[SyncedCopy]` or `[LoadedSynced]`
+entries under Issues) found a second CargoTools folder on `PSModulePath`, or a copy under Documents or OneDrive.
+
+**Why it matters:** PowerShell 7 adds `[MyDocuments]\PowerShell\Modules` (Windows PowerShell 5.1 adds
+`\WindowsPowerShell\Modules`) and searches it before `$env:LOCALAPPDATA\PowerShell\Modules`. Documents is redirected to
+OneDrive on every Windows host here, so a CargoTools folder there is synced to all of them. Without a manifest it is inert;
+once a sync restores `CargoTools.psd1` it silently replaces the maintained copy on every host.
+
+| Finding | What it says | What to do |
+|---|---|---|
+| `Shadowed` | A copy with a manifest is earlier on `PSModulePath` than the loaded one. | Remove or move that copy, or load the right one with `CARGOTOOLS_MODULE_PATH`. |
+| `SyncedCopy` | A copy sits under Documents or OneDrive (with or without a manifest). | Remove it on one host by hand; a delete there syncs to every host, so check that nothing links into it first. |
+| `LoadedSynced` | The loaded copy itself is under Documents or OneDrive. | Reinstall under `$env:LOCALAPPDATA\PowerShell\Modules`. |
+
+Never link or junction a repository into the OneDrive module path: a synced delete follows the link and removes the repository's
+tracked files. A link to the loaded copy from a non-synced folder is the same copy and is not reported. The same facts per
+session come from `tools/Test-CargoToolsInstall.ps1`.
 
 ### SCCACHE_DEAD
 
