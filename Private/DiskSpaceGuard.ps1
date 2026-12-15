@@ -6,27 +6,36 @@
     A full target drive does not fail a build cleanly: rustc and the linker die partway with os error 112
     (disk full) or LNK1318/LNK1140, usually after minutes of work. On 2026-12-14 T: reached 0.0 GB free and
     every Rust build on DTM-P1GEN9 failed that way. Initialize-CargoEnv now calls Invoke-CargoToolsDiskGuard
-    before the target directory is created, which checks the free space and then:
+    before the target directory is created, which measures the free space of the volume that holds the target
+    and then decides:
 
-      Ok       free space is at or above the warning level; nothing changes.
-      Warn     free space is below the warning level (twice the minimum) but still at or above the minimum.
-      Reroute  free space is below the minimum and the target is in the RustCache layout CargoTools creates
-               (<drive>:\RustCache or below): CARGO_TARGET_DIR is pointed, for this process only, at the first
-               overflow directory whose drive is present and has at least the warning level free.
-      Blocked  free space is below the minimum and nothing could take the build (or the caller chose a
-               target outside the RustCache layout, which is never moved). The build still runs; the warning
-               names the cause, so an os error 112 later is not a mystery.
-      Skip     no target set, or the free space cannot be read (UNC path, drive not mounted).
+      Ok         free space is at or above the warning level; nothing changes.
+      Warn       free space is below the warning level (twice the minimum) but at or above the minimum.
+      Reroute    free space is below the minimum and the target is one CargoTools manages (under the resolved
+                 cache root, or equal to the machine's CargoTargetDir): CARGO_TARGET_DIR is pointed, for this
+                 process only, at the first overflow directory whose volume is present, is a different volume
+                 and has at least the warning level free.
+      Blocked    free space is below the minimum and nothing could take the build, or the caller chose a target
+                 CargoTools does not manage (never moved). The build still runs; the warning names the cause.
+      Unmeasured the free space of the target could not be read. Never silent: verbose for every skip, and a
+                 warning when a configured target cannot be measured.
+      Skip       no target is set (the project's own target directory is not guarded; see the docs).
 
-    An overflow drive is optional by design: a USB disk can be unplugged or asleep, so a candidate whose
-    drive does not answer, or has too little room, is skipped without an error. The decision function is
-    pure (the free-space probe is injected) so tests never fill a drive.
+    The reroute is sticky for the process (and its children) and is re-decided on every call: the original target is kept in the environment, and
+    a later call returns to it as soon as it has room again, while every call made during a reroute warns.
+
+    Measurement: free space comes from GetDiskFreeSpaceEx on the nearest existing ancestor of the path, which
+    follows junctions and volume mount points (System.IO.DriveInfo does not). Volumes are compared by their
+    volume identity (GetVolumePathName, then the volume GUID name), so a second path onto the same full volume
+    is never chosen as an overflow. The probe is injected so tests never fill a drive.
+
+    An overflow drive is optional by design: a USB disk can be unplugged or asleep, so a candidate that cannot
+    be measured, or has too little room, is skipped without an error.
 
     Nothing is deleted unless the caller sets CARGOTOOLS_DISK_GUARD_TRIM=1, and then only incremental
-    compilation session directories older than two days (Invoke-CargoToolsIncrementalTrim). Those hold no
-    result that cannot be rebuilt from source, and unlike deps/ and build/ they are never linked into a
-    finished artifact. Last-access time is not used to judge age: Windows updates it lazily, and a measured
-    sample of 40,000 files in the shared target showed no access time later than its write time.
+    compilation session directories older than two days (Invoke-CargoToolsIncrementalTrim). Last-access time
+    is not used to judge age: Windows updates it lazily, and a measured sample of 40,000 files in the shared
+    target showed no access time later than its write time.
 
     Settings, all read from the process environment:
       CARGOTOOLS_DISK_GUARD=0                 turns the guard off
@@ -34,28 +43,105 @@
       CARGOTOOLS_TARGET_OVERFLOW_DIRS         ';'-separated candidate target dirs, most preferred first
                                               (default: %LOCALAPPDATA%\RustCache\cargo-target)
       CARGOTOOLS_DISK_GUARD_TRIM=1            trim old incremental session dirs before deciding
+
+    Not covered (see docs/disk-space-guard.md): a project-local target directory (CARGO_TARGET_DIR unset),
+    CARGO_HOME and SCCACHE_DIR.
 #>
 
-function Get-CargoToolsFreeBytes {
+# While a reroute is active the original CARGO_TARGET_DIR is kept in two PROCESS environment variables, not in a
+# module variable: Import-Module -Force resets module state, and a child process inherits the rerouted
+# CARGO_TARGET_DIR, so only the environment survives both. The pair is trusted only while CARGO_TARGET_DIR still
+# equals the rerouted value, so a caller who sets another target drops it.
+$script:DiskGuardOriginalVar = 'CARGOTOOLS_DISK_GUARD_ORIGINAL_TARGET'
+$script:DiskGuardReroutedVar = 'CARGOTOOLS_DISK_GUARD_REROUTED_TARGET'
+
+function Clear-CargoToolsDiskGuardState {
+    foreach ($name in $script:DiskGuardOriginalVar, $script:DiskGuardReroutedVar) {
+        [Environment]::SetEnvironmentVariable($name, [NullString]::Value, 'Process')
+    }
+}
+
+function Get-CargoToolsNormalizedPath {
     <#
     .SYNOPSIS
-    Free bytes on the drive that holds -Path, or $null when that cannot be known.
+    Absolute path with forward slashes, '.', '..' and a trailing separator removed; the input when it cannot be parsed.
+    #>
+    [CmdletBinding()]
+    param([string]$Path)
+
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $Path }
+    try {
+        $full = [System.IO.Path]::GetFullPath($Path)
+        $root = [System.IO.Path]::GetPathRoot($full)
+        if ($full.Length -gt $root.Length) { $full = $full.TrimEnd('\', '/') }
+        return $full
+    } catch [System.ArgumentException], [System.NotSupportedException], [System.IO.PathTooLongException], [System.Security.SecurityException] {
+        Write-Verbose "[disk-guard] path '$Path' could not be normalized: $($_.Exception.Message)"
+        return $Path
+    }
+}
+
+function Test-CargoToolsPathUnder {
+    <#
+    .SYNOPSIS
+    $true when -Path is -Root or lies below it, comparing normalized absolute paths without case.
+    #>
+    [CmdletBinding()]
+    param([string]$Path, [string]$Root)
+
+    if ([string]::IsNullOrWhiteSpace($Path) -or [string]::IsNullOrWhiteSpace($Root)) { return $false }
+    $p = Get-CargoToolsNormalizedPath -Path $Path
+    $r = Get-CargoToolsNormalizedPath -Path $Root
+    if ([string]::Equals($p, $r, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    $prefix = if ($r.EndsWith('\')) { $r } else { $r + '\' }
+    return $p.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Get-CargoToolsVolumeInfo {
+    <#
+    .SYNOPSIS
+    Volume identity and free bytes for the volume that holds -Path, or $null when it cannot be measured.
     .DESCRIPTION
-    $null (not 0, not an exception) for a UNC path, an unmounted drive letter, or a drive that is not ready,
-    so a caller can tell "unknown" from "full".
+    Measures the nearest existing ancestor of -Path, so a target directory that does not exist yet is measured
+    on the volume it would be created on. GetDiskFreeSpaceEx follows junctions and volume mount points. When the
+    native helper type is not loaded (an older assembly in the same session), falls back to System.IO.DriveInfo,
+    which does not follow them, and says so in the verbose stream.
     #>
     [CmdletBinding()]
     [OutputType([object])]
     param([string]$Path)
 
     if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
+    $full = Get-CargoToolsNormalizedPath -Path $Path
+    $existing = $full
+    while ($existing -and -not (Test-Path -LiteralPath $existing -PathType Container)) {
+        $parent = Split-Path -Path $existing -Parent
+        if (-not $parent -or $parent -eq $existing) { $existing = $null; break }
+        $existing = $parent
+    }
+    if (-not $existing) {
+        Write-Verbose "[disk-guard] no existing ancestor of '$Path'; the drive is not present or not ready"
+        return $null
+    }
+
+    if (([System.Management.Automation.PSTypeName]'CargoTools.DiskSpace').Type) {
+        $free = [CargoTools.DiskSpace]::FreeBytes($existing)
+        $volume = [CargoTools.DiskSpace]::VolumeId($existing)
+        if ($free -lt 0 -or -not $volume) {
+            Write-Verbose "[disk-guard] GetDiskFreeSpaceEx/GetVolumePathName failed for '$existing' (win32 error $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
+            return $null
+        }
+        return [pscustomobject]@{ Volume = $volume; FreeBytes = [int64]$free; Path = $existing }
+    }
+
+    Write-Verbose '[disk-guard] CargoTools.DiskSpace is not loaded; using DriveInfo, which does not follow junctions or mount points'
     try {
-        $root = [System.IO.Path]::GetPathRoot($Path)
-        if ([string]::IsNullOrEmpty($root) -or $root.StartsWith('\\')) { return $null }
+        $root = [System.IO.Path]::GetPathRoot($existing)
         $info = New-Object System.IO.DriveInfo($root)
         if (-not $info.IsReady) { return $null }
-        return [int64]$info.AvailableFreeSpace
-    } catch {
+        return [pscustomobject]@{ Volume = $root.ToUpperInvariant(); FreeBytes = [int64]$info.AvailableFreeSpace; Path = $existing }
+    } catch [System.ArgumentException], [System.IO.IOException], [System.UnauthorizedAccessException] {
+        Write-Verbose "[disk-guard] DriveInfo failed for '$existing': $($_.Exception.Message)"
         return $null
     }
 }
@@ -68,7 +154,12 @@ function Format-CargoToolsGB {
 function Resolve-CargoToolsDiskGuard {
     <#
     .SYNOPSIS
-    Pure decision for the target-drive guard. Returns Action, TargetDir, NewTargetDir, FreeBytes and Reason.
+    Pure decision for the target-drive guard. Returns Action, TargetDir, NewTargetDir, FreeBytes, Reason, Skipped.
+    .PARAMETER MovableRoots
+    Directories CargoTools manages: a target equal to or below one of them may be moved. Normally the resolved
+    cache root and the machine's CargoTargetDir.
+    .PARAMETER GetVolumeInfo
+    Returns an object with Volume and FreeBytes for a path, or $null when it cannot be measured.
     #>
     [CmdletBinding()]
     param(
@@ -76,40 +167,48 @@ function Resolve-CargoToolsDiskGuard {
         [Parameter(Mandatory)][int64]$MinFreeBytes,
         [Parameter(Mandatory)][int64]$WarnFreeBytes,
         [string[]]$OverflowDirs = @(),
-        [scriptblock]$GetFreeBytes = { param($path) Get-CargoToolsFreeBytes -Path $path }
+        [string[]]$MovableRoots = @(),
+        [scriptblock]$GetVolumeInfo = { param($path) Get-CargoToolsVolumeInfo -Path $path }
     )
 
+    $skipped = New-Object System.Collections.Generic.List[string]
     $result = {
         param($action, $new, $free, $reason)
-        [pscustomobject]@{ Action = $action; TargetDir = $TargetDir; NewTargetDir = $new; FreeBytes = $free; Reason = $reason }
+        [pscustomobject]@{ Action = $action; TargetDir = $TargetDir; NewTargetDir = $new; FreeBytes = $free; Reason = $reason; Skipped = $skipped.ToArray() }
     }
 
     if ([string]::IsNullOrWhiteSpace($TargetDir)) { return (& $result 'Skip' $null $null 'no target directory is set') }
-    $free = & $GetFreeBytes $TargetDir
-    if ($null -eq $free) { return (& $result 'Skip' $null $null "free space of '$TargetDir' cannot be read") }
-    $free = [int64]$free
+    $targetInfo = & $GetVolumeInfo $TargetDir
+    if ($null -eq $targetInfo) {
+        return (& $result 'Unmeasured' $null $null "free space of '$TargetDir' cannot be measured (the drive is absent, not ready or refused the query)")
+    }
+    $free = [int64]$targetInfo.FreeBytes
 
     if ($free -ge $WarnFreeBytes) { return (& $result 'Ok' $null $free 'enough free space') }
     if ($free -ge $MinFreeBytes) {
-        return (& $result 'Warn' $null $free ("only $(Format-CargoToolsGB $free) free on the target drive for '$TargetDir' (warning below $(Format-CargoToolsGB $WarnFreeBytes))"))
+        return (& $result 'Warn' $null $free ("only $(Format-CargoToolsGB $free) free on the target volume for '$TargetDir' (warning below $(Format-CargoToolsGB $WarnFreeBytes))"))
     }
 
-    $lowReason = "only $(Format-CargoToolsGB $free) free on the target drive for '$TargetDir' (minimum $(Format-CargoToolsGB $MinFreeBytes)); a build would fail with os error 112 or LNK1318"
+    $lowReason = "only $(Format-CargoToolsGB $free) free on the target volume for '$TargetDir' (minimum $(Format-CargoToolsGB $MinFreeBytes)); a build would fail with os error 112 or LNK1318"
 
-    # Only a target in the RustCache layout CargoTools creates is moved; a path the caller chose stays put.
-    if ($TargetDir -notmatch '^[A-Za-z]:\\RustCache(\\|$)') {
-        return (& $result 'Blocked' $null $free "$lowReason; the target is outside the RustCache layout, so it was not moved")
+    # Only a target CargoTools manages is moved; a path the caller chose elsewhere stays put.
+    $movable = $false
+    foreach ($root in $MovableRoots) { if (Test-CargoToolsPathUnder -Path $TargetDir -Root $root) { $movable = $true; break } }
+    if (-not $movable) {
+        return (& $result 'Blocked' $null $free "$lowReason; the target is not under the cache root or the configured CargoTargetDir, so it was not moved")
     }
 
-    $targetRoot = [System.IO.Path]::GetPathRoot($TargetDir)
     foreach ($candidate in $OverflowDirs) {
         if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
-        $root = [System.IO.Path]::GetPathRoot($candidate)
-        if ([string]::IsNullOrEmpty($root) -or [string]::Equals($root, $targetRoot, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
-        $candidateFree = & $GetFreeBytes $candidate
-        # Unknown means the drive is absent or asleep: an optional overflow drive is skipped, never an error.
-        if ($null -eq $candidateFree -or [int64]$candidateFree -lt $WarnFreeBytes) { continue }
-        return (& $result 'Reroute' $candidate $free "$lowReason; using '$candidate' ($(Format-CargoToolsGB ([int64]$candidateFree)) free) for this process")
+        $info = & $GetVolumeInfo $candidate
+        if ($null -eq $info) { $skipped.Add("'$candidate': cannot be measured (drive absent or asleep)"); continue }
+        if ([string]::Equals([string]$info.Volume, [string]$targetInfo.Volume, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $skipped.Add("'$candidate': same volume as the full target"); continue
+        }
+        if ([int64]$info.FreeBytes -lt $WarnFreeBytes) {
+            $skipped.Add("'$candidate': only $(Format-CargoToolsGB ([int64]$info.FreeBytes)) free"); continue
+        }
+        return (& $result 'Reroute' $candidate $free "$lowReason; using '$candidate' ($(Format-CargoToolsGB ([int64]$info.FreeBytes)) free) for this process")
     }
     return (& $result 'Blocked' $null $free "$lowReason; no overflow directory is available (set CARGOTOOLS_TARGET_OVERFLOW_DIRS)")
 }
@@ -156,7 +255,7 @@ function Invoke-CargoToolsIncrementalTrim {
                 try {
                     Remove-Item -LiteralPath $session.FullName -Recurse -Force -ErrorAction Stop
                     $removed += [pscustomobject]@{ Path = $session.FullName; Bytes = $bytes }
-                } catch {
+                } catch [System.IO.IOException], [System.UnauthorizedAccessException], [System.Management.Automation.ItemNotFoundException] {
                     Write-Verbose "[disk-guard] could not remove '$($session.FullName)': $($_.Exception.Message)"
                 }
             }
@@ -165,25 +264,47 @@ function Invoke-CargoToolsIncrementalTrim {
     return $removed
 }
 
+function Write-CargoToolsDiskGuardStatus {
+    # One line to the --llm NDJSON stream when LLM output mode is on; the console warning is separate.
+    param([string]$Type, [string]$Message)
+    if ($script:LlmOutputMode -and (Get-Command Write-CargoStatus -ErrorAction SilentlyContinue)) {
+        Write-CargoStatus -Phase 'DiskGuard' -Message $Message -Type $Type -MinVerbosity 0
+    }
+}
+
 function Invoke-CargoToolsDiskGuard {
     <#
     .SYNOPSIS
-    Applies the free-space guard to the process's CARGO_TARGET_DIR. Never throws and never fails a build.
+    Applies the free-space guard to the process's CARGO_TARGET_DIR and returns the decision object.
     .DESCRIPTION
-    Process scope only: the user and machine environment are not written. Returns the decision object.
+    Process scope only: the user and machine environment are not written. Re-decided on every call; see the
+    file header for the sticky reroute.
+    .PARAMETER CacheRoot
+    The resolved cache root (Initialize-CargoEnv passes its own). A target under it may be rerouted.
+    .PARAMETER ManagedTargetDir
+    The machine configuration's CargoTargetDir, when it has one. A target equal to or under it may be rerouted.
     #>
     [CmdletBinding()]
-    param([scriptblock]$GetFreeBytes = { param($path) Get-CargoToolsFreeBytes -Path $path })
+    param(
+        [string]$CacheRoot,
+        [string]$ManagedTargetDir,
+        [scriptblock]$GetVolumeInfo = { param($path) Get-CargoToolsVolumeInfo -Path $path }
+    )
 
     if ($env:CARGOTOOLS_DISK_GUARD -and -not (Test-Truthy $env:CARGOTOOLS_DISK_GUARD)) {
-        return [pscustomobject]@{ Action = 'Disabled'; TargetDir = $env:CARGO_TARGET_DIR; NewTargetDir = $null; FreeBytes = $null; Reason = 'CARGOTOOLS_DISK_GUARD is off' }
+        Write-Verbose '[disk-guard] off (CARGOTOOLS_DISK_GUARD)'
+        return [pscustomobject]@{ Action = 'Disabled'; TargetDir = $env:CARGO_TARGET_DIR; NewTargetDir = $null; FreeBytes = $null; Reason = 'CARGOTOOLS_DISK_GUARD is off'; Skipped = @() }
     }
 
     try {
         $minGB = 10.0
         if ($env:CARGOTOOLS_DISK_GUARD_MIN_FREE_GB) {
             $parsed = 0.0
-            if ([double]::TryParse($env:CARGOTOOLS_DISK_GUARD_MIN_FREE_GB, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsed) -and $parsed -gt 0) { $minGB = $parsed }
+            if ([double]::TryParse($env:CARGOTOOLS_DISK_GUARD_MIN_FREE_GB, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsed) -and $parsed -gt 0) {
+                $minGB = $parsed
+            } else {
+                Write-Warning "[disk-guard] CARGOTOOLS_DISK_GUARD_MIN_FREE_GB='$($env:CARGOTOOLS_DISK_GUARD_MIN_FREE_GB)' is not a positive number; using the default of 10 GB."
+            }
         }
         $min = [int64]($minGB * 1GB)
         $warn = [int64](2 * $minGB * 1GB)
@@ -194,30 +315,76 @@ function Invoke-CargoToolsDiskGuard {
         } elseif ($env:LOCALAPPDATA) {
             $overflow = @(Join-Path $env:LOCALAPPDATA 'RustCache\cargo-target')
         }
+        $roots = @($CacheRoot, $ManagedTargetDir | Where-Object { $_ })
 
-        $target = $env:CARGO_TARGET_DIR
-        $decision = Resolve-CargoToolsDiskGuard -TargetDir $target -MinFreeBytes $min -WarnFreeBytes $warn -OverflowDirs $overflow -GetFreeBytes $GetFreeBytes
+        # While rerouted, judge the ORIGINAL target again; a caller who changed CARGO_TARGET_DIR since drops the state.
+        $current = $env:CARGO_TARGET_DIR
+        $savedOriginal = [Environment]::GetEnvironmentVariable($script:DiskGuardOriginalVar, 'Process')
+        $savedRerouted = [Environment]::GetEnvironmentVariable($script:DiskGuardReroutedVar, 'Process')
+        $state = $null
+        if ($savedOriginal -and $savedRerouted -and $current -and [string]::Equals($current, $savedRerouted, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $state = @{ Original = $savedOriginal; Rerouted = $savedRerouted }
+            $target = $savedOriginal
+        } else {
+            if ($savedOriginal -or $savedRerouted) { Clear-CargoToolsDiskGuardState }
+            $target = $current
+        }
+
+        $probe = $GetVolumeInfo
+        $decide = {
+            Resolve-CargoToolsDiskGuard -TargetDir $target -MinFreeBytes $min -WarnFreeBytes $warn -OverflowDirs $overflow -MovableRoots $roots -GetVolumeInfo $probe
+        }
+        $decision = & $decide
 
         if ($decision.Action -in 'Warn', 'Blocked', 'Reroute' -and (Test-Truthy $env:CARGOTOOLS_DISK_GUARD_TRIM)) {
             $trimmed = @(Invoke-CargoToolsIncrementalTrim -TargetDir $target -OlderThanDays 2)
             if ($trimmed.Count -gt 0) {
                 $sum = ($trimmed | Measure-Object -Property Bytes -Sum).Sum
                 Write-Warning "[disk-guard] removed $($trimmed.Count) stale incremental session dir(s), $(Format-CargoToolsGB ([int64]$sum)), from '$target'."
-                $decision = Resolve-CargoToolsDiskGuard -TargetDir $target -MinFreeBytes $min -WarnFreeBytes $warn -OverflowDirs $overflow -GetFreeBytes $GetFreeBytes
+                $decision = & $decide
             }
         }
 
+        foreach ($skip in $decision.Skipped) { Write-Verbose "[disk-guard] overflow candidate skipped: $skip" }
+
         switch ($decision.Action) {
-            'Warn' { Write-Warning "[disk-guard] $($decision.Reason)." }
-            'Blocked' { Write-Warning "[disk-guard] $($decision.Reason)." }
             'Reroute' {
                 $env:CARGO_TARGET_DIR = $decision.NewTargetDir
-                Write-Warning "[disk-guard] $($decision.Reason). A cold target directory rebuilds from sccache where it can."
+                [Environment]::SetEnvironmentVariable($script:DiskGuardOriginalVar, $target, 'Process')
+                [Environment]::SetEnvironmentVariable($script:DiskGuardReroutedVar, $decision.NewTargetDir, 'Process')
+                $msg = "$($decision.Reason). A cold target directory rebuilds from sccache where it can."
+                Write-Warning "[disk-guard] $msg"
+                Write-CargoToolsDiskGuardStatus -Type 'Warning' -Message $msg
+            }
+            'Warn' {
+                if ($state) { $env:CARGO_TARGET_DIR = $target; Clear-CargoToolsDiskGuardState }
+                Write-Warning "[disk-guard] $($decision.Reason)."
+                Write-CargoToolsDiskGuardStatus -Type 'Warning' -Message $decision.Reason
+            }
+            'Blocked' {
+                if ($state) { $env:CARGO_TARGET_DIR = $target; Clear-CargoToolsDiskGuardState }
+                Write-Warning "[disk-guard] $($decision.Reason)."
+                Write-CargoToolsDiskGuardStatus -Type 'Warning' -Message $decision.Reason
+            }
+            'Unmeasured' {
+                if ($state) { $env:CARGO_TARGET_DIR = $target; Clear-CargoToolsDiskGuardState }
+                # A configured target that cannot be measured is worth a warning; the build is not stopped.
+                Write-Warning "[disk-guard] $($decision.Reason); not guarded."
+                Write-CargoToolsDiskGuardStatus -Type 'Warning' -Message $decision.Reason
+            }
+            'Skip' { Write-Verbose "[disk-guard] skipped: $($decision.Reason)" }
+            default {
+                if ($state) {
+                    Write-Verbose "[disk-guard] original target '$target' has room again; leaving the overflow directory"
+                    $env:CARGO_TARGET_DIR = $target
+                    Clear-CargoToolsDiskGuardState
+                }
             }
         }
         return $decision
     } catch {
-        Write-Warning "[disk-guard] check skipped: $($_.Exception.Message)"
-        return [pscustomobject]@{ Action = 'Skip'; TargetDir = $env:CARGO_TARGET_DIR; NewTargetDir = $null; FreeBytes = $null; Reason = $_.Exception.Message }
+        # Anything unexpected must not fail the build, but it is never swallowed: the type and line are in the warning.
+        Write-Warning "[disk-guard] check skipped after an unexpected $($_.Exception.GetType().Name): $($_.Exception.Message) at $($_.InvocationInfo.ScriptLineNumber)"
+        return [pscustomobject]@{ Action = 'Skip'; TargetDir = $env:CARGO_TARGET_DIR; NewTargetDir = $null; FreeBytes = $null; Reason = $_.Exception.Message; Skipped = @() }
     }
 }

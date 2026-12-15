@@ -6,8 +6,11 @@
   `CARGO_TARGET_DIR` before creating it: below 20 GB it warns, below 10 GB it points the process at the first
   optional overflow directory (`CARGOTOOLS_TARGET_OVERFLOW_DIRS`, default
   `%LOCALAPPDATA%\RustCache\cargo-target`) whose drive is present and has room, and when nothing can take the
-  build it says so. Process scope only; a target outside the `RustCache` layout is never moved; an absent
-  overflow drive is skipped. `CARGOTOOLS_DISK_GUARD_TRIM=1` (opt-in) first removes incremental session dirs idle
+  build it says so. Process scope only; only a target under the cache root or the machine's `CargoTargetDir` is
+  moved (paths compared normalized); an overflow must be on a different volume (measured with
+  `GetDiskFreeSpaceEx`, junctions and mount points followed); an absent overflow drive is skipped. A reroute is
+  re-decided on every call and returns to the original target when it has room. Unmeasurable targets warn.
+  Local target mode, `CARGO_HOME` and `SCCACHE_DIR` are not guarded. `CARGOTOOLS_DISK_GUARD_TRIM=1` (opt-in) first removes incremental session dirs idle
   for two days. Off with `CARGOTOOLS_DISK_GUARD=0`. See `docs/disk-space-guard.md`; tests in
   `Tests/DiskSpaceGuard.Tests.ps1`.
 - **Perf: `Initialize-RustDefaults -Scope Cargo` removes the legacy dev-profile dependency overrides.**

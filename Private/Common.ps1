@@ -10,6 +10,7 @@
 $script:CargoToolsNativeSource = @'
 using System;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -135,6 +136,45 @@ namespace CargoTools
             }
             result.Attempts = maxRetries + 1;
             return result;
+        }
+    }
+
+    /// <summary>
+    /// Free space and volume identity of an existing path, for the target-drive guard.
+    /// GetDiskFreeSpaceEx follows junctions and volume mount points, which DriveInfo does not.
+    /// Both calls return a sentinel (-1 or null) on failure so the caller can tell "unknown" from "full".
+    /// </summary>
+    public static class DiskSpace
+    {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool GetDiskFreeSpaceEx(string directory, out ulong freeToCaller, out ulong total, out ulong totalFree);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool GetVolumePathName(string path, StringBuilder volumePathName, int bufferLength);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool GetVolumeNameForVolumeMountPoint(string mountPoint, StringBuilder volumeName, int bufferLength);
+
+        /// <summary>Bytes available to the calling user on the volume that holds an existing directory, or -1.</summary>
+        public static long FreeBytes(string existingDirectory)
+        {
+            ulong free, total, totalFree;
+            if (!GetDiskFreeSpaceEx(existingDirectory, out free, out total, out totalFree)) return -1;
+            return free > long.MaxValue ? long.MaxValue : (long)free;
+        }
+
+        /// <summary>
+        /// Identity of the volume that holds an existing path: its \\?\Volume{guid}\ name when it has one, else its
+        /// mount point (a network share has no GUID name). Two paths on one volume give the same string, whatever
+        /// letter or folder mounts it. Null on failure.
+        /// </summary>
+        public static string VolumeId(string existingPath)
+        {
+            var mount = new StringBuilder(1024);
+            if (!GetVolumePathName(existingPath, mount, mount.Capacity)) return null;
+            var guid = new StringBuilder(1024);
+            if (GetVolumeNameForVolumeMountPoint(mount.ToString(), guid, guid.Capacity)) return guid.ToString();
+            return mount.ToString();
         }
     }
 

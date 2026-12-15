@@ -10,29 +10,58 @@ directory. Code: [`Private/DiskSpaceGuard.ps1`](../Private/DiskSpaceGuard.ps1). 
 
 ## What it does
 
-| Free space on the target drive | Action | Effect |
+| Free space on the target volume | Action | Effect |
 |---|---|---|
 | at or above the warning level (twice the minimum, 20 GB by default) | `Ok` | nothing |
-| below the warning level, at or above the minimum (10 GB by default) | `Warn` | one warning naming the drive and the free space |
-| below the minimum, target inside `<drive>:\RustCache` | `Reroute` | `CARGO_TARGET_DIR` points at the first overflow directory whose drive is present and has at least the warning level free; one warning says so |
-| below the minimum, nothing can take the build, or the target is outside the `RustCache` layout | `Blocked` | one warning that names the cause (`os error 112`), so a later failure is not a mystery; the build still runs |
-| free space cannot be read (UNC path, drive not mounted, drive not ready) | `Skip` | nothing |
+| below the warning level, at or above the minimum (10 GB by default) | `Warn` | one warning naming the target and the free space |
+| below the minimum, target inside the cache root or equal to or inside the machine's `CargoTargetDir` | `Reroute` | `CARGO_TARGET_DIR` points at the first overflow directory on a different volume with at least the warning level free; one warning says so |
+| below the minimum, nothing can take the build, or the target is not one CargoTools manages | `Blocked` | one warning that names the cause (`os error 112`), so a later failure is not a mystery; the build still runs |
+| free space of the target cannot be read (drive not mounted, not ready, access refused) | `Unmeasured` | a warning that the target is not guarded; the build still runs |
+| no `CARGO_TARGET_DIR` is set | `Skip` | a verbose line |
 
-The change is for the current process only. The user and machine environment are never written, and a target
-the caller chose outside the `RustCache` layout is never moved (the same rule `Repair-CargoToolsCacheEnvironment`
-follows for an unmounted cache drive). The guard never throws: any internal error becomes a warning and the
-build goes on.
+The change is for the current process only. The user and machine environment are never written.
+
+**Sticky, re-decided reroute.** The first reroute remembers the original target in a process variable. Every later
+call (each `Initialize-CargoEnv` in the same process) judges the original target again, warns again while the
+reroute is still needed, and puts `CARGO_TARGET_DIR` back as soon as the original has room. A caller who sets a
+different `CARGO_TARGET_DIR` in between drops the remembered state.
+
+**Managed targets.** A target is moved only when it equals or lies below the resolved cache root (the one
+`Initialize-CargoEnv` uses, for example `T:\RustCache` or `%LOCALAPPDATA%\RustCache`) or the machine's
+`CargoTargetDir`. Paths are compared after `GetFullPath`, so forward slashes, `.`/`..` segments, case and a trailing
+separator do not matter, and a sibling such as `T:\RustCacheOther` is not managed. A target the caller chose
+elsewhere is never moved (the same rule `Repair-CargoToolsCacheEnvironment` follows for an unmounted cache drive).
+
+**Measurement.** Free space comes from `GetDiskFreeSpaceEx` on the nearest existing ancestor of the path, so a
+target that does not exist yet is measured on the volume that would hold it, and junctions and volume mount points
+are followed. Volumes are compared by `GetVolumePathName` plus the volume GUID name, so a second path onto the full
+volume (another letter, a mount point, a junction) is never accepted as an overflow.
+
+**Never silent.** Every skipped overflow candidate is named in the verbose stream (`-Verbose`), an unmeasurable
+configured target is a warning, and with `--llm` every warning, reroute and block is also written as a `DiskGuard`
+status line in the NDJSON stream. An unexpected error becomes a warning that names the exception type and line, and
+the build goes on.
 
 A rerouted build starts with a cold target directory, so it recompiles every crate. With sccache that is mostly
 cache hits (see [remote-sccache.md](remote-sccache.md)); without it the first build is a full build.
 
+## What is not covered
+
+Be clear about these before relying on the guard:
+
+* **Project-local targets.** The guard runs only when `CARGO_TARGET_DIR` is set. In local target mode (cargo's own
+  `<project>\target`) nothing is checked or moved.
+* **`CARGO_HOME` and `SCCACHE_DIR`.** They normally sit under the same cache root (`T:\RustCache\cargo-home`,
+  `T:\RustCache\sccache`), so a full drive can still fail registry downloads or sccache writes even when the target
+  was rerouted. Those directories are not checked and not moved; free the drive or relocate the cache root.
+* **Mid-build growth.** The check runs once per call, before the build. A build that needs more than the free space
+  it saw can still fill the drive.
 ## Optional overflow drives
 
 `CARGOTOOLS_TARGET_OVERFLOW_DIRS` lists candidate target directories, separated by `;`, most preferred first.
 Without it the only candidate is `%LOCALAPPDATA%\RustCache\cargo-target`.
 
-A candidate is used only when its drive answers and has at least the warning level free. A drive that does not
-answer is skipped without an error, so a USB disk that is unplugged or asleep costs nothing:
+A candidate is used only when its volume answers, differs from the full target's volume and has at least the warning level\nfree. A drive that does not answer is skipped without an error (and named in the verbose stream), so a USB disk that is\nunplugged or asleep costs nothing:
 
 ```powershell
 # DTM-P1GEN9: prefer the USB SSD (K:), then the system drive.
