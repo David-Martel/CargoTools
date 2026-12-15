@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- **Fix: the disk guard's write probe no longer leaves a file behind when its delete fails.** The probe file written by `Test-CargoToolsDirectoryWritable` is now removed by `Remove-CargoToolsProbeFile`, which retries briefly (a virus scanner or indexer can hold a freshly written file) and reports every failed attempt in the verbose stream. A probe that still cannot be deleted makes the candidate unusable and the verbose message names the leftover file. Tests in `Tests/DiskSpaceGuard.Tests.ps1` hold a file open to prove both the retry and the give-up path.
 - **Tests: environment cleanup no longer leaves empty variables, and a suite-wide guard keeps it that way.** On
   PowerShell 7.5+, `[Environment]::SetEnvironmentVariable(name, $null)` leaves the variable set to an empty string.
   Ten sites in nine test files did that or restored a possibly-null saved value that way (found while reviewing the

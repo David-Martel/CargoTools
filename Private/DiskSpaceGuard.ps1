@@ -180,6 +180,35 @@ function Get-CargoToolsVolumeInfo {
     }
 }
 
+function Remove-CargoToolsProbeFile {
+    <#
+    .SYNOPSIS
+    Deletes a write-probe file, retrying briefly, and returns whether it is gone.
+    .DESCRIPTION
+    A virus scanner or indexer can hold a freshly written file for a moment, and a delete that throws after the write
+    succeeded would leave a .tmp file in the overflow directory for good. The delete is tried again after a short
+    pause (retry count and pause are parameters so tests stay fast); every failure is reported in the verbose stream.
+    Never throws: the caller decides what an undeletable probe means.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [int]$Retries = 2,
+        [int]$PauseMilliseconds = 100
+    )
+
+    for ($attempt = 0; $attempt -le $Retries; $attempt++) {
+        try {
+            [System.IO.File]::Delete($Path)
+            return $true
+        } catch [System.UnauthorizedAccessException], [System.IO.IOException] {
+            Write-Verbose "[disk-guard] delete of probe file '$Path' failed (attempt $($attempt + 1) of $($Retries + 1)): $($_.Exception.GetType().Name): $($_.Exception.Message)"
+            if ($attempt -lt $Retries) { Start-Sleep -Milliseconds $PauseMilliseconds }
+        }
+    }
+    return -not [System.IO.File]::Exists($Path)
+}
 function Test-CargoToolsDirectoryWritable {
     <#
     .SYNOPSIS
@@ -200,7 +229,10 @@ function Test-CargoToolsDirectoryWritable {
         [void][System.IO.Directory]::CreateDirectory($full)
         $probe = Join-Path $full (".cargotools-write-probe-$PID-$([guid]::NewGuid().ToString('N')).tmp")
         [System.IO.File]::WriteAllText($probe, 'x')
-        [System.IO.File]::Delete($probe)
+        if (-not (Remove-CargoToolsProbeFile -Path $probe)) {
+            Write-Verbose "[disk-guard] '$Path' accepted a write but the probe file '$probe' could not be deleted; treating it as not usable."
+            return $false
+        }
         return $true
     } catch [System.UnauthorizedAccessException], [System.IO.IOException], [System.NotSupportedException], [System.ArgumentException], [System.Security.SecurityException] {
         Write-Verbose "[disk-guard] '$Path' is not writable: $($_.Exception.GetType().Name): $($_.Exception.Message)"
