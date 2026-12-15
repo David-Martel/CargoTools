@@ -8,10 +8,10 @@ on:
     branches: [main]
   workflow_dispatch:
 
-# Cancel superseded runs on the same ref so PR pushes don't queue.
+# Cancel superseded PR runs only; never cancel main or tag push runs.
 concurrency:
-  group: pester-${{ github.ref }}
-  cancel-in-progress: true
+  group: pester-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
