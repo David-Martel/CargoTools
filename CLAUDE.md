@@ -117,6 +117,6 @@ cargo.ps1 -> cargo-route.ps1 -> Invoke-CargoRoute
 **Release LTO**: `CARGO_RELEASE_LTO=1` (thin LTO + codegen-units=1)
 **Disk guard**: `CARGOTOOLS_DISK_GUARD=0` (off), `CARGOTOOLS_DISK_GUARD_MIN_FREE_GB` (default 10), `CARGOTOOLS_TARGET_OVERFLOW_DIRS` (`;`-separated overflow target dirs), `CARGOTOOLS_DISK_GUARD_TRIM=1` (opt-in trim of stale incremental sessions). Never fails a build; process scope only.
 
-**Remote sccache**: `CARGOTOOLS_SCCACHE_REMOTE_CONFIG` (host config path), `CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR` (generated config, stamp, probe verdict), `CARGOTOOLS_SCCACHE_REMOTE_RESTART=0` (never restart the shared server for it). Tests that run the real `Initialize-CargoEnv` must use `Tests/Support/SccacheRemoteIsolation.ps1`
+**Remote sccache**: `CARGOTOOLS_SCCACHE_REMOTE_CONFIG` (host config path), `CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR` (generated config, stamp, probe verdict), `CARGOTOOLS_SCCACHE_REMOTE_RESTART` (unset: warn on a mismatched server and leave the restart to `Start-SccacheServer -Force`; `idle`: restart automatically only when the host looks idle; `0`: say nothing). Tests that run the real `Initialize-CargoEnv` must use `Tests/Support/SccacheRemoteIsolation.ps1`
 **rust-analyzer**: `RA_MEMORY_LIMIT_MB` (auto-kill RA if memory exceeds limit)
 **Diagnostics**: `Test-BuildEnvironment` reports Dev Drive, Defender exclusions, linker, sccache, tool availability, config files

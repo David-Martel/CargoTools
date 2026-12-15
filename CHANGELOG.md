@@ -9,6 +9,16 @@
   `config` first as cargo does), and warn when an explicit `SCCACHE_SERVER_PORT` disagrees. The forced port is not
   written to the shared state file. `Tests/SccacheCacheKey.Tests.ps1`: five cases that failed before, with a
   non-forced key as positive control.
+- **Changed: a wrapped build no longer restarts the shared sccache server on its own (#49).** When the running
+  server did not match the remote-cache config, `Start-SccacheServer` stopped and restarted it under the startup
+  lock. sccache cannot report compiles in flight, so on gen9 (2026-12-15) the first build after a module update
+  restarted the shared server under other builds, and a session still holding the old module could flip it
+  back. Now the default is to warn with the port and the command (`Start-SccacheServer -Force`) and keep the
+  running server. `CARGOTOOLS_SCCACHE_REMOTE_RESTART=idle` restores an automatic restart, but only when no
+  `rustc`/`cargo`/`clippy-driver`/`rustdoc` process runs and the server's compile-request total holds still for
+  2 s; `0` still turns the check off. A rollback with `"enabled": false` also leaves the restart to the explicit
+  command. `Tests/SccacheRemote.Tests.ps1`: the default, the explicit restart, and three idle-mode deferrals, each
+  against the idle-host restart as positive control; the existing restart-mechanics tests run in `idle` mode.
 - **Removed: `Private/Environment-dtm-p1gen7.ps1` (#48).** It never ran. The module dot-sources every `Private`
   file on every host in name order, and `Environment.ps1` loads after it and replaced all 22 of its functions,
   each one an older, diverged copy. The `.gitignore` note that kept per-host copies "to reproduce a machine's build

@@ -1532,18 +1532,30 @@ function Start-SccacheServer {
         if ($health.Healthy) {
             # A healthy server can still be the wrong one for the remote store's current state (a store that
             # went away makes every local miss wait for its IO timeout; one started while the store was down
-            # never uses it). Restart only under the lock, and only this endpoint.
+            # never uses it). Other builds may be compiling through it, and sccache cannot say so, so by default
+            # this only reports the mismatch (issue #49); see Get-SccacheRemoteRestartMode.
             $remoteState = $script:SccacheRemoteState
             if (-not (Test-SccacheRemoteRestartNeeded -State $remoteState -RunningLevels $health.CacheLevels -Port $port)) {
                 if ($null -ne $health.CacheLevels) { Save-SccacheRemoteStamp -State $remoteState -Port $port -IfAbsent }
                 return $true
             }
-            if ($env:CARGOTOOLS_SCCACHE_REMOTE_RESTART -eq '0' -or -not $mutexHandle) {
-                Write-Verbose "[sccache-remote] server on $port runs $($health.CacheLevels) cache level(s), expected $($remoteState.DesiredLevels); restart skipped."
+            $mismatch = "the sccache server on port $port does not match the remote cache config ($($health.CacheLevels) cache level(s) running, $($remoteState.DesiredLevels) expected)"
+            $restartMode = Get-SccacheRemoteRestartMode
+            if ($restartMode -eq 'off' -or -not $mutexHandle) {
+                Write-Verbose "[sccache-remote] $mismatch; restart skipped."
+                return $true
+            }
+            if ($restartMode -eq 'explicit') {
+                Write-Warning "[sccache-remote] $mismatch. Builds keep using it. When nothing is compiling, restart it with: `$env:SCCACHE_SERVER_PORT = '$port'; Start-SccacheServer -Force (or set CARGOTOOLS_SCCACHE_REMOTE_RESTART=idle to restart automatically on an idle host)."
+                return $true
+            }
+            $busy = Get-SccacheHostBusyReason -Port $port
+            if ($busy) {
+                Write-Warning "[sccache-remote] $mismatch; restart deferred because the host is busy: $busy."
                 return $true
             }
             if (-not $PSCmdlet.ShouldProcess("sccache TCP port $port", 'Restart to apply the remote cache state')) { return $true }
-            Write-Verbose "[sccache-remote] restarting server on $port`: $($health.CacheLevels) cache level(s) running, $($remoteState.DesiredLevels) expected."
+            Write-Verbose "[sccache-remote] restarting idle server: $mismatch."
             try {
                 Stop-SccacheServer -Port $port
             } catch {
