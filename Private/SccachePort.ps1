@@ -192,6 +192,52 @@ function Test-SccachePortExcluded {
     return $false
 }
 
+function Get-CargoConfigForcedSccachePort {
+    <#
+    .SYNOPSIS
+    The SCCACHE_SERVER_PORT that $CargoHome's cargo config forces on every build, or $null.
+    .DESCRIPTION
+    cargo applies an `[env]` entry with `force = true` over the process environment, so rustc, and the sccache
+    client it runs, use that port whatever CargoTools put in SCCACHE_SERVER_PORT (issue #51). Without `force`
+    cargo keeps the process value, which CargoTools always sets, so only forced entries matter. Both spellings are
+    read: `SCCACHE_SERVER_PORT = { value = "4810", force = true }` under `[env]`, and an
+    `[env.SCCACHE_SERVER_PORT]` table. When both `config` and `config.toml` exist cargo uses `config`, so it is
+    read first. Project `.cargo/config.toml` files are not read.
+    Returns @{ Port = '<n>'; Path = '<file>' }.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$CargoHome)
+    if (-not $CargoHome) { return $null }
+    foreach ($name in 'config', 'config.toml') {
+        $path = Join-Path $CargoHome $name
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+        try {
+            $sections = Read-TomlSections -Path $path
+        } catch {
+            Write-Verbose "Could not read $path for a forced SCCACHE_SERVER_PORT: $($_.Exception.Message)"
+            return $null
+        }
+        $value = $null
+        $forced = $false
+        $table = $sections['env.SCCACHE_SERVER_PORT']
+        if ($table) {
+            $value = [string]$table['value']
+            $forced = [string]$table['force'] -eq 'True'
+        } elseif ($sections['env'] -and $sections['env'].Contains('SCCACHE_SERVER_PORT')) {
+            $raw = [string]$sections['env']['SCCACHE_SERVER_PORT']
+            $forced = $raw -match '^\s*\{.*\bforce\s*=\s*true\b'
+            if ($raw -match '\bvalue\s*=\s*"(?<v>[^"]*)"') { $value = $Matches['v'] }
+        }
+        $port = 0
+        if ($forced -and [int]::TryParse($value, [ref]$port) -and $port -ge 1 -and $port -le 65535) {
+            return @{ Port = "$port"; Path = $path }
+        }
+        # cargo reads only the first of the two files, so the other one cannot force anything.
+        return $null
+    }
+    return $null
+}
+
 # The port CargoTools itself last wrote to SCCACHE_SERVER_PORT. A value that differs from it was set by the
 # caller; a value equal to it is ours and may be re-resolved on the next Initialize-CargoEnv call.
 $script:CargoToolsAssignedSccachePort = $null
@@ -208,16 +254,39 @@ function Set-SccacheServerPortEnv {
     with the private port. An explicit port is still checked, with no cache root so no state is read or
     written; if it is excluded or occupied by something that is not sccache, it is kept anyway and a warning
     says what CargoTools would have chosen (the build then falls back to running without sccache).
+
+    A port that $CargoHome's cargo config forces (Get-CargoConfigForcedSccachePort) wins over both: cargo hands
+    it to rustc whatever this function chooses, so managing any other port checks, restarts and stamps a server
+    no compile uses (issue #51). An explicit port that differs from it is overridden with a warning. The forced
+    port is not written to the shared state file.
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$DefaultPort,
         [Parameter(Mandatory)][string]$CacheRoot,
+        [string]$CargoHome,
         [switch]$SkipValidation
     )
 
     $current = $env:SCCACHE_SERVER_PORT
     $explicit = [bool]$current -and ($current -ne $script:CargoToolsAssignedSccachePort)
+
+    $forced = if ($CargoHome) { Get-CargoConfigForcedSccachePort -CargoHome $CargoHome } else { $null }
+    if ($forced) {
+        if ($explicit -and $current -ne $forced.Port) {
+            Write-Warning "SCCACHE_SERVER_PORT=$current is set, but $($forced.Path) forces $($forced.Port) on every cargo build; using $($forced.Port) so CargoTools manages the server rustc uses. Remove one of the two settings."
+        } else {
+            Write-Verbose "sccache port $($forced.Port) is forced by $($forced.Path)."
+        }
+        $env:SCCACHE_SERVER_PORT = $forced.Port
+        $script:CargoToolsAssignedSccachePort = $forced.Port
+        if ($SkipValidation) { return }
+        $checked = Resolve-FreeSccachePort -DesiredPort $forced.Port -WarningAction SilentlyContinue
+        if ($checked -ne $forced.Port) {
+            Write-Warning "sccache port $($forced.Port), forced by $($forced.Path), is not free or not sccache; keeping it because cargo will use it (CargoTools would have used $checked)."
+        }
+        return
+    }
     if (-not $current) {
         $env:SCCACHE_SERVER_PORT = $DefaultPort
         $script:CargoToolsAssignedSccachePort = $DefaultPort

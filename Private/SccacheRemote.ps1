@@ -699,6 +699,18 @@ function Get-SccacheRemoteStatusPort {
     # The port a wrapped build in this session would use: an explicit SCCACHE_SERVER_PORT, else the shared
     # port persisted by Resolve-FreeSccachePort, else Initialize-CargoEnv's default (4293). sccache's own
     # default (4226, Get-SccacheServerPort) is not what CargoTools runs, so status reported no server there.
+    # A port the cargo config forces comes first: a wrapped build uses it whatever else is set (issue #51).
+    try {
+        $cargoHome = $env:CARGO_HOME
+        if (-not $cargoHome) {
+            $mc = Get-MachineConfig
+            $cargoHome = if ($mc['CargoHome']) { $mc['CargoHome'] } else { Join-Path (Resolve-CacheRoot) 'cargo-home' }
+        }
+        $forced = Get-CargoConfigForcedSccachePort -CargoHome $cargoHome
+        if ($forced) { return [int]$forced.Port }
+    } catch {
+        Write-Verbose "[sccache-remote] could not check the cargo config for a forced port: $($_.Exception.Message)"
+    }
     if ($env:SCCACHE_SERVER_PORT) { return Get-SccacheServerPort }
     try {
         $file = Get-SccachePortStateFile -CacheRoot (Resolve-CacheRoot)
