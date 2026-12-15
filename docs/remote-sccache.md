@@ -232,6 +232,17 @@ Copy [`Config/sccache-remote.example.json`](../Config/sccache-remote.example.jso
 replace the documentation values. Real host names and the password stay in local files, never in this
 repository.
 
+Here `~` is the operating system's profile folder (`[Environment]::GetFolderPath('UserProfile')`), for the
+config path and for a `~` in `passwordFile`. On Windows that is `C:\Users\<name>` whatever `HOME` or
+`USERPROFILE` say. On Linux and macOS it is `$HOME`. Agent sessions redirect `HOME` and `USERPROFILE` to a
+private folder while the generated config stays in the shared `%LOCALAPPDATA%\CargoTools`. When the config was
+read from `$HOME`, an agent's build found none and rolled the shared config back to disk-only (gen9,
+2026-12-15).
+
+A build that finds no host config leaves a generated config that uses the store as it is, and warns. A missing
+file cannot tell "removed" from "not visible to this process", so only `"enabled": false` rolls back (see
+"Rollback").
+
 | Field | Meaning |
 |---|---|
 | `endpoints` | `host:port` list, most preferred first (LAN name before tailnet name) |
@@ -324,10 +335,11 @@ tailnet (or TLS), which is an owner decision, not a default.
 
 On a client host:
 
-1. Delete `~/.config/cargotools/sccache-remote.json`, or set `"enabled": false`.
+1. Set `"enabled": false` in `~/.config/cargotools/sccache-remote.json`. Deleting the file is not enough: a
+   build that sees no host config leaves a generated config that uses the store alone (see "Host config").
 2. Run one wrapped build. CargoTools rewrites the generated config disk-only (the password leaves the disk),
    removes `SCCACHE_CONF` from the session and restarts a shared server that still runs the store.
-3. Optionally remove the user `SCCACHE_CONF` variable and the password file.
+3. Optionally delete the host config, and remove the user `SCCACHE_CONF` variable and the password file.
 
 On the store host: `tools/Install-SccacheRemoteStore.ps1 -Uninstall` removes the service, firewall rule and
 task; add `-RemoveData` to delete the snapshot and ACL files.
