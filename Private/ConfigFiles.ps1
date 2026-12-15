@@ -442,6 +442,79 @@ function Normalize-CargoConfigUnsupportedKeys {
     }
 }
 
+function Get-LegacyDevProfileOverride {
+    <#
+    .SYNOPSIS
+    The dev-profile dependency overrides that older hand-written managed configs carry.
+    .DESCRIPTION
+    No CargoTools version writes these, but merge-not-overwrite kept them wherever they were. `package."*"`
+    outranks `build-override` in cargo's precedence, so proc-macros and build scripts compile at opt-level 2
+    (syn/quote/proc-macro2 at 3). sccache cannot cache proc-macro crates, so they recompile on every warm build.
+    Measured on dtm-carbon-two (docs/remote-sccache.md, "Legacy dev-profile overrides"): cold builds about 3x
+    slower and warm rebuilds about 3x slower. Each entry is matched only when the section holds exactly these
+    keys and values, so a deliberate customisation survives.
+    #>
+    [CmdletBinding()]
+    param()
+
+    $legacy = [ordered]@{}
+    $legacy['*'] = [ordered]@{ 'opt-level' = 2; 'debug' = $false }
+    foreach ($name in 'syn', 'quote', 'proc-macro2') { $legacy[$name] = [ordered]@{ 'opt-level' = 3 } }
+    return $legacy
+}
+
+function Split-CargoConfigLegacyDevProfile {
+    <#
+    .SYNOPSIS
+    Removes the legacy dev-profile dependency overrides from a parsed cargo config.
+    .OUTPUTS
+    PSCustomObject with Config (the remaining config), Removed (the removed sections, for a restore file) and
+    Changes (messages).
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [System.Collections.Specialized.OrderedDictionary]$Config
+    )
+
+    $kept = [ordered]@{}
+    $removed = [ordered]@{}
+    $changes = @()
+    $legacy = Get-LegacyDevProfileOverride
+    foreach ($section in $Config.Keys) {
+        $match = $null
+        # Case-sensitive throughout: Cargo treats a custom profile `Dev` as distinct from `dev`, and TOML keys and
+        # package names are case-sensitive, so `[profile.Dev.package."*"]` or `OPT-LEVEL` is user data, not this block.
+        if ($section -cmatch '^profile\.dev\.package\.(?:"([^"]+)"|([A-Za-z0-9_-]+))$') {
+            $pkg = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
+            if (@($legacy.Keys) -ccontains $pkg) {
+                $want = $legacy[$pkg]
+                $have = $Config[$section]
+                $same = $have.Count -eq $want.Count
+                if ($same) {
+                    $haveKeys = @($have.Keys)
+                    foreach ($k in $want.Keys) {
+                        if ($haveKeys -cnotcontains $k -or $have[$k] -isnot $want[$k].GetType() -or $have[$k] -ne $want[$k]) { $same = $false; break }
+                    }
+                }
+                if ($same) { $match = $pkg }
+            }
+        }
+        if ($match) {
+            $removed[$section] = $Config[$section]
+            $changes += "Removed legacy [$section] override (dependencies and proc-macros built optimised in dev)"
+        } else {
+            $kept[$section] = $Config[$section]
+        }
+    }
+
+    return [PSCustomObject]@{
+        Config  = $kept
+        Removed = $removed
+        Changes = $changes
+    }
+}
+
 function Merge-TomlConfig {
     <#
     .SYNOPSIS
@@ -565,7 +638,13 @@ function Write-ConfigFile {
         if (-not $writeDir) { $writeDir = (Get-Location).Path }
         $tmpPath = Join-Path $writeDir ".$leaf.cargotools.tmp"
         $encoding = [System.Text.UTF8Encoding]::new($false)
-        [System.IO.File]::WriteAllText($tmpPath, $Content, $encoding)
+        # A .NET method failure is only statement-terminating, so without this the Move-Item below would still run
+        # and promote a stale or truncated temp file. Rethrowing from catch stops the caller too.
+        try {
+            [System.IO.File]::WriteAllText($tmpPath, $Content, $encoding)
+        } catch {
+            throw "Write-ConfigFile: could not write '$tmpPath' for '$Path': $($_.Exception.Message)"
+        }
         $moved = $false
         for ($attempt = 1; $attempt -le 3; $attempt++) {
             try {

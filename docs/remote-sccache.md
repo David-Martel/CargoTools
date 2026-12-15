@@ -166,6 +166,65 @@ or evicted, other checkouts of the same repository on that host, and hosts whose
 wrapper hides its own `CARGO_*` switches and `CARGO_TARGET_DIR` from rustc ([wrappers.md](wrappers.md)), so those
 do not split keys. A direct `cargo` call made after `Initialize-CargoEnv` still passes them, which splits the keys.
 
+## Legacy dev-profile overrides
+
+Some hand-written managed configs carry this block, which no CargoTools version writes but which
+`Initialize-RustDefaults` kept under merge-not-overwrite:
+
+```toml
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.dev.package."syn"]          # also "quote" and "proc-macro2"
+opt-level = 3
+```
+
+`package."*"` outranks `build-override` in cargo's
+[profile precedence](https://doc.rust-lang.org/cargo/reference/profiles.html#overrides), so every proc-macro
+and build script compiles optimised in dev. sccache does not cache proc-macro crates (it counts them as
+non-cacheable, not as misses), so they recompile, optimised, on every warm build.
+
+Measured on dtm-carbon-two (12 cores, rustc 1.100.1, sccache 0.21.0, `--jobs 12`). The bench is a bin crate
+using serde (derive), serde_json, tokio (macros, rt-multi-thread), thiserror, clap (derive) and regex. A is the
+block above plus `rustflags = ["-C", "link-arg=/DEBUG:FULL"]`; B is cargo defaults. Only `--config` differs.
+
+| Run | A (legacy block) | B (defaults) |
+|---|---|---|
+| Cold, wrapper off (0 sccache requests in each run), round 1 | 180.4 s | 63.8 s |
+| Cold, wrapper off, round 2 | 224.7 s | 66.0 s |
+| Warm: sccache populated, `cargo clean`, rebuild | 66.3 s (35 hits, 0 misses) | 22.4 s (35 hits, 0 misses) |
+
+A second run on the same host separated the two parts of A. C is the profile block alone, the part this
+change removes. D is the `/DEBUG:FULL` link argument alone. The host was faster overall during this run, so
+compare within a table, not across tables.
+
+| Run | C (profile block only) | D (`/DEBUG:FULL` only) |
+|---|---|---|
+| Cold, wrapper off (0 sccache requests in each run), round 1 | 123.0 s | 41.7 s |
+| Cold, wrapper off, round 2 | 144.6 s | 43.0 s |
+| Warm: sccache populated, `cargo clean`, rebuild | 57.4 s (35 hits, 0 misses) | 17.7 s (35 hits, 0 misses) |
+
+The profile block alone carries the cost: about 3 times slower both cold and warm. The `/DEBUG:FULL` argument
+is not the cause, and this change leaves it alone.
+
+An earlier, uncontrolled comparison pointed the same way. A larger workspace's warm rebuild took 60 to 66 s on
+dtm-p1gen7, which has the block (Windows, sccache 0.19.0). It took 6.1 s on minisforum-ms01, which has no
+block (Linux). The hosts, operating systems and sccache versions all differ, so only the A/B above isolates
+the block.
+
+`Initialize-RustDefaults -Scope Cargo` now removes each of these sections when it holds exactly the values
+above, of the same types, and nothing else. A section with any other key, value or type is left alone (for
+example `opt-level = "2"` or `debug = 0`). Matching is case-sensitive, so a custom profile named `Dev`, which
+Cargo treats as separate from `dev`, keeps its block. One known limit remains: CargoTools' TOML reader keys
+sections case-insensitively, so a file that holds both `[profile.dev.package."*"]` and
+`[profile.Dev.package."*"]` has them merged when it is read, before this step runs, whether or not the block
+is removed. If the restore file cannot be written, the run stops and `config.toml` is left unchanged. The removed sections are saved once to
+`config.toml.legacy-dev-profile.toml` beside the config, and the usual `config.toml.bak` is written too. If
+that file already exists from an earlier run, it is left as it is, and that run's removed sections are only in
+`config.toml.bak`. To keep the block, pass `-KeepLegacyDevProfile`. To restore it,
+paste the saved sections back into `config.toml` and run with `-KeepLegacyDevProfile` from then on.
+
 ## Host config
 
 Copy [`Config/sccache-remote.example.json`](../Config/sccache-remote.example.json) to
