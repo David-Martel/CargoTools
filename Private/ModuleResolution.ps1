@@ -45,7 +45,9 @@ function Resolve-CargoToolsLinkTarget {
     return $current
 }
 
-function Test-CargoToolsPathUnder {
+function Test-CargoToolsModulePathUnder {
+    # Not Test-CargoToolsPathUnder: DiskSpaceGuard.ps1 owns that name, and a second definition here replaced it
+    # (the module dot-sources Private/ in name order). Tests/ModuleStructure.Tests.ps1 guards against a repeat.
     param([string]$Path, [string[]]$Root)
     $p = ConvertTo-CargoToolsComparablePath $Path
     foreach ($r in $Root) {
@@ -101,7 +103,7 @@ function Get-CargoToolsModuleCandidate {
             IsLink      = ((ConvertTo-CargoToolsComparablePath $folder) -ne $key)
             HasManifest = $hasManifest
             Version     = $version
-            Synced      = (Test-CargoToolsPathUnder -Path $folder -Root $SyncedRoot)
+            Synced      = (Test-CargoToolsModulePathUnder -Path $folder -Root $SyncedRoot)
         }
     }
 }
@@ -129,7 +131,7 @@ function Test-CargoToolsModuleResolution {
     $self = $candidates | Where-Object { (ConvertTo-CargoToolsComparablePath $_.Resolved) -eq $loaded } | Select-Object -First 1
     $findings = [System.Collections.Generic.List[object]]::new()
 
-    if (Test-CargoToolsPathUnder -Path $loaded -Root $SyncedRoot) {
+    if (Test-CargoToolsModulePathUnder -Path $loaded -Root $SyncedRoot) {
         $findings.Add([pscustomobject]@{ Kind = 'LoadedSynced'; Message = "The loaded CargoTools ($LoadedBase) is under a synced folder (Documents or OneDrive). Install it under $env:LOCALAPPDATA\PowerShell\Modules instead." })
     }
     foreach ($c in $candidates) {

@@ -9,6 +9,9 @@
   that copy. Nothing is deleted. The README and troubleshooting guide now say to clone into
   `$env:LOCALAPPDATA\PowerShell\Modules`, and the wrappers look there before Documents.
   `Tests/ModuleResolution.Tests.ps1`: 14 tests on a fake PSModulePath, each finding with a positive control.
+  `Tests/ModuleStructure.Tests.ps1` fails when two module source files define the same function: the module
+  dot-sources them in name order, so the later one silently wins (a helper here first replaced the disk guard's
+  `Test-CargoToolsPathUnder`).
 - **Fix: a build that cannot see the host's remote-sccache config no longer switches the fleet store off.** The
   host config was read from `$HOME`, but the generated config and stamps live in the shared
   `%LOCALAPPDATA%\CargoTools`. Agent sessions redirect `HOME` and `USERPROFILE`, so their builds found no config and
