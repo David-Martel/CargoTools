@@ -1,6 +1,7 @@
 #Requires -Modules Pester
 
 BeforeAll {
+    . (Join-Path $PSScriptRoot 'Support/TestEnvironment.ps1')
     . (Join-Path $PSScriptRoot 'Support/SccacheRemoteIsolation.ps1'); Enter-SccacheRemoteTestIsolation
     $script:ModuleRoot = Split-Path -Parent $PSScriptRoot
     Import-Module (Join-Path $script:ModuleRoot 'CargoTools.psd1') -Force
@@ -125,11 +126,11 @@ Describe 'Active sccache opt-out' {
     AfterEach {
         foreach ($item in @(Get-ChildItem Env:)) {
             if (-not $script:SavedEnvironment.ContainsKey($item.Name)) {
-                [Environment]::SetEnvironmentVariable($item.Name, $null)
+                Set-TestEnvVariable -Name $item.Name -Value $null
             }
         }
         foreach ($item in $script:SavedEnvironment.GetEnumerator()) {
-            [Environment]::SetEnvironmentVariable($item.Key, $item.Value)
+            Set-TestEnvVariable -Name $item.Key -Value $item.Value
         }
     }
 

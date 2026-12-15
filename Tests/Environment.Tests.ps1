@@ -8,6 +8,7 @@ PATH sanitization, MSVC cl.exe resolution, and smart defaults.
 #>
 
 BeforeAll {
+    . (Join-Path $PSScriptRoot 'Support/TestEnvironment.ps1')
     . (Join-Path $PSScriptRoot 'Support/SccacheRemoteIsolation.ps1'); Enter-SccacheRemoteTestIsolation
     $modulePath = Split-Path -Parent $PSScriptRoot
     Import-Module (Join-Path $modulePath 'CargoTools.psd1') -Force
@@ -455,12 +456,12 @@ Describe 'Resolve-CacheRoot' {
         $script:SavedCacheRootOverrides = @{}
         foreach ($name in @('CARGOTOOLS_CACHE_ROOT', 'PCAI_CACHE_ROOT')) {
             $script:SavedCacheRootOverrides[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
-            [Environment]::SetEnvironmentVariable($name, $null, 'Process')
+            Set-TestEnvVariable -Name $name -Value $null
         }
     }
     AfterEach {
         foreach ($name in $script:SavedCacheRootOverrides.Keys) {
-            [Environment]::SetEnvironmentVariable($name, $script:SavedCacheRootOverrides[$name], 'Process')
+            Set-TestEnvVariable -Name $name -Value ($script:SavedCacheRootOverrides[$name])
         }
     }
     It 'Returns T:\RustCache when T: exists' {

@@ -1,6 +1,15 @@
 # Changelog
 
 ## Unreleased
+- **Tests: environment cleanup no longer leaves empty variables, and a suite-wide guard keeps it that way.** On
+  PowerShell 7.5+, `[Environment]::SetEnvironmentVariable(name, $null)` leaves the variable set to an empty string.
+  Ten sites in nine test files did that or restored a possibly-null saved value that way (found while reviewing the
+  disk-guard PR, whose new tests broke `Invoke-CargoWrapper.ExitStatus.Tests.ps1` with `CARGO_BUILD_JOBS=""`). They
+  now use `Set-TestEnvVariable` (`Tests/Support/TestEnvironment.ps1`). `SccacheCacheKey.Tests.ps1` also snapshotted
+  its environment after the remote-sccache isolation had set `CARGOTOOLS_SCCACHE_REMOTE_*`, and restored them in
+  `AfterAll`; the snapshot is now taken first. `Tests/ZZ.EnvironmentHygiene.Tests.ps1` runs last and fails on a raw
+  `$null` call, on any empty `CARGO*`/`RUST*`/`SCCACHE*` variable and on a variable still pointing into a test
+  isolation directory, each with a positive control.
 - **Perf: `Initialize-RustDefaults -Scope Cargo` removes the legacy dev-profile dependency overrides.**
   `[profile.dev.package."*"] opt-level = 2, debug = false` and `opt-level = 3` for syn, quote and proc-macro2
   are removed only when a section holds exactly those values and types, matched case-sensitively, so a custom

@@ -1,6 +1,7 @@
 #Requires -Modules Pester
 
 BeforeAll {
+    . (Join-Path $PSScriptRoot 'Support/TestEnvironment.ps1')
     Import-Module (Join-Path (Split-Path -Parent $PSScriptRoot) 'CargoTools.psd1') -Force
     $script:savedEnvironment = @{}
     $script:controlledEnvironment = @(
@@ -50,7 +51,7 @@ exit 0
 
 AfterAll {
     foreach ($name in $script:controlledEnvironment) {
-        [Environment]::SetEnvironmentVariable($name, $script:savedEnvironment[$name])
+        Set-TestEnvVariable -Name $name -Value ($script:savedEnvironment[$name])
     }
 }
 
@@ -58,7 +59,7 @@ Describe 'Invoke-CargoWrapper native argv and status contract' {
     BeforeEach {
         Remove-Item Env:CARGOTOOLS_CONTRACT_ENVLOG -ErrorAction SilentlyContinue
         foreach ($name in $script:controlledEnvironment | Where-Object { $_ -notlike 'CARGOTOOLS_CONTRACT_*' }) {
-            [Environment]::SetEnvironmentVariable($name, $null)
+            Set-TestEnvVariable -Name $name -Value $null
         }
         $env:CARGOTOOLS_ENFORCE_QUALITY = '1'
         $env:CARGOTOOLS_RUN_TESTS_AFTER_BUILD = '0'
@@ -523,7 +524,7 @@ Describe 'Invoke-CargoWrapper real preflight opt-out contract' {
     BeforeEach {
         Remove-Item Env:CARGOTOOLS_CONTRACT_ENVLOG -ErrorAction SilentlyContinue
         foreach ($name in $script:controlledEnvironment | Where-Object { $_ -notlike 'CARGOTOOLS_CONTRACT_*' }) {
-            [Environment]::SetEnvironmentVariable($name, $null)
+            Set-TestEnvVariable -Name $name -Value $null
         }
         $env:CARGOTOOLS_ENFORCE_QUALITY = '1'
         $env:CARGOTOOLS_AUTO_FIX = '1'

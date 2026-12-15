@@ -8,6 +8,7 @@ toolchains are missing, Cargo.toml is malformed, and other non-happy-path cases.
 #>
 
 BeforeAll {
+    . (Join-Path $PSScriptRoot 'Support/TestEnvironment.ps1')
     $modulePath = Split-Path -Parent $PSScriptRoot
     Import-Module (Join-Path $modulePath 'CargoTools.psd1') -Force
 
@@ -284,12 +285,12 @@ Describe 'Preflight --no-preflight overrides mandatory quality gate' {
             'CARGO_PREFLIGHT_BLOCKING'
         )) {
             $script:OptOutEnv[$name] = [Environment]::GetEnvironmentVariable($name)
-            [Environment]::SetEnvironmentVariable($name, $null)
+            Set-TestEnvVariable -Name $name -Value $null
         }
     }
     AfterEach {
         foreach ($name in $script:OptOutEnv.Keys) {
-            [Environment]::SetEnvironmentVariable($name, $script:OptOutEnv[$name])
+            Set-TestEnvVariable -Name $name -Value ($script:OptOutEnv[$name])
         }
     }
     # Regression coverage: a build wrapper must never rewrite source (clippy --fix + fmt)
