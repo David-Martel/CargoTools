@@ -791,11 +791,15 @@ function Ensure-RunArgSeparator {
     if ($primary -ne 'run') { return $ArgsList }
 
     $flagsWithValue = @(
-        '--bin','--example','--package','-p','--profile','--target','--features','--target-dir'
+        '--bin','--example','--package','-p','--profile','--target','--features','-F','--target-dir',
+        '--manifest-path','-m','--jobs','-j','--color','--config','--message-format','-Z'
     )
     $flagsNoValue = @(
-        '--release','--all-features','--no-default-features','--quiet','-q','-vv','-v','--verbose'
+        '--release','-r','--all-features','--no-default-features','--quiet','-q','--verbose','--help','-h',
+        '--locked','--offline','--frozen','--keep-going','--ignore-rust-version','--timings','--unit-graph'
     )
+    # Short options that carry their value (-j2, -papp) and repeated -v.
+    $attachedShort = '^-(?:[pFmjZ].+|v+)$'
 
     $seenRun = $false
     $expectValue = $false
@@ -817,6 +821,7 @@ function Ensure-RunArgSeparator {
         }
 
         if ($flagsNoValue -ccontains $arg) { continue }
+        if ($arg -cmatch $attachedShort) { continue }
         if ($arg -like '--*=*') { continue }
         if ($arg -like '-*' -and $flagsWithValue -cnotcontains $arg -and $flagsNoValue -cnotcontains $arg) {
             $result = New-Object System.Collections.Generic.List[string]
