@@ -791,11 +791,16 @@ function Ensure-RunArgSeparator {
     if ($primary -ne 'run') { return $ArgsList }
 
     $flagsWithValue = @(
-        '--bin','--example','--package','-p','--profile','--target','--features','--target-dir'
+        '--bin','--example','--package','-p','--profile','--target','--features','-F','--target-dir',
+        '--manifest-path','-m','--jobs','-j','--color','--config','--message-format','-Z'
     )
     $flagsNoValue = @(
-        '--release','--all-features','--no-default-features','--quiet','-q','-vv','-v','--verbose'
+        '--release','-r','--all-features','--no-default-features','--quiet','-q','--verbose','--help','-h',
+        '--locked','--offline','--frozen','--keep-going','--ignore-rust-version','--timings','--unit-graph'
     )
+    # Attached short forms that a program is unlikely to use itself. -papp and -Ffull stay with the program, because
+    # they look the same as single-dash program options such as -port.
+    $attachedShort = '^-(?:[rqv]*j\d+|[rqv]{2,}|Z[\w-]+|m.+\.toml)$'
 
     $seenRun = $false
     $expectValue = $false
@@ -817,7 +822,8 @@ function Ensure-RunArgSeparator {
         }
 
         if ($flagsNoValue -ccontains $arg) { continue }
-        if ($arg -like '--*=*') { continue }
+        if ($arg -cmatch $attachedShort) { continue }
+        if ($arg -like '--*=*' -and $flagsWithValue -ccontains ($arg -split '=', 2)[0]) { continue }
         if ($arg -like '-*' -and $flagsWithValue -cnotcontains $arg -and $flagsNoValue -cnotcontains $arg) {
             $result = New-Object System.Collections.Generic.List[string]
             for ($j = 0; $j -lt $i; $j++) { $result.Add([string]$ArgsList[$j]) }

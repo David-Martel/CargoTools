@@ -396,6 +396,59 @@ Describe 'Ensure-RunArgSeparator' {
         $dashIdx = [Array]::IndexOf($result, '--')
         $releaseIdx | Should -BeLessThan $dashIdx
     }
+
+    # Protects cargo's own options: moving one behind `--` hands it to the program and changes what cargo builds.
+    # Source: `cargo run --help` on 1.100.
+    It 'Keeps <Name> with cargo' -ForEach @(
+        @{ Name = '--manifest-path with a value'; Flag = @('--manifest-path', 'p/Cargo.toml') }
+        @{ Name = '--manifest-path=value'; Flag = @('--manifest-path=p/Cargo.toml') }
+        @{ Name = '-m with a value'; Flag = @('-m', 'p/Cargo.toml') }
+        @{ Name = 'attached -m'; Flag = @('-mp/Cargo.toml') }
+        @{ Name = '-j with a value'; Flag = @('-j', '2') }
+        @{ Name = 'attached -j'; Flag = @('-j2') }
+        @{ Name = '--jobs'; Flag = @('--jobs', '2') }
+        @{ Name = '-F'; Flag = @('-F', 'full') }
+        @{ Name = 'a short group'; Flag = @('-rj2') }
+        @{ Name = '--bin=value'; Flag = @('--bin=app') }
+        @{ Name = '--color'; Flag = @('--color', 'never') }
+        @{ Name = '--config'; Flag = @('--config', 'net.offline=true') }
+        @{ Name = '--message-format'; Flag = @('--message-format', 'short') }
+        @{ Name = '-Z'; Flag = @('-Z', 'unstable-options') }
+        @{ Name = '-r'; Flag = @('-r') }
+        @{ Name = '--locked'; Flag = @('--locked') }
+        @{ Name = '--offline'; Flag = @('--offline') }
+        @{ Name = '--frozen'; Flag = @('--frozen') }
+        @{ Name = '--keep-going'; Flag = @('--keep-going') }
+        @{ Name = '--ignore-rust-version'; Flag = @('--ignore-rust-version') }
+        @{ Name = '--timings'; Flag = @('--timings') }
+        @{ Name = '--unit-graph'; Flag = @('--unit-graph') }
+        @{ Name = '-vvv'; Flag = @('-vvv') }
+        @{ Name = '--help'; Flag = @('--help') }
+    ) {
+        $result = & $script:EnsureRunArgSeparator (@('run') + $Flag + @('input.txt'))
+        $result | Should -Be (@('run') + $Flag + @('--', 'input.txt'))
+    }
+    It 'Adds no separator when only cargo options are given' {
+        $result = & $script:EnsureRunArgSeparator @('run', '--locked', '-m', 'p/Cargo.toml')
+        $result | Should -Be @('run', '--locked', '-m', 'p/Cargo.toml')
+    }
+    It 'Leaves the same text to the program after its first argument' {
+        $result = & $script:EnsureRunArgSeparator @('run', 'input.txt', '--manifest-path', 'x', '--locked')
+        $result | Should -Be @('run', '--', 'input.txt', '--manifest-path', 'x', '--locked')
+    }
+    It 'Forwards <Option>, which only resembles a cargo option' -ForEach @(
+        @{ Option = '-json' }
+        @{ Option = '-port' }
+        @{ Option = '-manifest' }
+        @{ Option = '--port=8080' }
+    ) {
+        $result = & $script:EnsureRunArgSeparator @('run', '--locked', $Option, 'input.txt')
+        $result | Should -Be @('run', '--locked', '--', $Option, 'input.txt')
+    }
+    It 'Still forwards an option cargo does not have' {
+        $result = & $script:EnsureRunArgSeparator @('run', '--release', '--port', '8080')
+        $result | Should -Be @('run', '--release', '--', '--port', '8080')
+    }
 }
 
 Describe 'Ensure-CargoDriverArgSeparator' {
