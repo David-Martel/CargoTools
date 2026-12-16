@@ -132,7 +132,7 @@ Describe 'Invoke-RustupCargo' {
         $script:Log = Join-Path $TestDrive "calls-$([guid]::NewGuid().ToString('N')).jsonl"
         $script:Stub = Join-Path $TestDrive 'rustup-stub.ps1'
         Set-Content -LiteralPath $script:Stub -Value @'
-$names = 'CARGO_TARGET_DIR', 'CARGO_USE_LLD', 'CARGO_PREFLIGHT_MODE', 'CARGO_AUTO_COPY', 'CARGO_INCREMENTAL', 'CARGO_HOME'
+$names = 'CARGO_TARGET_DIR', 'CARGO_USE_LLD', 'CARGO_PREFLIGHT_MODE', 'CARGO_AUTO_COPY', 'CARGO_AUTO_COPY_EXTRA', 'CARGO_INCREMENTAL', 'CARGO_HOME'
 $seen = [ordered]@{}
 foreach ($n in $names) { $seen[$n] = [Environment]::GetEnvironmentVariable($n) }
 [pscustomobject]@{ Args = @($args); Env = $seen } | ConvertTo-Json -Compress -Depth 4 | Add-Content -LiteralPath $env:CT_STUB_LOG
@@ -173,6 +173,17 @@ $global:LASTEXITCODE = 0
         $env:CARGO_AUTO_COPY | Should -Be '1'
     }
 
+    It 'hides CARGO_AUTO_COPY_EXTRA from cargo as well' {
+        # Detects: the AutoCopy runtime-file list reaching rustc, where sccache hashes every CARGO_* variable and a
+        # different list would give each checkout its own cache.
+        $env:CARGO_AUTO_COPY_EXTRA = 'native*.dll'
+        try {
+            & $script:CargoModule { param($stub) Invoke-RustupCargo -RustupPath $stub -Toolchain stable -CargoArgs @('check') } $script:Stub
+            $call = Read-Call
+            $call.Env.CARGO_AUTO_COPY_EXTRA | Should -BeNullOrEmpty
+            $env:CARGO_AUTO_COPY_EXTRA | Should -Be 'native*.dll'
+        } finally { Remove-Item Env:CARGO_AUTO_COPY_EXTRA -ErrorAction SilentlyContinue }
+    }
     It 'leaves genuine cargo variables in place' {
         & $script:CargoModule { param($stub) Invoke-RustupCargo -RustupPath $stub -Toolchain stable -CargoArgs @('check') } $script:Stub
         $call = Read-Call

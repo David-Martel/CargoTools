@@ -57,7 +57,7 @@ cargo.ps1 -> cargo-route.ps1 -> Invoke-CargoRoute
 7. **Nextest rewrite** — `cargo test` transparently becomes `cargo nextest run` when enabled
 8. **Build** — `rustup run stable cargo @args` (never bare `cargo`)
 9. **Sccache auto-retry** — if build fails and sccache is dead, restart and retry once
-10. **Auto-copy** — copies build outputs from shared `T:\RustCache\cargo-target` to local `./target/`
+10. **Auto-copy** — copies this project's build outputs (targets from `cargo metadata --no-deps`) from shared `T:\RustCache\cargo-target` to local `./target/`; never other projects' files
 
 ### Module Layout
 
@@ -66,7 +66,7 @@ cargo.ps1 -> cargo-route.ps1 -> Invoke-CargoRoute
 - `Private/Common.ps1` — C# inline types (`ShellEscape`, `ProcessMutex`, `FileCopy`) + shared utilities (`Test-Truthy`, `Normalize-ArgsList`, `Classify-Target`, `Convert-ArgsToShell`)
 - `Private/Environment.ps1` — `Initialize-CargoEnv`, cache root resolution, PATH sanitization, MSVC resolution, sccache management, lld resolution, smart defaults
 - `Private/Preflight.ps1` — preflight arg parsing, IDE guard, local/shell command generation
-- `Private/BuildOutput.ps1` — extension-based profile directory copy with C# retry accelerator
+- `Private/BuildOutput.ps1` — per-project profile directory copy (own cargo targets only, via `cargo metadata --no-deps` with a manifest fallback) with C# retry accelerator
 - `Private/Progress.ps1` — verbosity system (0-3 + llm), build phases, diagnostics formatting
 - `Private/LlmOutput.ps1` — AI-friendly structured output (JSON status, context snapshots, cargo JSON parsing)
 - `Private/ConfigFiles.ps1` — TOML read/write/merge primitives, default config generators
@@ -109,7 +109,7 @@ cargo.ps1 -> cargo-route.ps1 -> Invoke-CargoRoute
 **WSL**: `CARGO_WSL_CACHE` (shared|native), `CARGO_WSL_SCCACHE`
 **Docker**: `CARGO_DOCKER_SCCACHE`, `CARGO_DOCKER_ZIGBUILD`
 **Preflight**: `CARGO_PREFLIGHT`, `CARGO_PREFLIGHT_MODE` (check|clippy|fmt|deny|all), `CARGO_PREFLIGHT_STRICT`, `CARGO_PREFLIGHT_BLOCKING`, `CARGO_PREFLIGHT_IDE_GUARD`, `CARGO_PREFLIGHT_FORCE`, `CARGO_RA_PREFLIGHT`
-**Build**: `CARGO_USE_LLD`, `CARGO_USE_NATIVE`, `CARGO_USE_FASTLINK`, `CARGO_AUTO_COPY`, `CARGO_AUTO_COPY_EXAMPLES`, `CARGO_VERBOSITY` (0-3|llm)
+**Build**: `CARGO_USE_LLD`, `CARGO_USE_NATIVE`, `CARGO_USE_FASTLINK`, `CARGO_AUTO_COPY`, `CARGO_AUTO_COPY_EXAMPLES`, `CARGO_AUTO_COPY_EXTRA`, `CARGO_VERBOSITY` (0-3|llm)
 **Quick-check**: `CARGO_QUICK_CHECK=1` (rewrite build to check for fast validation)
 **Passthrough**: `CARGO_RAW=1` (bypass all wrapper behavior)
 **Nextest**: `CARGO_USE_NEXTEST` (auto-enables when cargo-nextest installed)

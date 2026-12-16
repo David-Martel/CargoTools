@@ -362,7 +362,7 @@ function Get-LastCodegenValue {
 }
 
 # Variables this module defines and reads itself. They are not cargo settings.
-$script:CargoToolsPrivateEnvPattern = '^CARGO_(USE_[A-Z]+|PREFLIGHT[A-Z_]*|RA_PREFLIGHT|ROUTE_[A-Z]+|WSL_[A-Z]+|LLM_[A-Z]+|DOCKER_[A-Z]+|AUTO_COPY(_EXAMPLES)?|QUICK_CHECK|VERBOSITY|PROFILE|RAW|LLD_PATH|TIMINGS|RELEASE_LTO|TOOLCHAIN)$'
+$script:CargoToolsPrivateEnvPattern = '^CARGO_(USE_[A-Z]+|PREFLIGHT[A-Z_]*|RA_PREFLIGHT|ROUTE_[A-Z]+|WSL_[A-Z]+|LLM_[A-Z]+|DOCKER_[A-Z]+|AUTO_COPY(_EXAMPLES|_EXTRA)?|QUICK_CHECK|VERBOSITY|PROFILE|RAW|LLD_PATH|TIMINGS|RELEASE_LTO|TOOLCHAIN)$'
 
 function Add-CargoTargetDirArg {
     <#

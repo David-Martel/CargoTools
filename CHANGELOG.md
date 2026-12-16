@@ -1,6 +1,20 @@
 # Changelog
 
 ## Unreleased
+- **Fix: AutoCopy stages only the current project's outputs.** `Copy-ProfileDirectory` took every top-level
+  `.exe`/`.dll`/`.pdb`/`.lib`/`.rlib` of the shared `CARGO_TARGET_DIR` profile folder, so one build left hundreds
+  of files (about 7 GB in one project) that belong to other projects in `.\target\<profile>`. The copy is now
+  filtered by the project's own cargo targets from `cargo metadata --no-deps` (renamed and auto-discovered bins,
+  glob workspace members, rlib, cdylib and its import library, and examples), matched by whole target name with
+  rustc's dash-to-underscore spelling for `.pdb`/`.rlib`. When metadata is unavailable the names come from the
+  manifest (`[package]`, `[[bin]]`, explicit members), which copies fewer files, never more; with no name nothing
+  is copied and a warning says so. Runtime files that no target produces are left behind unless the new
+  `CARGO_AUTO_COPY_EXTRA` (wildcard file names, `;` or `,` separated) names them; it is also hidden from cargo like
+  the other private `CARGO_*` switches. `Copy-ProfileDirectory` now requires `-OutputNames`.
+  `Tests/BuildOutput.Tests.ps1`: eight cases that failed before (other projects' files in a fake shared folder, each
+  with the project's own files as positive control), and two old cases that asserted the copy-everything behaviour
+  now assert the opposite. `Tests/CONTRACT_TEST_REVIEW.csv` binds `Private/BuildOutput.ps1`, so its recorded hash is
+  stale until that manual review is repeated.
 - **Fix: CargoTools manages the sccache server that cargo actually compiles through (#51).** cargo applies an
   `[env]` entry with `force = true` over the process environment. On gen7, `$CARGO_HOME/config.toml` forced
   `SCCACHE_SERVER_PORT=4810` while `resolved-port.txt` said 4293, so a session without the user variable checked,

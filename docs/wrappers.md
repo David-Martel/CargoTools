@@ -198,7 +198,7 @@ Direct Windows/MSVC backend. This is the wrapper invoked by `cargo-route` when t
 | `--use-native` / `--no-native` | off | Toggle `-C target-cpu=native`. |
 | `--fastlink` / `--no-fastlink` | off | Toggle MSVC `/DEBUG:FASTLINK`. |
 | `--llm-debug` | off | Set `RUST_BACKTRACE=full`, `CARGO_TERM_COLOR=always`, debuginfo=1, verbosity=3. |
-| `--auto-copy` / `--no-auto-copy` | auto for `build`, `run`, and `install` | Stage or skip outputs from the shared target. `test` and `bench` stage only when explicitly enabled. |
+| `--auto-copy` / `--no-auto-copy` | auto for `build`, `run`, and `install` | Stage or skip this project's outputs from the shared target (see [Auto-copy](#auto-copy)). `test` and `bench` stage only when explicitly enabled. |
 | `--preflight` | off | Run `cargo check` before build. |
 | `--preflight-mode <check\|clippy\|fmt\|deny\|all>` | check | Preflight type. |
 | `--preflight-ra` | off | Run rust-analyzer diagnostics before build. |
@@ -234,6 +234,30 @@ PS C:\> $env:CARGO_VERBOSITY = 'llm'; cargo-wrapper build --release
 
 **Exit codes:** standard wrapper codes; cargo failures are passthrough.
 
+### Auto-copy
+
+With a shared `CARGO_TARGET_DIR`, cargo writes every project's top-level outputs into one profile folder
+(`<shared>\<profile>\`). After a build the wrapper stages the **current project's** outputs into
+`.\target\<profile>\` and nothing else; the shared folder also holds the binaries, symbols and libraries of every
+other project built on the host, and copying those filled a project's `target` with gigabytes it never built.
+Implementation: [`Private/BuildOutput.ps1`](../Private/BuildOutput.ps1); behaviour pinned by
+[`Tests/BuildOutput.Tests.ps1`](../Tests/BuildOutput.Tests.ps1).
+
+- **Which targets are the project's.** `cargo metadata --no-deps` lists the package and every workspace member with
+  their targets, so renamed `[[bin]]` entries, bins discovered under `src/bin`, glob workspace members, cdylibs and
+  examples are all found. When metadata cannot be read (no rustup, or a manifest cargo rejects) the names come from
+  the manifest instead: `[package] name`, `[[bin]]` names and explicit workspace members. That fallback sees fewer
+  targets, so it copies fewer files, never more. With no target name at all nothing is copied and a warning says so.
+- **Which files match.** Whole target names only, in the spellings rustc writes: `name.exe`, `name.pdb` (dashes
+  become underscores), `name.dll`, `name.dll.lib`, `name.lib`, `name.wasm`, and `libname.rlib` / `.so` / `.dylib` /
+  `.a`. A project named `foo` does not take `foo-extra.exe`, `foo2.exe` or `libfoo.exe`. Two projects that use the same
+  target name still share a file name in the shared folder; cargo itself cannot tell them apart there either.
+- **Examples.** `CARGO_AUTO_COPY_EXAMPLES=1` stages only the project's own example targets from `examples\`.
+- **Runtime files.** A DLL that no cargo target produces (for example one a build script drops into the profile
+  folder) cannot be attributed to a project, so it is left behind by default. Name it in `CARGO_AUTO_COPY_EXTRA`
+  (`onnxruntime*.dll;native_helper.dll`) to stage it. The patterns are file names, matched at the top of the profile
+  folder only.
+- **`deps\`.** The `deps` folder is still linked (a junction) to the shared one, not copied.
 ## Wrapper: cargo-route
 
 **Synopsis:** `cargo-route [<route-flags>] [<cargo-args>]`
@@ -418,7 +442,8 @@ Consolidated table. For wrapper-specific defaults, see the per-wrapper sections 
 | `CARGO_RELEASE_LTO` | `1` | Thin LTO + codegen-units=1 for `--release`. |
 | `CARGO_QUICK_CHECK` | `1` | Rewrite `build` -> `check`. |
 | `CARGO_AUTO_COPY` | `1`, `0` | Copy outputs from shared target dir to local `target/`. |
-| `CARGO_AUTO_COPY_EXAMPLES` | `1` | Include `examples/` subdirectory in auto-copy. |
+| `CARGO_AUTO_COPY_EXAMPLES` | `1` | Also stage the project's own `examples/` outputs. |
+| `CARGO_AUTO_COPY_EXTRA` | wildcard file names, `;` or `,` separated | Runtime files to stage that no cargo target produces, for example `onnxruntime*.dll` dropped into the profile folder by a build script. See [Auto-copy](#auto-copy). |
 
 ### Verbosity & output
 
