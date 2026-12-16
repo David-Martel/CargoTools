@@ -408,7 +408,8 @@ Describe 'Ensure-RunArgSeparator' {
         @{ Name = 'attached -j'; Flag = @('-j2') }
         @{ Name = '--jobs'; Flag = @('--jobs', '2') }
         @{ Name = '-F'; Flag = @('-F', 'full') }
-        @{ Name = 'attached -p'; Flag = @('-papp') }
+        @{ Name = 'a short group'; Flag = @('-rj2') }
+        @{ Name = '--bin=value'; Flag = @('--bin=app') }
         @{ Name = '--color'; Flag = @('--color', 'never') }
         @{ Name = '--config'; Flag = @('--config', 'net.offline=true') }
         @{ Name = '--message-format'; Flag = @('--message-format', 'short') }
@@ -434,6 +435,15 @@ Describe 'Ensure-RunArgSeparator' {
     It 'Leaves the same text to the program after its first argument' {
         $result = & $script:EnsureRunArgSeparator @('run', 'input.txt', '--manifest-path', 'x', '--locked')
         $result | Should -Be @('run', '--', 'input.txt', '--manifest-path', 'x', '--locked')
+    }
+    It 'Forwards <Option>, which only resembles a cargo option' -ForEach @(
+        @{ Option = '-json' }
+        @{ Option = '-port' }
+        @{ Option = '-manifest' }
+        @{ Option = '--port=8080' }
+    ) {
+        $result = & $script:EnsureRunArgSeparator @('run', '--locked', $Option, 'input.txt')
+        $result | Should -Be @('run', '--locked', '--', $Option, 'input.txt')
     }
     It 'Still forwards an option cargo does not have' {
         $result = & $script:EnsureRunArgSeparator @('run', '--release', '--port', '8080')
