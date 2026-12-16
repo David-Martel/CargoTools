@@ -509,6 +509,7 @@ function Get-TargetFromArgs {
     $ArgsList = Normalize-ArgsList $ArgsList
     for ($i = 0; $i -lt $ArgsList.Count; $i++) {
         $arg = $ArgsList[$i]
+        if ($arg -eq '--') { break }
         if ($arg -eq '--target') {
             if ($i + 1 -lt $ArgsList.Count) { return $ArgsList[$i + 1] }
         }

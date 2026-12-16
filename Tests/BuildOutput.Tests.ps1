@@ -563,84 +563,108 @@ Describe 'AutoCopy stages only the current project outputs' {
         }
     }
 
-    Context 'which cargo arguments choose the targets' {
-        # Protects: a build of one package, bin or manifest stages only what that build produced.
-        # Detects: accepting every target of the workspace, so a stale sibling binary from an earlier build of
-        # another member is staged next to a fresh one, and ignoring --manifest-path.
+    Context 'the workspace of the manifest, whatever the command line selected' {
+        # Protects: AutoCopy leaves in .\target what a private target directory would hold, which is every output of
+        # this workspace (stale ones from earlier builds included) and nothing from other projects.
+        # Detects: narrowing the set by package, bin, example, exclude or default-member flags, which dropped files
+        # cargo had just built (default members of a workspace with a root package, -p with a full package id, an
+        # example-only build that still needs its bin), and reading a manifest from the arguments of the program that
+        # `cargo run` starts.
         BeforeAll {
-            # Two members; alpha is the only default member of the workspace.
+            # A root package ("root-app") and two members; the workspace default-members name only "member-tool".
             $script:WorkspaceMeta = {
-                param([string]$Root, [bool]$WithDefaults = $true)
+                param([string]$Root)
                 $pkg = {
-                    param($name, $bin)
+                    param($name, $dir, $target)
                     @{
-                        id            = "pkg:$name"
+                        id            = "path+file:///w#$name@0.1.0"
                         name          = $name
-                        manifest_path = (Join-Path $Root "crates\$name\Cargo.toml")
-                        targets       = @(
-                            @{ name = $bin; kind = @('bin'); crate_types = @('bin') }
-                        )
+                        manifest_path = (Join-Path $Root "$dir\Cargo.toml")
+                        targets       = @($target)
                     }
                 }
-                $meta = @{
-                    packages          = @((& $pkg 'alpha' 'alpha-tool'), (& $pkg 'beta' 'beta-tool'))
-                    workspace_members = @('pkg:alpha', 'pkg:beta')
-                }
-                if ($WithDefaults) { $meta['workspace_default_members'] = @('pkg:alpha') }
-                $meta | ConvertTo-Json -Depth 8 -Compress
+                $bin = { param($n, $extra) $h = @{ name = $n; kind = @('bin'); crate_types = @('bin') }; if ($extra) { $h += $extra }; $h }
+                @{
+                    packages                  = @(
+                        (& $pkg 'root-app' '.' (& $bin 'root-app' $null)),
+                        (& $pkg 'member-tool' 'crates\member' (& $bin 'member-tool' @{ 'required-features' = @('extra') })),
+                        (& $pkg 'sibling' 'crates\sibling' @{ name = 'demo'; kind = @('example'); crate_types = @('bin') })
+                    )
+                    workspace_default_members = @('path+file:///w#member-tool@0.1.0')
+                } | ConvertTo-Json -Depth 8 -Compress
             }
-            $script:BothBins = @('alpha-tool.exe', 'alpha_tool.pdb', 'beta-tool.exe', 'beta_tool.pdb')
+            $script:RootFiles = @('root-app.exe', 'root_app.pdb')
+            $script:MemberFiles = @('member-tool.exe', 'member_tool.pdb')
         }
 
-        It 'stages <Expect> for cargo arguments <Label>' -ForEach @(
-            @{ Label = 'default (workspace default members)'; CargoArgs = @('build'); Expect = 'alpha only'; Files = @('alpha-tool.exe', 'alpha_tool.pdb') }
-            @{ Label = '-p alpha'; CargoArgs = @('build', '-p', 'alpha'); Expect = 'alpha only'; Files = @('alpha-tool.exe', 'alpha_tool.pdb') }
-            @{ Label = '-p beta'; CargoArgs = @('build', '-p', 'beta'); Expect = 'beta only'; Files = @('beta-tool.exe', 'beta_tool.pdb') }
-            @{ Label = '--package=beta'; CargoArgs = @('build', '--package=beta'); Expect = 'beta only'; Files = @('beta-tool.exe', 'beta_tool.pdb') }
-            @{ Label = '-pbeta'; CargoArgs = @('build', '-pbeta'); Expect = 'beta only'; Files = @('beta-tool.exe', 'beta_tool.pdb') }
-            @{ Label = '--workspace --bin beta-tool'; CargoArgs = @('build', '--workspace', '--bin', 'beta-tool'); Expect = 'beta-tool only'; Files = @('beta-tool.exe', 'beta_tool.pdb') }
-            @{ Label = '--bin=alpha-tool --workspace'; CargoArgs = @('build', '--bin=alpha-tool', '--workspace'); Expect = 'alpha-tool only'; Files = @('alpha-tool.exe', 'alpha_tool.pdb') }
-            @{ Label = '-p beta --bin beta-tool'; CargoArgs = @('build', '-p', 'beta', '--bin', 'beta-tool'); Expect = 'beta-tool only'; Files = @('beta-tool.exe', 'beta_tool.pdb') }
-            @{ Label = '--workspace --exclude beta'; CargoArgs = @('build', '--workspace', '--exclude', 'beta'); Expect = 'alpha only'; Files = @('alpha-tool.exe', 'alpha_tool.pdb') }
-            @{ Label = '--workspace (positive control)'; CargoArgs = @('build', '--workspace'); Expect = 'both members'; Files = @('alpha-tool.exe', 'alpha_tool.pdb', 'beta-tool.exe', 'beta_tool.pdb') }
-            @{ Label = '--workspace after a bare -- is not ours'; CargoArgs = @('run', '--', '--workspace'); Expect = 'alpha only'; Files = @('alpha-tool.exe', 'alpha_tool.pdb') }
+        It 'stages a stale sibling member''s output on purpose, with nothing from other projects' {
+            # A private target directory keeps every output of its workspace, so a sibling's file belongs there too.
+            $proj = & $script:NewProject "[workspace]`nmembers = [`"crates/*`"]`n[package]`nname = `"root-app`"`nversion = `"0.1.0`"`n"
+            $shared = & $script:NewSharedProfile ($script:RootFiles + $script:MemberFiles)
+            & $script:UseMetadata (& $script:WorkspaceMeta $proj)
+
+            $null = & $script:CopyBuildOutputToLocal -Profile 'release' -ProjectRoot $proj -SharedTarget $shared -ArgsList @('build') -Quiet
+
+            (& $script:Staged $proj) | Should -Be (& $script:Sorted ($script:RootFiles + $script:MemberFiles))
+        }
+
+        It 'stages the build''s outputs for cargo arguments <Label>' -ForEach @(
+            @{ Label = 'default (workspace default-members without the root package)'; CargoArgs = @('build') }
+            @{ Label = '-p with a full package id'; CargoArgs = @('build', '-p', 'path+file:///w#member-tool@0.1.0') }
+            @{ Label = '--package with a glob'; CargoArgs = @('build', '--package', 'member-*') }
+            @{ Label = '--workspace --exclude root-app'; CargoArgs = @('build', '--workspace', '--exclude', 'root-app') }
+            @{ Label = '--bin member-tool'; CargoArgs = @('build', '--bin', 'member-tool') }
+            @{ Label = '--example demo (the bin is still the project''s)'; CargoArgs = @('build', '--example', 'demo') }
+            @{ Label = 'run with program arguments'; CargoArgs = @('run', '--', '--package', 'other', '--bin', 'x') }
         ) {
-            $proj = & $script:NewProject "[workspace]`nmembers = [`"crates/*`"]`n"
-            $shared = & $script:NewSharedProfile $script:BothBins
+            $proj = & $script:NewProject "[workspace]`nmembers = [`"crates/*`"]`n[package]`nname = `"root-app`"`nversion = `"0.1.0`"`n"
+            $shared = & $script:NewSharedProfile ($script:RootFiles + $script:MemberFiles + @('other-project.exe', 'other_project.pdb'))
             & $script:UseMetadata (& $script:WorkspaceMeta $proj)
 
             $null = & $script:CopyBuildOutputToLocal -Profile 'release' -ProjectRoot $proj -SharedTarget $shared -ArgsList $CargoArgs -Quiet
 
-            (& $script:Staged $proj) | Should -Be (& $script:Sorted $Files)
+            (& $script:Staged $proj) | Should -Be (& $script:Sorted ($script:RootFiles + $script:MemberFiles))
         }
 
-        It 'builds every member of a virtual workspace that declares no default members' {
-            $proj = & $script:NewProject "[workspace]`nmembers = [`"crates/*`"]`n"
-            $shared = & $script:NewSharedProfile $script:BothBins
-            & $script:UseMetadata (& $script:WorkspaceMeta $proj $false)
-
-            $null = & $script:CopyBuildOutputToLocal -Profile 'release' -ProjectRoot $proj -SharedTarget $shared -ArgsList @('build') -Quiet
-
-            (& $script:Staged $proj) | Should -Be (& $script:Sorted $script:BothBins)
-        }
-
-        It 'reads the manifest named by --manifest-path, <Form>' -ForEach @(
-            @{ Form = 'two arguments'; Build = { param($m) @('build', '--manifest-path', $m) } }
+        It 'reads the manifest named by <Form>' -ForEach @(
+            @{ Form = '--manifest-path <path>'; Build = { param($m) @('build', '--manifest-path', $m) } }
             @{ Form = '--manifest-path=<path>'; Build = { param($m) @('build', "--manifest-path=$m") } }
+            @{ Form = '-m <path>'; Build = { param($m) @('build', '-m', $m) } }
+            @{ Form = '-m<path>'; Build = { param($m) @('build', "-m$m") } }
         ) {
             # The checkout has no manifest of its own: cargo was pointed at another one.
             $proj = Join-Path $script:TestRoot "bare_$(Get-Random)"
             New-Item -ItemType Directory -Path $proj -Force | Out-Null
-            $elsewhere = & $script:NewProject "[workspace]`nmembers = [`"crates/*`"]`n" @{ 'crates/alpha/Cargo.toml' = '[package]'; 'crates/beta/Cargo.toml' = '[package]' }
-            $manifest = Join-Path $elsewhere 'crates\beta\Cargo.toml'
-            $shared = & $script:NewSharedProfile $script:BothBins
+            $elsewhere = & $script:NewProject "[workspace]`nmembers = [`"crates/*`"]`n" @{ 'crates/member/Cargo.toml' = '[package]' }
+            $manifest = Join-Path $elsewhere 'crates\member\Cargo.toml'
+            $shared = & $script:NewSharedProfile ($script:RootFiles + $script:MemberFiles)
             & $script:UseMetadata (& $script:WorkspaceMeta $elsewhere)
 
             $result = & $script:CopyBuildOutputToLocal -Profile 'release' -ProjectRoot $proj -SharedTarget $shared -ArgsList (& $Build $manifest) -Quiet
 
             $result | Should -BeTrue
-            (& $script:Staged $proj) | Should -Be (& $script:Sorted @('beta-tool.exe', 'beta_tool.pdb'))
-            Should -Invoke Get-CargoMetadataJson -ModuleName CargoTools -ParameterFilter { $ManifestPath -like '*crates*beta*Cargo.toml' }
+            Should -Invoke Get-CargoMetadataJson -ModuleName CargoTools -ParameterFilter { $ManifestPath -like '*crates*member*Cargo.toml' }
+        }
+
+        It 'ignores a manifest named in the program arguments after a bare --' {
+            $proj = & $script:NewProject "[package]`nname = `"root-app`"`nversion = `"0.1.0`"`n"
+            $elsewhere = Join-Path $script:TestRoot "elsewhere_$(Get-Random)"
+            New-Item -ItemType Directory -Path $elsewhere -Force | Out-Null
+            Set-Content -Path (Join-Path $elsewhere 'Cargo.toml') -Value '[package]'
+            $shared = & $script:NewSharedProfile $script:RootFiles
+            & $script:UseMetadata (& $script:WorkspaceMeta $proj)
+
+            $null = & $script:CopyBuildOutputToLocal -Profile 'release' -ProjectRoot $proj -SharedTarget $shared `
+                -ArgsList @('run', '--', '--manifest-path', (Join-Path $elsewhere 'Cargo.toml'), '-m', 'x') -Quiet
+
+            Should -Invoke Get-CargoMetadataJson -ModuleName CargoTools -ParameterFilter { $ManifestPath -like '*proj_*Cargo.toml' }
+            Should -Not -Invoke Get-CargoMetadataJson -ModuleName CargoTools -ParameterFilter { $ManifestPath -like '*elsewhere_*' }
+        }
+
+        It 'does not read the profile or target of a program started by cargo run' {
+            Remove-Item Env:CARGO_PROFILE -ErrorAction SilentlyContinue
+            & $script:GetBuildProfile @('run', '--', '--release') | Should -Be 'debug'
+            & $script:GetBuildProfile @('run', '--release', '--', '--profile', 'x') | Should -Be 'release'
         }
     }
 
@@ -719,9 +743,15 @@ Describe 'AutoCopy stages only the current project outputs' {
             $shared = & $script:NewSharedProfile @('my-app.exe', 'native.dll')
             & $script:UseMetadata $json
             $env:CARGO_AUTO_COPY_EXTRA = '[;native.dll'
+            # A caller that turns warnings into errors must not turn a staging warning into a failed build.
+            $savedPreference = $global:WarningPreference
+            $global:WarningPreference = 'Stop'
             try {
-                { $null = & $script:CopyBuildOutputToLocal -Profile 'release' -ProjectRoot $proj -SharedTarget $shared -Quiet 3>$null } | Should -Not -Throw
-            } finally { Remove-Item Env:CARGO_AUTO_COPY_EXTRA -ErrorAction SilentlyContinue }
+                { $null = & $script:CopyBuildOutputToLocal -Profile 'release' -ProjectRoot $proj -SharedTarget $shared -Quiet } | Should -Not -Throw
+            } finally {
+                $global:WarningPreference = $savedPreference
+                Remove-Item Env:CARGO_AUTO_COPY_EXTRA -ErrorAction SilentlyContinue
+            }
 
             (& $script:Staged $proj) | Should -Be (& $script:Sorted @('my-app.exe', 'native.dll'))
         }
@@ -732,7 +762,11 @@ Describe 'AutoCopy stages only the current project outputs' {
             Mock Get-ProjectOutputNames -ModuleName CargoTools -MockWith { throw 'selection exploded' }
 
             $result = $null
-            { $result = & $script:CopyBuildOutputToLocal -Profile 'release' -ProjectRoot $proj -SharedTarget $shared 3>$null } | Should -Not -Throw
+            $savedPreference = $global:WarningPreference
+            $global:WarningPreference = 'Stop'
+            try {
+                { $result = & $script:CopyBuildOutputToLocal -Profile 'release' -ProjectRoot $proj -SharedTarget $shared } | Should -Not -Throw
+            } finally { $global:WarningPreference = $savedPreference }
             $result | Should -BeFalse
         }
     }

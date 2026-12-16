@@ -237,23 +237,21 @@ PS C:\> $env:CARGO_VERBOSITY = 'llm'; cargo-wrapper build --release
 ### Auto-copy
 
 With a shared `CARGO_TARGET_DIR`, cargo writes every project's top-level outputs into one profile folder
-(`<shared>\<profile>\`). After a build the wrapper stages the **outputs of that build** into
-`.\target\<profile>\` and nothing else; the shared folder also holds the binaries, symbols and libraries of every
-other project built on the host (and stale ones from earlier builds), and copying those filled a project's `target`
-with gigabytes it never built. Implementation: [`Private/BuildOutput.ps1`](../Private/BuildOutput.ps1); behaviour
-pinned by [`Tests/BuildOutput.Tests.ps1`](../Tests/BuildOutput.Tests.ps1).
+(`<shared>\<profile>\`). After a build the wrapper stages into `.\target\<profile>\` what a private target directory
+would hold: every output of this workspace, stale ones from earlier builds of another member included, and nothing
+from other projects (copying those once filled a project's `target` with gigabytes it never built).
+Implementation: [`Private/BuildOutput.ps1`](../Private/BuildOutput.ps1); behaviour pinned by
+[`Tests/BuildOutput.Tests.ps1`](../Tests/BuildOutput.Tests.ps1).
 
-- **Which targets are the build's.** `cargo metadata --no-deps` (same toolchain as the build, CargoTools' private
-  switches hidden) lists each package with its targets and crate types, so renamed `[[bin]]` entries, bins under
-  `src/bin`, glob workspace members, cdylibs and examples are found. The command line then narrows them the way cargo
-  does: `--manifest-path` names the manifest; `-p/--package` (wildcards, `name@version`), `--workspace`/`--all` and
-  `--exclude` choose packages, otherwise the manifest's own package or the workspace default members; `--bin`,
-  `--bins`, `--lib`, `--example(s)` and `--all-targets` choose targets. A library is always included with its package
-  (bins are built against it); bins and examples follow the flags. Arguments after a bare `--` are not read.
+- **Which targets.** `cargo metadata --no-deps` (same toolchain as the build, CargoTools' private switches hidden)
+  lists the workspace's packages with their targets and crate types, so renamed `[[bin]]` entries, bins under
+  `src/bin`, glob members, cdylibs and examples are found. Every target of every member counts; `-p`, `--bin`,
+  `--exclude` and default members do not narrow it. The manifest is `--manifest-path` / `-m` (all four spellings) or
+  the checkout's `Cargo.toml`; arguments after a bare `--` (the program `cargo run` starts) are never read.
 - **Metadata unavailable** (no rustup, or a manifest cargo rejects): the names come from the manifest instead
   (`[package] name`, `[[bin]]` names and explicit workspace members, as a bin and an rlib each). That fallback sees
-  fewer targets and ignores the narrowing flags, so it copies fewer files, never other projects'. With no target name
-  at all nothing is copied and a warning says so.
+  fewer targets, so it copies fewer files, never other projects'. With no target name at all nothing is copied and a
+  warning says so.
 - **Which files match.** Whole names, per target and crate type, in rustc's spellings. An executable keeps its exact
   name (`my-app.exe`, `my-app.wasm`); only symbols and libraries use the crate name with dashes as underscores:
   `my_app.pdb`; rlib `libmy_app.rlib`; cdylib/dylib/proc-macro `my_app.dll`, `my_app.dll.lib`, `my_app.pdb`,
@@ -266,12 +264,16 @@ pinned by [`Tests/BuildOutput.Tests.ps1`](../Tests/BuildOutput.Tests.ps1).
   folder) cannot be attributed to a project, so it is left behind by default. Name it in `CARGO_AUTO_COPY_EXTRA`
   (`onnxruntime*.dll;native_helper.dll`) to stage it. The patterns are file names, matched at the top of the profile
   folder only; an invalid wildcard is skipped with a warning.
-- **Profiles.** `--profile dev` is the `debug` folder, as in cargo.
-- **Never fails the build.** Any problem while staging is a warning and AutoCopy returns false; the build's exit code
-  is the build's.
+- **Profiles and `install`.** `--profile dev` is the `debug` folder, as in cargo. `cargo install` is not staged: cargo
+  puts the binary in its bin directory.
+- **Never fails the build.** Any problem while staging is a warning and AutoCopy returns false, even when the caller
+  sets `$WarningPreference = 'Stop'`; the build's exit code is the build's.
 - **`deps\`.** The `deps` folder is still linked (a junction) to the shared one, not copied.
-- **Known limits.** With several `--target` triples only the first is read. `bench` and other custom profiles that
-  cargo maps to another folder (`bench` writes to `release`) are used by name. Metadata is read once per build.
+- **Not staged, though a private target directory would hold it.** Test and bench executables (they live under
+  `deps\`), build-script output, `.d` files and incremental state; extension-less Unix executables; files of a second
+  `--target` triple (only the first is read); the `examples\` folder unless `CARGO_AUTO_COPY_EXAMPLES=1`; and runtime
+  files outside the target list unless `CARGO_AUTO_COPY_EXTRA` names them. The `bench` profile is used by name,
+  although cargo writes it to `release`.
 ## Wrapper: cargo-route
 
 **Synopsis:** `cargo-route [<route-flags>] [<cargo-args>]`

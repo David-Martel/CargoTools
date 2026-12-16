@@ -12,6 +12,7 @@ function Get-BuildProfile {
     $ArgsList = Normalize-ArgsList $ArgsList
     for ($i = 0; $i -lt $ArgsList.Count; $i++) {
         $arg = $ArgsList[$i]
+        if ($arg -eq '--') { break }
         if ($arg -eq '--release' -or $arg -eq '-r') { return 'release' }
         if ($arg -eq '--profile') {
             if ($i + 1 -lt $ArgsList.Count) { return (& $folder $ArgsList[$i + 1]) }
@@ -200,76 +201,39 @@ function ConvertFrom-CargoMetadataJson {
     return $serializer.DeserializeObject($Json)
 }
 
-function Get-CargoBuildSelection {
+function Get-CargoManifestArg {
     <#
     .SYNOPSIS
-    Reads which manifest, packages and targets a cargo command line selects.
+    The manifest a cargo command line names with --manifest-path or -m, or $null.
     .DESCRIPTION
-    Understands --manifest-path, -p/--package, --workspace/--all, --exclude, --lib, --bin, --bins, --example,
-    --examples and --all-targets in the spellings `--opt value`, `--opt=value` and `-pvalue`, and stops at a bare
-    `--` (what follows belongs to the program that `cargo run` starts).
+    Reads `--manifest-path <path>`, `--manifest-path=<path>`, `-m <path>` and `-m<path>`, and stops at the first
+    bare `--`: what follows belongs to the program that `cargo run` starts and never to cargo. Callers pass the
+    arguments the wrapper gave cargo, so a `--` the wrapper inserted for program arguments counts.
     #>
     [CmdletBinding()]
     param([AllowNull()][string[]]$ArgsList)
 
-    $selection = [pscustomobject]@{
-        ManifestPath = $null
-        Packages     = New-Object System.Collections.Generic.List[string]
-        Exclude      = New-Object System.Collections.Generic.List[string]
-        Bins         = New-Object System.Collections.Generic.List[string]
-        Examples     = New-Object System.Collections.Generic.List[string]
-        Workspace    = $false
-        Lib          = $false
-        AllBins      = $false
-        AllExamples  = $false
-        AllTargets   = $false
-    }
     $arguments = Normalize-ArgsList $ArgsList
-    # name -> list that collects its values ('--manifest-path' is a single value kept on the object).
-    $listOptions = @{ '--package' = 'Packages'; '--exclude' = 'Exclude'; '--bin' = 'Bins'; '--example' = 'Examples' }
     for ($i = 0; $i -lt $arguments.Count; $i++) {
         $arg = [string]$arguments[$i]
         if ($arg -eq '--') { break }
-        $name = $arg
-        $value = $null
-        $hasValue = $false
-        if ($arg.StartsWith('--') -and $arg.Contains('=')) {
-            $name = $arg.Substring(0, $arg.IndexOf('='))
-            $value = $arg.Substring($arg.IndexOf('=') + 1)
-            $hasValue = $true
-        } elseif ($arg.StartsWith('-p') -and -not $arg.StartsWith('--')) {
-            $name = '--package'
-            $value = $arg.Substring(2).TrimStart('=')
-            $hasValue = $value.Length -gt 0
+        if ($arg -eq '--manifest-path' -or $arg -ceq '-m') {
+            if ($i + 1 -lt $arguments.Count) { return [string]$arguments[$i + 1] }
+            break
         }
-        if (($name -eq '--manifest-path') -or $listOptions.ContainsKey($name)) {
-            if (-not $hasValue) {
-                if ($i + 1 -ge $arguments.Count) { break }
-                $i++
-                $value = [string]$arguments[$i]
-            }
-            if ($name -eq '--manifest-path') { $selection.ManifestPath = $value }
-            else { $selection.($listOptions[$name]).Add($value) }
-            continue
-        }
-        switch ($arg) {
-            { $_ -in '--workspace', '--all' } { $selection.Workspace = $true }
-            '--lib' { $selection.Lib = $true }
-            '--bins' { $selection.AllBins = $true }
-            '--examples' { $selection.AllExamples = $true }
-            '--all-targets' { $selection.AllTargets = $true }
-        }
+        if ($arg.StartsWith('--manifest-path=')) { return $arg.Substring('--manifest-path='.Length) }
+        if ($arg.StartsWith('-m') -and -not $arg.StartsWith('--')) { return $arg.Substring(2).TrimStart('=') }
     }
-    return $selection
+    return $null
 }
 
 function Resolve-CargoManifestPath {
-    # The manifest cargo reads: the --manifest-path of the command line (relative to the checkout), else the
-    # checkout's own Cargo.toml. Returns $null when that file does not exist.
-    param([Parameter(Mandatory)][string]$ProjectRoot, $Selection)
+    # The manifest cargo read: the --manifest-path argument (relative to the checkout), else the checkout's own
+    # Cargo.toml. Returns $null when that file does not exist.
+    param([Parameter(Mandatory)][string]$ProjectRoot, [string]$ManifestArg)
 
-    $manifest = if ($Selection -and $Selection.ManifestPath) {
-        if ([System.IO.Path]::IsPathRooted($Selection.ManifestPath)) { $Selection.ManifestPath } else { Join-Path $ProjectRoot $Selection.ManifestPath }
+    $manifest = if ($ManifestArg) {
+        if ([System.IO.Path]::IsPathRooted($ManifestArg)) { $ManifestArg } else { Join-Path $ProjectRoot $ManifestArg }
     } else {
         Join-Path $ProjectRoot 'Cargo.toml'
     }
@@ -277,71 +241,29 @@ function Resolve-CargoManifestPath {
     return $null
 }
 
-function Select-ProjectTargets {
+function Get-WorkspaceTargets {
     <#
     .SYNOPSIS
-    Chooses the targets of cargo metadata that a build with the given selection produces.
+    Every target of every package that `cargo metadata --no-deps` lists, as {Name, Kind, CrateTypes} records.
     .DESCRIPTION
-    Package choice follows cargo: -p/--package names (wildcards and name@version accepted); else --workspace or
-    --all (every member, less --exclude); else the package whose manifest was given; else the workspace's default
-    members, which for a virtual workspace without any declaration is every member. Target choice: library targets
-    always (a bin is built against its lib); bins are all bins unless --lib/--bin/--example/--examples narrow it,
-    then only the named ones; examples are the named ones, else all (they matter only when examples are staged).
-    Test, bench and build-script targets never produce a top-level file.
+    A private target directory keeps every output of its workspace, including stale ones from earlier builds of
+    another member, so no package, bin, example or default-member selection is attempted: whatever the command
+    line chose, a file of any member's target is this project's. Test, bench and build-script targets never
+    produce a top-level file.
     #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)]$Metadata, [string]$ManifestPath, [Parameter(Mandatory)]$Selection)
-
-    $packages = @($Metadata['packages'])
-    $members = @(if ($Metadata.ContainsKey('workspace_members')) { $Metadata['workspace_members'] })
-    $defaults = @(if ($Metadata.ContainsKey('workspace_default_members')) { $Metadata['workspace_default_members'] })
-    $memberPackages = $packages
-    if ($members.Count) { $memberPackages = @($packages | Where-Object { $members -contains $_['id'] }) }
-
-    $matchesSpec = {
-        param($package, [string[]]$specs)
-        foreach ($spec in $specs) {
-            $bare = ($spec -split '[@:]')[0]
-            if ($package['name'] -ieq $bare) { return $true }
-            try { if ([System.Management.Automation.WildcardPattern]::new($bare, 'IgnoreCase').IsMatch([string]$package['name'])) { return $true } } catch { }
-        }
-        return $false
-    }
-
-    if ($Selection.Packages.Count) {
-        $chosen = @($memberPackages | Where-Object { & $matchesSpec $_ $Selection.Packages.ToArray() })
-    } elseif ($Selection.Workspace) {
-        $chosen = @($memberPackages)
-    } else {
-        $own = $null
-        if ($ManifestPath) {
-            $own = @($memberPackages | Where-Object {
-                $_.ContainsKey('manifest_path') -and
-                [string]::Equals([System.IO.Path]::GetFullPath([string]$_['manifest_path']), $ManifestPath, [System.StringComparison]::OrdinalIgnoreCase)
-            })
-        }
-        if ($own -and $own.Count) { $chosen = $own }
-        elseif ($defaults.Count) { $chosen = @($memberPackages | Where-Object { $defaults -contains $_['id'] }) }
-        else { $chosen = @($memberPackages) }
-    }
-    if ($Selection.Exclude.Count) {
-        $chosen = @($chosen | Where-Object { -not (& $matchesSpec $_ $Selection.Exclude.ToArray()) })
-    }
-
-    $narrowed = $Selection.Lib -or $Selection.Bins.Count -or $Selection.AllBins -or $Selection.Examples.Count -or $Selection.AllExamples -or $Selection.AllTargets
-    $allBins = $Selection.AllBins -or $Selection.AllTargets -or -not $narrowed
-    $allExamples = $Selection.AllExamples -or $Selection.AllTargets -or $Selection.Examples.Count -eq 0
+    param([Parameter(Mandatory)]$Metadata)
 
     $targets = New-Object System.Collections.Generic.List[object]
-    foreach ($package in $chosen) {
+    foreach ($package in @($Metadata['packages'])) {
         foreach ($target in @($package['targets'])) {
             $kinds = @($target['kind'])
             $types = @($target['crate_types'])
             $name = [string]$target['name']
             if ($kinds -contains 'bin') {
-                if ($allBins -or ($Selection.Bins -contains $name)) { $targets.Add([pscustomobject]@{ Name = $name; Kind = 'bin'; CrateTypes = @('bin') }) }
+                $targets.Add([pscustomobject]@{ Name = $name; Kind = 'bin'; CrateTypes = @('bin') })
             } elseif ($kinds -contains 'example') {
-                if ($allExamples -or ($Selection.Examples -contains $name)) { $targets.Add([pscustomobject]@{ Name = $name; Kind = 'example'; CrateTypes = $types }) }
+                $targets.Add([pscustomobject]@{ Name = $name; Kind = 'example'; CrateTypes = $types })
             } elseif ($kinds -contains 'test' -or $kinds -contains 'bench' -or $kinds -contains 'custom-build') {
                 continue
             } else {
@@ -351,7 +273,6 @@ function Select-ProjectTargets {
     }
     return $targets.ToArray()
 }
-
 function Get-TargetOutputFileNames {
     <#
     .SYNOPSIS
@@ -433,17 +354,17 @@ function New-ProjectOutputNames {
 function Get-ProjectOutputNames {
     <#
     .SYNOPSIS
-    Names the build outputs of the build that just ran, so AutoCopy can tell them from other projects' files.
+    Names the build outputs that belong to the workspace of the manifest a build used.
     .DESCRIPTION
     The shared CARGO_TARGET_DIR holds the top-level outputs of every project built on the host, so a file's
-    extension says nothing about whose it is, and even inside one workspace a stale sibling binary from an
-    earlier build is not an output of this one. `cargo metadata --no-deps` lists every package with its targets
-    and crate types, including renamed [[bin]] entries, bins found under src/bin and members matched by a glob;
-    Select-ProjectTargets narrows that to what the command line built (--manifest-path, -p, --workspace,
-    --exclude, --bin, ...). When metadata is unavailable (no rustup, a manifest cargo rejects) the names come
-    from Get-PackageNames, which reads [package] name, [[bin]] names and explicit workspace members from the
-    manifest and assumes a bin and an rlib of each; that misses auto-discovered bins and glob members and
-    ignores the narrowing flags, so it copies fewer files, never other projects'.
+    extension says nothing about whose it is. AutoCopy should leave in .\target what a private target directory
+    would hold: every output of this workspace (stale ones from earlier builds included) and nothing from other
+    projects. `cargo metadata --no-deps` lists the workspace's packages with their targets and crate types,
+    including renamed [[bin]] entries, bins found under src/bin and members matched by a glob. The manifest is the
+    --manifest-path / -m of the command line, else the checkout's Cargo.toml. When metadata is unavailable (no
+    rustup, a manifest cargo rejects) the names come from Get-PackageNames, which reads [package] name, [[bin]]
+    names and explicit workspace members from the manifest and assumes a bin and an rlib of each; that misses
+    auto-discovered bins and glob members, so it copies fewer files, never other projects'.
     #>
     [CmdletBinding()]
     param(
@@ -452,15 +373,13 @@ function Get-ProjectOutputNames {
         [string]$Toolchain
     )
 
-    $selection = Get-CargoBuildSelection -ArgsList $ArgsList
-    $manifestPath = Resolve-CargoManifestPath -ProjectRoot $ProjectRoot -Selection $selection
+    $manifestPath = Resolve-CargoManifestPath -ProjectRoot $ProjectRoot -ManifestArg (Get-CargoManifestArg -ArgsList $ArgsList)
     if (-not $manifestPath) { return New-ProjectOutputNames -Source 'manifest' }
 
     $json = Get-CargoMetadataJson -ManifestPath $manifestPath -Toolchain $Toolchain
     if ($json) {
         try {
-            $metadata = ConvertFrom-CargoMetadataJson -Json $json
-            $targets = @(Select-ProjectTargets -Metadata $metadata -ManifestPath $manifestPath -Selection $selection)
+            $targets = @(Get-WorkspaceTargets -Metadata (ConvertFrom-CargoMetadataJson -Json $json))
             return New-ProjectOutputNames -Target $targets -Source 'metadata'
         } catch {
             Write-Debug "[BuildOutput] Could not read cargo metadata for $manifestPath : $_"
@@ -470,7 +389,6 @@ function Get-ProjectOutputNames {
     $names = @(Get-PackageNames -ManifestPath $manifestPath)
     return New-ProjectOutputNames -Bin $names -Rlib $names -Source 'manifest'
 }
-
 function Test-ProjectOutputFile {
     <#
     .SYNOPSIS
@@ -505,14 +423,14 @@ function Copy-SingleFile {
     if (([System.Management.Automation.PSTypeName]'CargoTools.FileCopy').Type) {
         $result = [CargoTools.FileCopy]::CopyWithRetry($Source, $Dest, 3, 100)
         if ($result.Success) { return $true }
-        Write-Warning "[BuildOutput] Copy failed after $($result.Attempts) attempts: $($result.LastError)"
+        Write-Warning -WarningAction Continue "[BuildOutput] Copy failed after $($result.Attempts) attempts: $($result.LastError)"
         return $false
     }
     try {
         Copy-Item -Path $Source -Destination $Dest -Force
         return $true
     } catch {
-        Write-Warning "[BuildOutput] Copy failed: $_"
+        Write-Warning -WarningAction Continue "[BuildOutput] Copy failed: $_"
         return $false
     }
 }
@@ -558,7 +476,7 @@ function Copy-ProfileDirectory {
             [void]$wildcard.IsMatch('probe')
             $extra.Add($wildcard)
         } catch {
-            Write-Warning "[BuildOutput] Ignoring invalid CARGO_AUTO_COPY_EXTRA pattern '$pattern': $($_.Exception.Message)"
+            Write-Warning -WarningAction Continue "[BuildOutput] Ignoring invalid CARGO_AUTO_COPY_EXTRA pattern '$pattern': $($_.Exception.Message)"
         }
     }
 
@@ -617,7 +535,7 @@ function Copy-BuildOutputToLocal {
     every other project built on the host, so a file is copied only when it belongs
     to one of this project's cargo targets (package and workspace member libraries,
     bins including renamed and auto-discovered ones, and examples), as listed by
-    `cargo metadata --no-deps` and narrowed to what the command line built. When metadata is unavailable the
+    `cargo metadata --no-deps` for the manifest the build used (every target of every workspace member, because a private target`n    directory would hold them all). When metadata is unavailable the
     targets come from the manifest, and when no target name is known nothing is copied. A failure while
     staging is reported as a warning and returns $false; it never fails the build.
 
@@ -634,8 +552,7 @@ function Copy-BuildOutputToLocal {
     Defaults to the current directory.
 
     .PARAMETER ArgsList
-    The cargo arguments of the build. They choose the manifest (--manifest-path) and which packages and targets
-    count as this build's outputs (-p, --workspace, --exclude, --bin, --example, ...).
+    The cargo arguments of the build. Only --manifest-path / -m is read, up to the first bare `--`.
 
     .PARAMETER Toolchain
     The toolchain the build used (a +toolchain argument), so cargo metadata is read with the same one.
@@ -672,8 +589,7 @@ function Copy-BuildOutputToLocal {
 
         if (-not $SharedTarget) { $SharedTarget = Join-Path (Resolve-CacheRoot) 'cargo-target' }
 
-        $selection = Get-CargoBuildSelection -ArgsList $ArgsList
-        $manifestPath = Resolve-CargoManifestPath -ProjectRoot $ProjectRoot -Selection $selection
+        $manifestPath = Resolve-CargoManifestPath -ProjectRoot $ProjectRoot -ManifestArg (Get-CargoManifestArg -ArgsList $ArgsList)
         if (-not $manifestPath) {
             Write-Debug "[BuildOutput] No Cargo.toml found for $ProjectRoot"
             return $false
@@ -696,7 +612,7 @@ function Copy-BuildOutputToLocal {
         $extraPatterns = @(([string]$env:CARGO_AUTO_COPY_EXTRA) -split '[;,]' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
         if (-not $outputNames.Bin.Count -and -not $outputNames.Lib.Count -and -not $outputNames.Example.Count -and -not $extraPatterns.Count) {
             if (-not $Quiet) {
-                Write-Warning "[CargoTools] AutoCopy: no cargo target names found for $manifestPath, so nothing was copied from the shared target."
+                Write-Warning -WarningAction Continue "[CargoTools] AutoCopy: no cargo target names found for $manifestPath, so nothing was copied from the shared target."
             }
             return $false
         }
@@ -718,7 +634,7 @@ function Copy-BuildOutputToLocal {
 
         return $copiedCount -gt 0
     } catch {
-        Write-Warning "[CargoTools] AutoCopy skipped: $($_.Exception.Message)"
+        Write-Warning -WarningAction Continue "[CargoTools] AutoCopy skipped: $($_.Exception.Message)"
         return $false
     }
 }

@@ -120,6 +120,8 @@ Describe 'Invoke-CargoWrapper native argv and status contract' {
         @{ Label = 'env opt-in'; CargoArgs = @('test', 'filter'); Stage = $true }
         @{ Label = 'build'; CargoArgs = @('build'); Stage = $true }
         @{ Label = 'build opt-out'; CargoArgs = @('build', '--no-auto-copy'); Stage = $false }
+        # cargo install puts its binary in cargo's bin directory, so nothing is staged in the checkout.
+        @{ Label = 'install'; CargoArgs = @('install', '--path', '.'); Stage = $false }
     ) {
         $env:CARGOTOOLS_CONTRACT_FAIL_COMMAND = 'never'
         if ($Label -eq 'env opt-in') { $env:CARGO_AUTO_COPY = '1' }
