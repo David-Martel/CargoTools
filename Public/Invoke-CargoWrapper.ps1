@@ -1,4 +1,4 @@
-﻿function Invoke-CargoWrapper {
+function Invoke-CargoWrapper {
 <#
 .SYNOPSIS
 Centralized cargo wrapper with sccache and diagnostics support.
@@ -897,7 +897,7 @@ PowerShell resolves '-p' as an ambiguous prefix of common parameters (-PipelineV
                 if ($shouldAutoCopy -and (Test-IsBuildCommand $primaryCmd)) {
                     Write-CargoBuildPhase -Phase 'AutoCopy' -Starting
                     $profile = Get-BuildProfile $passThrough.ToArray()
-                    $copied = Copy-BuildOutputToLocal -Profile $profile -ProjectRoot (Get-Location).Path -ArgsList $passThrough.ToArray()
+                    $copied = Copy-BuildOutputToLocal -Profile $profile -ProjectRoot (Get-Location).Path -ArgsList $passThrough.ToArray() -Toolchain $requestedToolchain
                     if ($copied) {
                         Write-CargoBuildPhase -Phase 'AutoCopy' -Complete
                     }

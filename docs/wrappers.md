@@ -237,27 +237,41 @@ PS C:\> $env:CARGO_VERBOSITY = 'llm'; cargo-wrapper build --release
 ### Auto-copy
 
 With a shared `CARGO_TARGET_DIR`, cargo writes every project's top-level outputs into one profile folder
-(`<shared>\<profile>\`). After a build the wrapper stages the **current project's** outputs into
+(`<shared>\<profile>\`). After a build the wrapper stages the **outputs of that build** into
 `.\target\<profile>\` and nothing else; the shared folder also holds the binaries, symbols and libraries of every
-other project built on the host, and copying those filled a project's `target` with gigabytes it never built.
-Implementation: [`Private/BuildOutput.ps1`](../Private/BuildOutput.ps1); behaviour pinned by
-[`Tests/BuildOutput.Tests.ps1`](../Tests/BuildOutput.Tests.ps1).
+other project built on the host (and stale ones from earlier builds), and copying those filled a project's `target`
+with gigabytes it never built. Implementation: [`Private/BuildOutput.ps1`](../Private/BuildOutput.ps1); behaviour
+pinned by [`Tests/BuildOutput.Tests.ps1`](../Tests/BuildOutput.Tests.ps1).
 
-- **Which targets are the project's.** `cargo metadata --no-deps` lists the package and every workspace member with
-  their targets, so renamed `[[bin]]` entries, bins discovered under `src/bin`, glob workspace members, cdylibs and
-  examples are all found. When metadata cannot be read (no rustup, or a manifest cargo rejects) the names come from
-  the manifest instead: `[package] name`, `[[bin]]` names and explicit workspace members. That fallback sees fewer
-  targets, so it copies fewer files, never more. With no target name at all nothing is copied and a warning says so.
-- **Which files match.** Whole target names only, in the spellings rustc writes: `name.exe`, `name.pdb` (dashes
-  become underscores), `name.dll`, `name.dll.lib`, `name.lib`, `name.wasm`, and `libname.rlib` / `.so` / `.dylib` /
-  `.a`. A project named `foo` does not take `foo-extra.exe`, `foo2.exe` or `libfoo.exe`. Two projects that use the same
-  target name still share a file name in the shared folder; cargo itself cannot tell them apart there either.
-- **Examples.** `CARGO_AUTO_COPY_EXAMPLES=1` stages only the project's own example targets from `examples\`.
+- **Which targets are the build's.** `cargo metadata --no-deps` (same toolchain as the build, CargoTools' private
+  switches hidden) lists each package with its targets and crate types, so renamed `[[bin]]` entries, bins under
+  `src/bin`, glob workspace members, cdylibs and examples are found. The command line then narrows them the way cargo
+  does: `--manifest-path` names the manifest; `-p/--package` (wildcards, `name@version`), `--workspace`/`--all` and
+  `--exclude` choose packages, otherwise the manifest's own package or the workspace default members; `--bin`,
+  `--bins`, `--lib`, `--example(s)` and `--all-targets` choose targets. A library is always included with its package
+  (bins are built against it); bins and examples follow the flags. Arguments after a bare `--` are not read.
+- **Metadata unavailable** (no rustup, or a manifest cargo rejects): the names come from the manifest instead
+  (`[package] name`, `[[bin]]` names and explicit workspace members, as a bin and an rlib each). That fallback sees
+  fewer targets and ignores the narrowing flags, so it copies fewer files, never other projects'. With no target name
+  at all nothing is copied and a warning says so.
+- **Which files match.** Whole names, per target and crate type, in rustc's spellings. An executable keeps its exact
+  name (`my-app.exe`, `my-app.wasm`); only symbols and libraries use the crate name with dashes as underscores:
+  `my_app.pdb`; rlib `libmy_app.rlib`; cdylib/dylib/proc-macro `my_app.dll`, `my_app.dll.lib`, `my_app.pdb`,
+  `libmy_app.so`/`.dylib`, `my_app.wasm`; staticlib `my_app.lib`, `libmy_app.a`. A project named `foo` does not take
+  `foo-extra.exe`, `foo2.exe` or `libfoo.exe`, bin `my-app` does not take `my_app.exe`, and an rlib-only library takes
+  no `.dll` or `.lib`. Two projects that use the same target name still share a file name in the shared folder.
+- **Examples.** `CARGO_AUTO_COPY_EXAMPLES=1` stages only files under `examples\` that match an example target; a bin
+  or lib of the same name does not authorize a file there.
 - **Runtime files.** A DLL that no cargo target produces (for example one a build script drops into the profile
   folder) cannot be attributed to a project, so it is left behind by default. Name it in `CARGO_AUTO_COPY_EXTRA`
   (`onnxruntime*.dll;native_helper.dll`) to stage it. The patterns are file names, matched at the top of the profile
-  folder only.
+  folder only; an invalid wildcard is skipped with a warning.
+- **Profiles.** `--profile dev` is the `debug` folder, as in cargo.
+- **Never fails the build.** Any problem while staging is a warning and AutoCopy returns false; the build's exit code
+  is the build's.
 - **`deps\`.** The `deps` folder is still linked (a junction) to the shared one, not copied.
+- **Known limits.** With several `--target` triples only the first is read. `bench` and other custom profiles that
+  cargo maps to another folder (`bench` writes to `release`) are used by name. Metadata is read once per build.
 ## Wrapper: cargo-route
 
 **Synopsis:** `cargo-route [<route-flags>] [<cargo-args>]`

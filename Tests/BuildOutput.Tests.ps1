@@ -24,7 +24,7 @@ BeforeAll {
 
     # Save env state
     $script:SavedEnv = @{}
-    foreach ($name in @('CARGO_TARGET_DIR', 'CARGO_AUTO_COPY', 'CARGO_AUTO_COPY_EXAMPLES', 'CARGO_PROFILE')) {
+    foreach ($name in @('CARGO_TARGET_DIR', 'CARGO_AUTO_COPY', 'CARGO_AUTO_COPY_EXAMPLES', 'CARGO_AUTO_COPY_EXTRA', 'CARGO_PROFILE')) {
         if (Test-Path "Env:$name") {
             $script:SavedEnv[$name] = (Get-Item "Env:$name").Value
         }
@@ -40,7 +40,7 @@ AfterAll {
     foreach ($entry in $script:SavedEnv.GetEnumerator()) {
         Set-Item -Path ("Env:" + $entry.Key) -Value $entry.Value
     }
-    foreach ($name in @('CARGO_TARGET_DIR', 'CARGO_AUTO_COPY', 'CARGO_AUTO_COPY_EXAMPLES', 'CARGO_PROFILE')) {
+    foreach ($name in @('CARGO_TARGET_DIR', 'CARGO_AUTO_COPY', 'CARGO_AUTO_COPY_EXAMPLES', 'CARGO_AUTO_COPY_EXTRA', 'CARGO_PROFILE')) {
         if (-not $script:SavedEnv.ContainsKey($name)) {
             Remove-Item "Env:$name" -ErrorAction SilentlyContinue
         }
@@ -163,14 +163,15 @@ Describe 'Copy-ProfileDirectory' {
     }
 
     It 'Skips files with non-matching extensions' {
+        # The unwanted files carry the project's own target names, so only their extensions exclude them.
         Set-Content -Path (Join-Path $script:srcProfile 'myapp.exe') -Value 'exe'
-        Set-Content -Path (Join-Path $script:srcProfile 'build_script.d') -Value 'dep info'
-        Set-Content -Path (Join-Path $script:srcProfile 'something.o') -Value 'object'
+        Set-Content -Path (Join-Path $script:srcProfile 'myapp.d') -Value 'dep info'
+        Set-Content -Path (Join-Path $script:srcProfile 'mylib.o') -Value 'object'
 
         $result = & $script:CopyProfileDirectory -SourceDir $script:srcProfile -DestDir $script:dstProfile -OutputNames $script:ownNames
         $result | Should -Be 1
         Test-Path (Join-Path $script:dstProfile 'myapp.exe') | Should -BeTrue
-        Test-Path (Join-Path $script:dstProfile 'build_script.d') | Should -BeFalse
+        Test-Path (Join-Path $script:dstProfile 'myapp.d') | Should -BeFalse
     }
 
     It 'Creates destination directory if it does not exist' {
@@ -559,6 +560,222 @@ Describe 'AutoCopy stages only the current project outputs' {
                 $null = & $script:CopyBuildOutputToLocal -Profile 'release' -ProjectRoot $proj -SharedTarget $shared -Quiet
             } finally { Remove-Item Env:CARGO_AUTO_COPY_EXTRA -ErrorAction SilentlyContinue }
             (& $script:Staged $proj) | Should -Be (& $script:Sorted @('my-app.exe', 'onnxruntime.dll', 'onnxruntime_providers.dll'))
+        }
+    }
+
+    Context 'which cargo arguments choose the targets' {
+        # Protects: a build of one package, bin or manifest stages only what that build produced.
+        # Detects: accepting every target of the workspace, so a stale sibling binary from an earlier build of
+        # another member is staged next to a fresh one, and ignoring --manifest-path.
+        BeforeAll {
+            # Two members; alpha is the only default member of the workspace.
+            $script:WorkspaceMeta = {
+                param([string]$Root, [bool]$WithDefaults = $true)
+                $pkg = {
+                    param($name, $bin)
+                    @{
+                        id            = "pkg:$name"
+                        name          = $name
+                        manifest_path = (Join-Path $Root "crates\$name\Cargo.toml")
+                        targets       = @(
+                            @{ name = $bin; kind = @('bin'); crate_types = @('bin') }
+                        )
+                    }
+                }
+                $meta = @{
+                    packages          = @((& $pkg 'alpha' 'alpha-tool'), (& $pkg 'beta' 'beta-tool'))
+                    workspace_members = @('pkg:alpha', 'pkg:beta')
+                }
+                if ($WithDefaults) { $meta['workspace_default_members'] = @('pkg:alpha') }
+                $meta | ConvertTo-Json -Depth 8 -Compress
+            }
+            $script:BothBins = @('alpha-tool.exe', 'alpha_tool.pdb', 'beta-tool.exe', 'beta_tool.pdb')
+        }
+
+        It 'stages <Expect> for cargo arguments <Label>' -ForEach @(
+            @{ Label = 'default (workspace default members)'; CargoArgs = @('build'); Expect = 'alpha only'; Files = @('alpha-tool.exe', 'alpha_tool.pdb') }
+            @{ Label = '-p alpha'; CargoArgs = @('build', '-p', 'alpha'); Expect = 'alpha only'; Files = @('alpha-tool.exe', 'alpha_tool.pdb') }
+            @{ Label = '-p beta'; CargoArgs = @('build', '-p', 'beta'); Expect = 'beta only'; Files = @('beta-tool.exe', 'beta_tool.pdb') }
+            @{ Label = '--package=beta'; CargoArgs = @('build', '--package=beta'); Expect = 'beta only'; Files = @('beta-tool.exe', 'beta_tool.pdb') }
+            @{ Label = '-pbeta'; CargoArgs = @('build', '-pbeta'); Expect = 'beta only'; Files = @('beta-tool.exe', 'beta_tool.pdb') }
+            @{ Label = '--workspace --bin beta-tool'; CargoArgs = @('build', '--workspace', '--bin', 'beta-tool'); Expect = 'beta-tool only'; Files = @('beta-tool.exe', 'beta_tool.pdb') }
+            @{ Label = '--bin=alpha-tool --workspace'; CargoArgs = @('build', '--bin=alpha-tool', '--workspace'); Expect = 'alpha-tool only'; Files = @('alpha-tool.exe', 'alpha_tool.pdb') }
+            @{ Label = '-p beta --bin beta-tool'; CargoArgs = @('build', '-p', 'beta', '--bin', 'beta-tool'); Expect = 'beta-tool only'; Files = @('beta-tool.exe', 'beta_tool.pdb') }
+            @{ Label = '--workspace --exclude beta'; CargoArgs = @('build', '--workspace', '--exclude', 'beta'); Expect = 'alpha only'; Files = @('alpha-tool.exe', 'alpha_tool.pdb') }
+            @{ Label = '--workspace (positive control)'; CargoArgs = @('build', '--workspace'); Expect = 'both members'; Files = @('alpha-tool.exe', 'alpha_tool.pdb', 'beta-tool.exe', 'beta_tool.pdb') }
+            @{ Label = '--workspace after a bare -- is not ours'; CargoArgs = @('run', '--', '--workspace'); Expect = 'alpha only'; Files = @('alpha-tool.exe', 'alpha_tool.pdb') }
+        ) {
+            $proj = & $script:NewProject "[workspace]`nmembers = [`"crates/*`"]`n"
+            $shared = & $script:NewSharedProfile $script:BothBins
+            & $script:UseMetadata (& $script:WorkspaceMeta $proj)
+
+            $null = & $script:CopyBuildOutputToLocal -Profile 'release' -ProjectRoot $proj -SharedTarget $shared -ArgsList $CargoArgs -Quiet
+
+            (& $script:Staged $proj) | Should -Be (& $script:Sorted $Files)
+        }
+
+        It 'builds every member of a virtual workspace that declares no default members' {
+            $proj = & $script:NewProject "[workspace]`nmembers = [`"crates/*`"]`n"
+            $shared = & $script:NewSharedProfile $script:BothBins
+            & $script:UseMetadata (& $script:WorkspaceMeta $proj $false)
+
+            $null = & $script:CopyBuildOutputToLocal -Profile 'release' -ProjectRoot $proj -SharedTarget $shared -ArgsList @('build') -Quiet
+
+            (& $script:Staged $proj) | Should -Be (& $script:Sorted $script:BothBins)
+        }
+
+        It 'reads the manifest named by --manifest-path, <Form>' -ForEach @(
+            @{ Form = 'two arguments'; Build = { param($m) @('build', '--manifest-path', $m) } }
+            @{ Form = '--manifest-path=<path>'; Build = { param($m) @('build', "--manifest-path=$m") } }
+        ) {
+            # The checkout has no manifest of its own: cargo was pointed at another one.
+            $proj = Join-Path $script:TestRoot "bare_$(Get-Random)"
+            New-Item -ItemType Directory -Path $proj -Force | Out-Null
+            $elsewhere = & $script:NewProject "[workspace]`nmembers = [`"crates/*`"]`n" @{ 'crates/alpha/Cargo.toml' = '[package]'; 'crates/beta/Cargo.toml' = '[package]' }
+            $manifest = Join-Path $elsewhere 'crates\beta\Cargo.toml'
+            $shared = & $script:NewSharedProfile $script:BothBins
+            & $script:UseMetadata (& $script:WorkspaceMeta $elsewhere)
+
+            $result = & $script:CopyBuildOutputToLocal -Profile 'release' -ProjectRoot $proj -SharedTarget $shared -ArgsList (& $Build $manifest) -Quiet
+
+            $result | Should -BeTrue
+            (& $script:Staged $proj) | Should -Be (& $script:Sorted @('beta-tool.exe', 'beta_tool.pdb'))
+            Should -Invoke Get-CargoMetadataJson -ModuleName CargoTools -ParameterFilter { $ManifestPath -like '*crates*beta*Cargo.toml' }
+        }
+    }
+
+    Context 'which spellings belong to which target' {
+        # Protects: an executable keeps its exact name and a library only the files its crate types produce.
+        # Detects: dash/underscore folding for executables (bin my-app also claiming another project's my_app.exe),
+        # and a lib-only project claiming a foreign dynamic or import library of the same name.
+        It 'matches an executable by its exact name, not its underscore form' {
+            $json = '{"packages":[{"name":"my-app","targets":[{"name":"my-app","kind":["bin"],"crate_types":["bin"]}]}]}'
+            $proj = & $script:NewProject "[package]`nname = `"my-app`"`nversion = `"0.1.0`"`n"
+            $shared = & $script:NewSharedProfile @('my-app.exe', 'my_app.pdb', 'my_app.exe', 'MY-APP.EXE.bak')
+            & $script:UseMetadata $json
+
+            $null = & $script:CopyBuildOutputToLocal -Profile 'release' -ProjectRoot $proj -SharedTarget $shared -Quiet
+
+            (& $script:Staged $proj) | Should -Be (& $script:Sorted @('my-app.exe', 'my_app.pdb'))
+        }
+
+        It 'gives an rlib-only library no dynamic, import or static library' {
+            $json = '{"packages":[{"name":"codec","targets":[{"name":"codec","kind":["lib"],"crate_types":["lib"]}]}]}'
+            $proj = & $script:NewProject "[package]`nname = `"codec`"`nversion = `"0.1.0`"`n"
+            $shared = & $script:NewSharedProfile @('libcodec.rlib', 'codec.dll', 'codec.dll.lib', 'codec.lib', 'codec.pdb', 'libcodec.a')
+            & $script:UseMetadata $json
+
+            $null = & $script:CopyBuildOutputToLocal -Profile 'release' -ProjectRoot $proj -SharedTarget $shared -Quiet
+
+            (& $script:Staged $proj) | Should -Be (& $script:Sorted @('libcodec.rlib'))
+        }
+
+        It 'gives a staticlib its .lib and .a files' {
+            $json = '{"packages":[{"name":"codec","targets":[{"name":"codec","kind":["staticlib"],"crate_types":["staticlib"]}]}]}'
+            $proj = & $script:NewProject "[package]`nname = `"codec`"`nversion = `"0.1.0`"`n"
+            $shared = & $script:NewSharedProfile @('codec.lib', 'libcodec.a', 'codec.dll', 'libcodec.rlib')
+            & $script:UseMetadata $json
+
+            $null = & $script:CopyBuildOutputToLocal -Profile 'release' -ProjectRoot $proj -SharedTarget $shared -Quiet
+
+            (& $script:Staged $proj) | Should -Be (& $script:Sorted @('codec.lib', 'libcodec.a'))
+        }
+
+        It 'matches examples only against example targets' {
+            # A bin and an unrelated file under examples\ share a name; only the example target authorizes examples\.
+            $json = '{"packages":[{"name":"my-app","targets":[' +
+                '{"name":"my-app","kind":["bin"],"crate_types":["bin"]},' +
+                '{"name":"demo","kind":["example"],"crate_types":["bin"]}]}]}'
+            $proj = & $script:NewProject "[package]`nname = `"my-app`"`nversion = `"0.1.0`"`n"
+            $shared = & $script:NewSharedProfile @('my-app.exe')
+            Set-Content -Path (Join-Path $shared 'release\examples\my-app.exe') -Value 'foreign file with the bin name'
+            Set-Content -Path (Join-Path $shared 'release\examples\demo.exe') -Value 'own example'
+            & $script:UseMetadata $json
+
+            $null = & $script:CopyBuildOutputToLocal -Profile 'release' -ProjectRoot $proj -SharedTarget $shared -IncludeExamples -Quiet
+
+            (& $script:Staged $proj) | Should -Be (& $script:Sorted @('examples\demo.exe', 'my-app.exe'))
+        }
+    }
+
+    Context 'metadata and staging problems never fail the build' {
+        It 'reads metadata whose keys differ only in case' {
+            # package.metadata is free-form TOML, and ConvertFrom-Json without -AsHashtable rejects such keys.
+            $json = '{"packages":[{"name":"my-app","metadata":{"a":1,"A":2},"targets":[' +
+                '{"name":"only-in-metadata","kind":["bin"],"crate_types":["bin"]}]}]}'
+            $proj = & $script:NewProject "[package]`nname = `"my-app`"`nversion = `"0.1.0`"`n"
+            $shared = & $script:NewSharedProfile @('only-in-metadata.exe', 'my-app.exe')
+            & $script:UseMetadata $json
+
+            $null = & $script:CopyBuildOutputToLocal -Profile 'release' -ProjectRoot $proj -SharedTarget $shared -Quiet
+
+            # The manifest fallback would have staged my-app.exe instead.
+            (& $script:Staged $proj) | Should -Be (& $script:Sorted @('only-in-metadata.exe'))
+        }
+
+        It 'skips an invalid CARGO_AUTO_COPY_EXTRA wildcard and still stages the rest' {
+            $json = '{"packages":[{"name":"my-app","targets":[{"name":"my-app","kind":["bin"],"crate_types":["bin"]}]}]}'
+            $proj = & $script:NewProject "[package]`nname = `"my-app`"`nversion = `"0.1.0`"`n"
+            $shared = & $script:NewSharedProfile @('my-app.exe', 'native.dll')
+            & $script:UseMetadata $json
+            $env:CARGO_AUTO_COPY_EXTRA = '[;native.dll'
+            try {
+                { $null = & $script:CopyBuildOutputToLocal -Profile 'release' -ProjectRoot $proj -SharedTarget $shared -Quiet 3>$null } | Should -Not -Throw
+            } finally { Remove-Item Env:CARGO_AUTO_COPY_EXTRA -ErrorAction SilentlyContinue }
+
+            (& $script:Staged $proj) | Should -Be (& $script:Sorted @('my-app.exe', 'native.dll'))
+        }
+
+        It 'returns false with a warning instead of throwing when selection fails' {
+            $proj = & $script:NewProject "[package]`nname = `"my-app`"`nversion = `"0.1.0`"`n"
+            $shared = & $script:NewSharedProfile @('my-app.exe')
+            Mock Get-ProjectOutputNames -ModuleName CargoTools -MockWith { throw 'selection exploded' }
+
+            $result = $null
+            { $result = & $script:CopyBuildOutputToLocal -Profile 'release' -ProjectRoot $proj -SharedTarget $shared 3>$null } | Should -Not -Throw
+            $result | Should -BeFalse
+        }
+    }
+
+    Context 'metadata subprocess and profile names' {
+        It 'asks cargo for metadata with the requested toolchain and without CargoTools-private switches' {
+            $stub = Join-Path $script:TestRoot "rustup-stub-$(Get-Random).ps1"
+            $log = Join-Path $script:TestRoot "stub-$(Get-Random).log"
+            Set-Content -LiteralPath $stub -Value @'
+"ARGS=$($args -join ' ')" | Add-Content -LiteralPath $env:CT_STUB_LOG
+"EXTRA=$([Environment]::GetEnvironmentVariable('CARGO_AUTO_COPY_EXTRA'))" | Add-Content -LiteralPath $env:CT_STUB_LOG
+'{"packages":[]}'
+$global:LASTEXITCODE = 0
+'@
+            Mock Get-RustupPath -ModuleName CargoTools -MockWith ([scriptblock]::Create("'" + $stub.Replace("'", "''") + "'"))
+            $env:CT_STUB_LOG = $log
+            $env:CARGO_AUTO_COPY_EXTRA = 'private-switch-value'
+            try {
+                $json = & (Get-Module CargoTools) { Get-CargoMetadataJson -ManifestPath 'C:\x\Cargo.toml' -Toolchain 'nightly' }
+            } finally {
+                Remove-Item Env:CARGO_AUTO_COPY_EXTRA, Env:CT_STUB_LOG -ErrorAction SilentlyContinue
+            }
+
+            $json | Should -Be '{"packages":[]}'
+            $seen = Get-Content -LiteralPath $log
+            $seen | Should -Contain 'EXTRA='
+            ($seen -join "`n") | Should -Match 'ARGS=run nightly cargo metadata --no-deps --format-version 1 --manifest-path C:\\x\\Cargo.toml'
+        }
+
+        It 'maps --profile dev to the debug folder' {
+            & $script:GetBuildProfile @('build', '--profile', 'dev') | Should -Be 'debug'
+            & $script:GetBuildProfile @('build', '--profile=dev') | Should -Be 'debug'
+        }
+
+        It 'stages a staticlib .a file (the documented extension list includes it)' {
+            $json = '{"packages":[{"name":"codec","targets":[{"name":"codec","kind":["staticlib"],"crate_types":["staticlib"]}]}]}'
+            $proj = & $script:NewProject "[package]`nname = `"codec`"`nversion = `"0.1.0`"`n"
+            $shared = & $script:NewSharedProfile @('libcodec.a')
+            & $script:UseMetadata $json
+
+            $null = & $script:CopyBuildOutputToLocal -Profile 'release' -ProjectRoot $proj -SharedTarget $shared -Quiet
+
+            Test-Path (Join-Path $proj 'target\release\libcodec.a') | Should -BeTrue
         }
     }
 

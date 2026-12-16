@@ -176,13 +176,16 @@ $global:LASTEXITCODE = 0
     It 'hides CARGO_AUTO_COPY_EXTRA from cargo as well' {
         # Detects: the AutoCopy runtime-file list reaching rustc, where sccache hashes every CARGO_* variable and a
         # different list would give each checkout its own cache.
+        $callerExtra = $env:CARGO_AUTO_COPY_EXTRA
         $env:CARGO_AUTO_COPY_EXTRA = 'native*.dll'
         try {
             & $script:CargoModule { param($stub) Invoke-RustupCargo -RustupPath $stub -Toolchain stable -CargoArgs @('check') } $script:Stub
             $call = Read-Call
             $call.Env.CARGO_AUTO_COPY_EXTRA | Should -BeNullOrEmpty
             $env:CARGO_AUTO_COPY_EXTRA | Should -Be 'native*.dll'
-        } finally { Remove-Item Env:CARGO_AUTO_COPY_EXTRA -ErrorAction SilentlyContinue }
+        } finally {
+            if ($null -eq $callerExtra) { Remove-Item Env:CARGO_AUTO_COPY_EXTRA -ErrorAction SilentlyContinue } else { $env:CARGO_AUTO_COPY_EXTRA = $callerExtra }
+        }
     }
     It 'leaves genuine cargo variables in place' {
         & $script:CargoModule { param($stub) Invoke-RustupCargo -RustupPath $stub -Toolchain stable -CargoArgs @('check') } $script:Stub
