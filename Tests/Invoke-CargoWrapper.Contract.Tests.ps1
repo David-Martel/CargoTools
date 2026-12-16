@@ -103,8 +103,10 @@ Describe 'Invoke-CargoWrapper native argv and status contract' {
         & (Get-Module CargoTools) { $script:LlmOutputMode = $false }
     }
 
-    # Protects: test, nextest and benchmark use the shared target by default; callers can request staging.
-    # Detects: a scoped QA command importing unrelated executables, libraries or a deps junction into the checkout.
+    # Protects: test, nextest and benchmark use the shared target by default; callers can request staging, and a
+    # staged build copies the project's own outputs only.
+    # Detects: a scoped QA command importing unrelated executables, libraries or a deps junction into the checkout,
+    # and a staged build that also copies another project's outputs from the shared target.
     # Needs: the native Cargo shim, an isolated project, and a populated shared target under Pester's TestDrive.
     # Breadcrumb: Public/Invoke-CargoWrapper.ps1 (AutoCopy), Private/BuildOutput.ps1 (Test-AutoCopyEnabled).
     It 'respects artifact staging policy for <Label>' -ForEach @(
@@ -118,6 +120,8 @@ Describe 'Invoke-CargoWrapper native argv and status contract' {
         @{ Label = 'env opt-in'; CargoArgs = @('test', 'filter'); Stage = $true }
         @{ Label = 'build'; CargoArgs = @('build'); Stage = $true }
         @{ Label = 'build opt-out'; CargoArgs = @('build', '--no-auto-copy'); Stage = $false }
+        # cargo install puts its binary in cargo's bin directory, so nothing is staged in the checkout.
+        @{ Label = 'install'; CargoArgs = @('install', '--path', '.'); Stage = $false }
     ) {
         $env:CARGOTOOLS_CONTRACT_FAIL_COMMAND = 'never'
         if ($Label -eq 'env opt-in') { $env:CARGO_AUTO_COPY = '1' }
@@ -125,9 +129,11 @@ Describe 'Invoke-CargoWrapper native argv and status contract' {
         $env:CARGO_TARGET_DIR = Join-Path $TestDrive ('shared-' + $Label.Replace(' ', '-'))
         $sharedDebug = Join-Path $env:CARGO_TARGET_DIR 'debug'
         New-Item -ItemType Directory -Path $project, "$sharedDebug/deps" | Out-Null
-        '[package]' | Set-Content -LiteralPath "$project/Cargo.toml"
+        # The manifest has no source files, so cargo metadata fails and the target names come from the manifest.
+        "[package]`nname = `"fixture-app`"`nversion = `"0.1.0`"`n" | Set-Content -LiteralPath "$project/Cargo.toml"
+        $ownArtifacts = @('fixture-app.exe', 'fixture_app.pdb')
         $artifactNames = @('unrelated.exe', 'unrelated.dll')
-        foreach ($artifact in $artifactNames) {
+        foreach ($artifact in ($ownArtifacts + $artifactNames)) {
             'shared artifact fixture' | Set-Content -LiteralPath "$sharedDebug/$artifact"
         }
 
@@ -140,8 +146,13 @@ Describe 'Invoke-CargoWrapper native argv and status contract' {
         $result[-1] | Should -Be 0
         $localDebug = Join-Path $project 'target/debug'
         (Test-Path -LiteralPath $localDebug) | Should -Be $Stage
-        foreach ($artifact in $artifactNames) {
+        # The project's own outputs follow the staging policy; another project's never reach the checkout.
+        foreach ($artifact in $ownArtifacts) {
             (Test-Path -LiteralPath "$localDebug/$artifact") | Should -Be $Stage
+            (Test-Path -LiteralPath "$sharedDebug/$artifact") | Should -BeTrue
+        }
+        foreach ($artifact in $artifactNames) {
+            (Test-Path -LiteralPath "$localDebug/$artifact") | Should -BeFalse
             (Test-Path -LiteralPath "$sharedDebug/$artifact") | Should -BeTrue
         }
     }

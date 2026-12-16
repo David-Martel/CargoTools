@@ -362,7 +362,7 @@ function Get-LastCodegenValue {
 }
 
 # Variables this module defines and reads itself. They are not cargo settings.
-$script:CargoToolsPrivateEnvPattern = '^CARGO_(USE_[A-Z]+|PREFLIGHT[A-Z_]*|RA_PREFLIGHT|ROUTE_[A-Z]+|WSL_[A-Z]+|LLM_[A-Z]+|DOCKER_[A-Z]+|AUTO_COPY(_EXAMPLES)?|QUICK_CHECK|VERBOSITY|PROFILE|RAW|LLD_PATH|TIMINGS|RELEASE_LTO|TOOLCHAIN)$'
+$script:CargoToolsPrivateEnvPattern = '^CARGO_(USE_[A-Z]+|PREFLIGHT[A-Z_]*|RA_PREFLIGHT|ROUTE_[A-Z]+|WSL_[A-Z]+|LLM_[A-Z]+|DOCKER_[A-Z]+|AUTO_COPY(_EXAMPLES|_EXTRA)?|QUICK_CHECK|VERBOSITY|PROFILE|RAW|LLD_PATH|TIMINGS|RELEASE_LTO|TOOLCHAIN)$'
 
 function Add-CargoTargetDirArg {
     <#
@@ -509,6 +509,7 @@ function Get-TargetFromArgs {
     $ArgsList = Normalize-ArgsList $ArgsList
     for ($i = 0; $i -lt $ArgsList.Count; $i++) {
         $arg = $ArgsList[$i]
+        if ($arg -eq '--') { break }
         if ($arg -eq '--target') {
             if ($i + 1 -lt $ArgsList.Count) { return $ArgsList[$i + 1] }
         }

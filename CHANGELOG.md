@@ -1,7 +1,22 @@
 # Changelog
 
 ## Unreleased
-- **Fix: CargoTools manages the sccache server that cargo actually compiles through (#51).** cargo applies an
+- **Fix: AutoCopy stages the outputs of this workspace and nothing from other projects.** `Copy-ProfileDirectory`
+  took every top-level `.exe`/`.dll`/`.pdb`/`.lib`/`.rlib` of the shared `CARGO_TARGET_DIR` profile folder, so one
+  build left hundreds of files (about 7 GB in one project) that belong to other projects in `.\target\<profile>`.
+  Now the set is what a private target directory would hold: every target of every member of the workspace that
+  `cargo metadata --no-deps` reports for the manifest the build used (`--manifest-path` / `-m`, else the checkout's;
+  nothing after a bare `--` is read), stale sibling outputs included. Files are matched by whole name per crate type:
+  an executable keeps its exact name, only `.pdb` and library files use the underscore crate name, an rlib-only library
+  takes no `.dll`/`.lib`, and `examples\` is matched against example targets only. Metadata keys that differ only in case
+  are read. When metadata is unavailable the names come from the manifest, which copies fewer files, never more; with no
+  name nothing is copied and a warning says so. Any staging problem is a warning, never a failed build, even under
+  `$WarningPreference = 'Stop'`. Runtime files that no target produces are left behind unless the new
+  `CARGO_AUTO_COPY_EXTRA` (wildcard file names, `;` or `,` separated; an invalid one is skipped) names them; it is hidden
+  from cargo like the other private `CARGO_*` switches. Also: `--profile dev` maps to the `debug` folder, `.a` files are
+  staged for staticlibs, `cargo install` is not staged, and `cargo run` program arguments no longer change the profile
+  or target. `Copy-ProfileDirectory` now requires `-OutputNames`. `Tests/CONTRACT_TEST_REVIEW.csv` binds
+  `Private/BuildOutput.ps1`, so its recorded hash is stale until that manual review is repeated.- **Fix: CargoTools manages the sccache server that cargo actually compiles through (#51).** cargo applies an
   `[env]` entry with `force = true` over the process environment. On gen7, `$CARGO_HOME/config.toml` forced
   `SCCACHE_SERVER_PORT=4810` while `resolved-port.txt` said 4293, so a session without the user variable checked,
   restarted and stamped the server on 4293 while every compile went to 4810. `Initialize-CargoEnv` and
