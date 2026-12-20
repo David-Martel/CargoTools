@@ -138,7 +138,9 @@ Invoke-CargoRoute --help
         $NoRoute = $true
     }
 
-    if ((Test-CargoAppleSiliconRequest $passThrough.ToArray()) -and -not (Test-CargoMacHost)) {
+    $silicon = Test-CargoAppleSiliconRequest $passThrough.ToArray()
+    $usesSilicon = $silicon -and (Test-CargoCommandUsesTarget $passThrough.ToArray())
+    if ($usesSilicon -and -not (Test-CargoMacHost)) {
         Write-Error 'Apple Silicon requires macOS. Use x86_64-apple-darwin for Intel.'
         return 1
     }
@@ -147,6 +149,7 @@ Invoke-CargoRoute --help
     }
 
     $target = Get-TargetFromArgs $passThrough.ToArray()
+    if ($silicon -and -not $usesSilicon) { $target = $null }
     $class = Classify-Target $target
 
     $routeDefault = if ($Route) { $Route } elseif ($env:CARGO_ROUTE_DEFAULT) { $env:CARGO_ROUTE_DEFAULT } else { 'auto' }

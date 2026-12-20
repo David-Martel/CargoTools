@@ -163,7 +163,8 @@ cargo.ps1 -> cargo-route.ps1 -> Invoke-CargoRoute
 `cargo-macos build` targets Intel by default. Select `cargo-macos --arm64 build` on
 a Mac to build for Apple Silicon. The [macOS helper](Public/Invoke-CargoMacos.ps1)
 and [route selector](Public/Invoke-CargoRoute.ps1) reject Apple Silicon build
-requests on non-Mac hosts before starting the backend. [Target tests](Tests/MacosTarget.Tests.ps1)
+requests on non-Mac hosts before starting the backend. A default ARM target
+does not reroute version queries or project creation. [Target tests](Tests/MacosTarget.Tests.ps1)
 exercise both host choices without starting Docker.
 
 ## Contributing

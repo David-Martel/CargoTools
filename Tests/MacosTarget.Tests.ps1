@@ -61,4 +61,19 @@ Describe 'Apple target selection' {
             $env:CARGO_BUILD_TARGET = $previous
         }
     }
+
+    It 'keeps version and project creation local with an inherited ARM target' {
+        Mock Test-CargoMacHost -ModuleName CargoTools { $false }
+        Mock Invoke-CargoWrapper -ModuleName CargoTools { return ($ArgumentList -join '|') }
+        $previous = $env:CARGO_BUILD_TARGET
+        try {
+            $env:CARGO_BUILD_TARGET = 'aarch64-apple-darwin'
+            Invoke-CargoRoute -ArgumentList @('--no-route','--version') -ErrorAction Stop | Should -Be '--version'
+            Invoke-CargoRoute -ArgumentList @('--route','auto','new','build') -ErrorAction Stop | Should -Be 'new|build'
+            { Invoke-CargoRoute -ArgumentList @('+stable','--color','always','build') -ErrorAction Stop } |
+                Should -Throw '*requires macOS*'
+        } finally {
+            $env:CARGO_BUILD_TARGET = $previous
+        }
+    }
 }
