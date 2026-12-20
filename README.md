@@ -160,6 +160,12 @@ cargo.ps1 -> cargo-route.ps1 -> Invoke-CargoRoute
 
 `Invoke-CargoRoute` classifies `--target` triples and dispatches. All four backend commands parse CLI-style flags in a manual `for` loop (not `param()` binding), allowing wrapper flags to mix freely with passthrough cargo arguments. Module layout, design decisions, and the list of public/private functions are in [`CLAUDE.md`](CLAUDE.md#architecture).
 
+`cargo-macos build` targets Intel by default. Select `cargo-macos --arm64 build` on
+a Mac to build for Apple Silicon. The [macOS helper](Public/Invoke-CargoMacos.ps1)
+and [route selector](Public/Invoke-CargoRoute.ps1) reject Apple Silicon build
+requests on non-Mac hosts before starting the backend. [Target tests](Tests/MacosTarget.Tests.ps1)
+exercise both host choices without starting Docker.
+
 ## Contributing
 
 ```powershell

@@ -36,7 +36,7 @@ Raw cargo-macos arguments.
         Write-Host ''
         Write-Host 'Defaults:' -ForegroundColor Yellow
         Write-Host '  - Uses cargo-docker --zigbuild' -ForegroundColor Gray
-        Write-Host '  - Default target: aarch64-apple-darwin' -ForegroundColor Gray
+        Write-Host '  - Default target: x86_64-apple-darwin. Apple Silicon requires macOS and explicit selection.' -ForegroundColor Gray
         Write-Host ''
         Write-Host 'Wrappers:' -ForegroundColor Yellow
         Write-Host '  cargo-macos.ps1 (direct)' -ForegroundColor Gray
@@ -49,8 +49,18 @@ Raw cargo-macos arguments.
     }
 
     $remaining = New-Object System.Collections.Generic.List[string]
+    $programArgs = @()
     for ($i = 0; $i -lt $rawArgs.Count; $i++) {
         $arg = $rawArgs[$i]
+        if ($arg -eq '--') {
+            $programArgs = $rawArgs[$i..($rawArgs.Count - 1)]
+            break
+        }
+        if ($arg -like '--target=*') {
+            $Target = $arg.Substring(9)
+            if (-not $Target) { Write-Error 'Missing value for --target'; return 1 }
+            continue
+        }
         switch ($arg) {
             '--target' {
                 $i++
@@ -80,8 +90,11 @@ Raw cargo-macos arguments.
 
     if (-not $Target) {
         if ($Arm64) { $Target = 'aarch64-apple-darwin' }
-        elseif ($X64) { $Target = 'x86_64-apple-darwin' }
-        else { $Target = 'aarch64-apple-darwin' }
+        else { $Target = 'x86_64-apple-darwin' }
+    }
+    if ((Test-CargoAppleSiliconRequest @('--target', $Target)) -and -not (Test-CargoMacHost)) {
+        Write-Error 'Apple Silicon requires macOS. Omit --arm64 or use --x64 for Intel.'
+        return 1
     }
 
     if ($remaining.Count -gt 0) {
@@ -107,6 +120,7 @@ Raw cargo-macos arguments.
     $dockerArgs.Add('--target')
     $dockerArgs.Add($Target)
     $dockerArgs.AddRange($remaining)
+    $dockerArgs.AddRange([string[]]$programArgs)
 
     return (Invoke-CargoDocker -ArgumentList $dockerArgs.ToArray())
 }

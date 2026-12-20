@@ -138,6 +138,10 @@ Invoke-CargoRoute --help
         $NoRoute = $true
     }
 
+    if ((Test-CargoAppleSiliconRequest $passThrough.ToArray()) -and -not (Test-CargoMacHost)) {
+        Write-Error 'Apple Silicon requires macOS. Use x86_64-apple-darwin for Intel.'
+        return 1
+    }
     if ($NoRoute) {
         return (Invoke-CargoWrapper -ArgumentList $passThrough.ToArray())
     }
