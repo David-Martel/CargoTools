@@ -148,7 +148,7 @@ function Import-CargoToolsAccelerationStack {
         foreach ($candidate in @(
             (Join-Path (Join-Path $HOME 'Documents\PowerShell\Modules') 'PC-AI.Common\PC-AI.Common.psm1'),
             (Join-Path (Join-Path $HOME 'OneDrive\Documents\PowerShell\Modules') 'PC-AI.Common\PC-AI.Common.psm1'),
-            'C:\codedev\PC_AI\Modules\PC-AI.Common\PC-AI.Common.psm1'
+            'C:\codedev\PC-AI\Modules\PC-AI.Common\PC-AI.Common.psm1'
         )) {
             if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
             try {
