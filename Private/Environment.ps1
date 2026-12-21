@@ -1736,11 +1736,29 @@ function Apply-LinkerSettings {
             return $true
         }
         Write-Warning 'CARGO_USE_LLD requested, but no lld-link.exe or bundled rust-lld found. Falling back to link.exe.'
-        $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = 'link.exe'
-        return $false
     }
 
-    $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = 'link.exe'
+    # Cargo prepends target directories to PATH. A coreutils link.exe there
+    # can shadow MSVC, so prefer the active x64 tools and then VS discovery.
+    # Get-MsvcClExePath also searches PATH, which is unsafe for this choice.
+    $linker = 'link.exe'
+    $absolute = '^(?:[A-Za-z]:[\\/]|\\\\[^\\]+\\[^\\]+\\)'
+    foreach ($root in $env:VCToolsInstallDir, $env:VCINSTALLDIR) {
+        if ($root -notmatch $absolute) { continue }
+        $bin = [IO.Path]::Combine($root, 'bin\Hostx64\x64')
+        $candidate = [IO.Path]::Combine($bin, 'link.exe')
+        if ([IO.File]::Exists([IO.Path]::Combine($bin, 'cl.exe')) -and [IO.File]::Exists($candidate)) {
+            $linker = $candidate
+            break
+        }
+    }
+    if ($linker -eq 'link.exe') {
+        $msvc = Get-MsvcInfo
+        if ($msvc -and $msvc.LinkExePath -match $absolute -and [IO.File]::Exists($msvc.LinkExePath)) {
+            $linker = $msvc.LinkExePath
+        }
+    }
+    $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = $linker
     return $false
 }
 
