@@ -579,7 +579,65 @@ Describe 'Apply-LinkerSettings with bundled rust-lld' {
             $env:RUSTFLAGS | Should -Not -Match 'linker-flavor'
         }
     }
-    It 'Falls back to link.exe when lld path is empty' {
+}
+
+Describe 'Apply-LinkerSettings MSVC fallback' {
+    BeforeEach {
+        $script:linkerEnv = @{}
+        foreach ($key in 'PATH', 'VCToolsInstallDir', 'VCINSTALLDIR', 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER') {
+            $script:linkerEnv[$key] = [Environment]::GetEnvironmentVariable($key)
+        }
+        $env:VCToolsInstallDir = $null
+        $env:VCINSTALLDIR = $null
+        $fixture = Join-Path $TestDrive ([guid]::NewGuid().ToString())
+        $shadow = New-Item -ItemType Directory -Path (Join-Path $fixture 'debug\deps') -Force
+        foreach ($exe in 'cl.exe', 'link.exe') {
+            New-Item -ItemType File -Path (Join-Path $shadow.FullName $exe) -Force | Out-Null
+        }
+        $env:PATH = "$($shadow.FullName);$env:PATH"
+        $toolRoot = Join-Path $fixture 'Build Tools\VC\Tools\MSVC\14.44.35207'
+        $bin = New-Item -ItemType Directory -Path (Join-Path $toolRoot 'bin\Hostx64\x64') -Force
+        $link = Join-Path $bin.FullName 'link.exe'
+        New-Item -ItemType File -Path (Join-Path $bin.FullName 'cl.exe') -Force | Out-Null
+        Mock Get-MsvcInfo -ModuleName CargoTools { return $null }
+    }
+    AfterEach {
+        foreach ($key in $script:linkerEnv.Keys) {
+            [Environment]::SetEnvironmentVariable($key, $script:linkerEnv[$key])
+        }
+    }
+
+    It 'pins the active x64 toolchain ahead of PATH when UseLld is <Requested>' -ForEach @(
+        @{ Requested = $false }
+        @{ Requested = $true }
+    ) {
+        # Private/Environment.ps1 Apply-LinkerSettings: fake compiler and linker files
+        # reproduce cargo placing coreutils ahead of MSVC, without executing either.
+        $env:VCToolsInstallDir = $toolRoot
+        New-Item -ItemType File -Path $link | Out-Null
+        (Get-Command link.exe -CommandType Application | Select-Object -First 1).Source |
+            Should -Be (Join-Path $shadow.FullName 'link.exe')
+        & $script:ApplyLinkerSettings -UseLld $Requested -LldPath '' | Should -BeFalse
+        $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER | Should -Be $link
+    }
+
+    It 'uses VS discovery when the active toolchain has no linker' {
+        # Private/Environment.ps1 Apply-LinkerSettings: a real file under TestDrive
+        # distinguishes a verified fallback from a stale VCToolsInstallDir guess.
+        $env:VCToolsInstallDir = $toolRoot
+        $other = Join-Path $fixture 'Other VS\bin\Hostx64\x64'
+        New-Item -ItemType Directory -Path $other -Force | Out-Null
+        $discovered = Join-Path $other 'link.exe'
+        New-Item -ItemType File -Path $discovered | Out-Null
+        Mock Get-MsvcInfo -ModuleName CargoTools { [pscustomobject]@{ LinkExePath = $discovered } }
+        & $script:ApplyLinkerSettings -UseLld $false -LldPath '' | Should -BeFalse
+        $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER | Should -Be $discovered
+    }
+
+    It 'falls back to link.exe without pinning a PATH-only compiler or linker' {
+        # Private/Environment.ps1 Apply-LinkerSettings: absent VS and a decoy PATH
+        # pair must leave the legacy name intact even if LLD was requested.
+        $env:VCToolsInstallDir = $toolRoot
         $result = & $script:ApplyLinkerSettings -UseLld $true -LldPath ''
         $result | Should -Be $false
         $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER | Should -Be 'link.exe'
