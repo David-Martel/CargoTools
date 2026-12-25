@@ -16,8 +16,9 @@
 
     The probe exists because a dead store is expensive: with sccache 0.21.0 every local-cache miss waits for
     the store's IO timeout, and with no timeout a black-holed store made server start take 10 s and the build
-    fail (docs/remote-sccache.md, "Unreachable store"). The password never enters the process environment;
-    it lives only in the password file and in the generated config, both readable by the owner alone.
+    fail (docs/remote-sccache.md, "Unreachable store"). A store can be open or ask for a login. A password never
+    enters the process environment; it lives only in the password file and in the generated config, both
+    readable by the owner alone.
 
     State files (generated config, server stamp, probe verdict) live in Get-SccacheRemoteStateDir, which
     CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR overrides; tests point it at TestDrive so they never touch a host's
@@ -131,22 +132,26 @@ function Get-SccacheRemoteConfig {
         Write-Warning "[sccache-remote] $Path lists no endpoints; remote level disabled."
         return $null
     }
+    # No passwordFile: the store is open, and no login is sent. A file that is named must be there and hold a
+    # password, or a mistyped path would look like an open store.
     $passwordFile = Resolve-SccacheRemoteUserPath ([string](Get-SccacheRemoteField $raw 'passwordFile' ''))
-    if (-not $passwordFile -or -not (Test-Path -LiteralPath $passwordFile -PathType Leaf)) {
-        Write-Warning "[sccache-remote] Password file named in $Path not found; remote level disabled."
-        return $null
+    if ($passwordFile) {
+        if (-not (Test-Path -LiteralPath $passwordFile -PathType Leaf)) {
+            Write-Warning "[sccache-remote] Password file named in $Path not found; remote level disabled."
+            return $null
+        }
+        try {
+            $passwordText = "$(Get-Content -LiteralPath $passwordFile -Raw -ErrorAction Stop)"
+        } catch {
+            Write-Warning "[sccache-remote] Password file named in $Path cannot be read; remote level disabled."
+            return $null
+        }
+        if (-not $passwordText.Trim()) {
+            Write-Warning "[sccache-remote] Password file named in $Path is empty; remote level disabled."
+            return $null
+        }
+        $passwordText = $null
     }
-    try {
-        $passwordText = "$(Get-Content -LiteralPath $passwordFile -Raw -ErrorAction Stop)"
-    } catch {
-        Write-Warning "[sccache-remote] Password file named in $Path cannot be read; remote level disabled."
-        return $null
-    }
-    if (-not $passwordText.Trim()) {
-        Write-Warning "[sccache-remote] Password file named in $Path is empty; remote level disabled."
-        return $null
-    }
-    $passwordText = $null
     try {
         $ioTimeout = [int](Get-SccacheRemoteField $raw 'ioTimeoutSecs' 1)
         $preflight = [int](Get-SccacheRemoteField $raw 'preflightTimeoutMs' 400)
@@ -384,12 +389,15 @@ function Get-SccacheRemoteConfText {
     $lines.Add('size = ' + (ConvertTo-SccacheSizeBytes $DiskSize))
     if ($remote) {
         $hostText = if ($Endpoint.Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) { "[$($Endpoint.Address)]" } else { "$($Endpoint.Address)" }
-        $password = (Get-Content -LiteralPath $Config.PasswordFile -Raw).Trim()
         $lines.Add('')
         $lines.Add('[cache.redis]')
         $lines.Add('endpoint = ' + (Format-SccacheRemoteTomlString "redis://${hostText}:$($Endpoint.Port)"))
-        if ($Config.Username) { $lines.Add('username = ' + (Format-SccacheRemoteTomlString $Config.Username)) }
-        $lines.Add('password = ' + (Format-SccacheRemoteTomlString $password))
+        # A user without a password is no login, so neither is named then.
+        if ($Config.PasswordFile) {
+            $password = (Get-Content -LiteralPath $Config.PasswordFile -Raw).Trim()
+            if ($Config.Username) { $lines.Add('username = ' + (Format-SccacheRemoteTomlString $Config.Username)) }
+            $lines.Add('password = ' + (Format-SccacheRemoteTomlString $password))
+        }
         $lines.Add('key_prefix = ' + (Format-SccacheRemoteTomlString $Config.KeyPrefix))
         $lines.Add("io_timeout_secs = $($Config.IoTimeoutSecs)")
         $lines.Add('rw_mode = ' + $(if ($Config.ReadOnly) { '"READ_ONLY"' } else { '"READ_WRITE"' }))
@@ -398,7 +406,7 @@ function Get-SccacheRemoteConfText {
 }
 
 function Set-SccacheRemoteFileAcl {
-    # Owner-only access: the generated config holds the store password.
+    # Owner-only access: the generated config can hold a store password.
     param([string]$Path)
     if (Test-IsWindows) {
         # Replace the whole DACL with one entry for the current user. icacls /inheritance:r only drops
