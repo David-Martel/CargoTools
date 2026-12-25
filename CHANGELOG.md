@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+- **Changed: the remote sccache level works with a store that asks for no login.** A host config without `passwordFile`
+  used to turn the level off. Now it means an open store: the generated sccache config names neither a user nor a
+  password. A password file that is named but missing, empty or unreadable still turns the level off, with a warning.
 - **Fix: AutoCopy stages the outputs of this workspace and nothing from other projects.** `Copy-ProfileDirectory`
   took every top-level `.exe`/`.dll`/`.pdb`/`.lib`/`.rlib` of the shared `CARGO_TARGET_DIR` profile folder, so one
   build left hundreds of files (about 7 GB in one project) that belong to other projects in `.\target\<profile>`.

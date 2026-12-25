@@ -96,6 +96,22 @@ Describe 'Get-SccacheRemoteConfig' {
         $c.IoTimeoutSecs | Should -Be 3
         $c.PreflightTimeoutMs | Should -Be 700
     }
+    It 'uses an open store without a login when no password file is named' {
+        # Why: a store that asks for no password needs no secret on the host. A user without a password is no login. The next test is the control: a file that is named has to exist.
+        New-RemoteFixtureConfig -Endpoints '192.0.2.10:6390' -Extra @{ passwordFile = ''; username = 'someone' }
+        $config = & $script:M { Get-SccacheRemoteConfig }
+        $config | Should -Not -BeNullOrEmpty
+        $config.PasswordFile | Should -BeNullOrEmpty
+        $text = & $script:M {
+            param($config)
+            $endpoint = [pscustomobject]@{ Address = [System.Net.IPAddress]::Parse('192.0.2.10'); Port = 6390 }
+            Get-SccacheRemoteConfText -DiskDir 'cache' -DiskSize '1G' -Config $config -Endpoint $endpoint
+        } $config
+        $text | Should -Match '(?m)^chain = \["disk", "redis"\]$'
+        $text | Should -Match '(?m)^endpoint = "redis://192\.0\.2\.10:6390"$'
+        $text | Should -Not -Match '(?m)^(username|password) ='
+    }
+
     It 'disables the level when the password file is missing' {
         New-RemoteFixtureConfig -Endpoints '192.0.2.10:6390' -Extra @{ passwordFile = (Join-Path $TestDrive 'absent.secret') }
         & $script:M { Get-SccacheRemoteConfig -WarningAction SilentlyContinue } | Should -BeNullOrEmpty

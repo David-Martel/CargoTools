@@ -207,7 +207,7 @@ opt-level = 3
 and build script compiles optimised in dev. sccache does not cache proc-macro crates (it counts them as
 non-cacheable, not as misses), so they recompile, optimised, on every warm build.
 
-Measured on dtm-carbon-two (12 cores, rustc 1.100.1, sccache 0.21.0, `--jobs 12`). The bench is a bin crate
+Measured on one Windows host (12 cores, rustc 1.100.1, sccache 0.21.0, `--jobs 12`). The bench is a bin crate
 using serde (derive), serde_json, tokio (macros, rt-multi-thread), thiserror, clap (derive) and regex. A is the
 block above plus `rustflags = ["-C", "link-arg=/DEBUG:FULL"]`; B is cargo defaults. Only `--config` differs.
 
@@ -230,10 +230,9 @@ compare within a table, not across tables.
 The profile block alone carries the cost: about 3 times slower both cold and warm. The `/DEBUG:FULL` argument
 is not the cause, and this change leaves it alone.
 
-An earlier, uncontrolled comparison pointed the same way. A larger workspace's warm rebuild took 60 to 66 s on
-dtm-p1gen7, which has the block (Windows, sccache 0.19.0). It took 6.1 s on minisforum-ms01, which has no
-block (Linux). The hosts, operating systems and sccache versions all differ, so only the A/B above isolates
-the block.
+An earlier, uncontrolled comparison pointed the same way. A larger workspace's warm rebuild took 60 to 66 s on a
+Windows host with the block (sccache 0.19.0) and 6.1 s on a Linux host without it. The hosts, operating systems and
+sccache versions all differ, so only the A/B above isolates the block.
 
 `Initialize-RustDefaults -Scope Cargo` now removes each of these sections when it holds exactly the values
 above, of the same types, and nothing else. A section with any other key, value or type is left alone (for
@@ -251,7 +250,7 @@ paste the saved sections back into `config.toml` and run with `-KeepLegacyDevPro
 
 Copy [`Config/sccache-remote.example.json`](../Config/sccache-remote.example.json) to
 `~/.config/cargotools/sccache-remote.json` (or point `CARGOTOOLS_SCCACHE_REMOTE_CONFIG` at another path) and
-replace the documentation values. Real host names and the password stay in local files, never in this
+replace the documentation values. Real host names and a password stay in local files, never in this
 repository.
 
 Here `~` is the operating system's profile folder (`[Environment]::GetFolderPath('UserProfile')`), for the
@@ -268,8 +267,8 @@ file cannot tell "removed" from "not visible to this process", so only `"enabled
 | Field | Meaning |
 |---|---|
 | `endpoints` | `host:port` list, most preferred first (LAN name before tailnet name) |
-| `username` | `sccache-rw` for trusted hosts, `sccache-ro` for read-only clients |
-| `passwordFile` | file holding only the password; make it readable by its owner only |
+| `username` | the store's user for this host; used only together with a password |
+| `passwordFile` | file holding only the password; make it readable by its owner only. Leave the field out for a store that asks for no login; a file that is named and missing turns the level off |
 | `readOnly` | `true` for read-only clients; the store also refuses their writes |
 | `ioTimeoutSecs` | per-request timeout handed to sccache (default 1) |
 | `preflightTimeoutMs` | TCP probe timeout (default 400) |
@@ -282,7 +281,7 @@ Public and fork-PR CI runners get no config and no credential.
 
 1. Upgrade sccache to 0.21.0 or later when no build is running (the `SCCACHE_IGNORE_SERVER_IO_ERROR` fallback
    for connect failures is new in 0.21).
-2. Write the password file and the host config.
+2. Write the host config, and the password file if the store asks for a login.
 3. Point the user environment at the generated config, so a server that bare `cargo` or rust-analyzer starts
    reads the same file as wrapped builds (a missing file is ignored by sccache):
    `[Environment]::SetEnvironmentVariable('SCCACHE_CONF', "$env:LOCALAPPDATA\CargoTools\sccache-remote.conf", 'User')`
