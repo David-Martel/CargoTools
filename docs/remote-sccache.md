@@ -141,6 +141,27 @@ Measured on one host with two empty local disks against the store: 9 of 12 units
 `SCCACHE_BASEDIRS`, 12 of 12 with it. Turning `SCCACHE_BASEDIRS` on changes every key once, so each host's
 local cache starts cold the first time.
 
+### Measure what two hosts share
+
+Two hosts can look alike in their settings and share nothing, or look different and share everything.
+[`tools/Measure-SharedCache.ps1`](../tools/Measure-SharedCache.ps1) builds one small generated crate through the wrapper
+and counts the hits ([tests](../Tests/MeasureSharedCache.Tests.ps1)):
+
+```powershell
+PS C:\> .\tools\Measure-SharedCache.ps1 -Name try1                                 # first host
+PS C:\> .\tools\Measure-SharedCache.ps1 -Name try1 -LockFile C:\path\to\try1.lock   # second host, with the first one's lock file
+```
+
+- **`store_hits` of `first-folder` on the second host** is the answer: compiles of the first host that this one could use.
+  0 means that the keys differ or that the store was not reached; the script refuses (exit 2) when the server runs
+  without the store that the host config names.
+- **To compare two versions of the module,** give both runs the same `-Name` and another `-Module` and `-Label`. The row
+  `same-output` then shows how much cargo compiles again after the change.
+- **To test one suspected variable,** hide it with `-ClearVariable`. The script keeps every other setting of the host,
+  because each one can be the reason for a miss.
+- **What it does not show.** The crate has no cargo config of its own, so flags or a linker that a real project sets stay
+  unseen. It measures wrapper builds only: a direct `cargo` call also passes the host's own `CARGO_*` variables to rustc.
+
 ### What the fleet shares today (measured 2026-12-11)
 
 The test was `sentinel-utils/rust/sentinel_merge_train` (25 Rust units) at one commit, built with sccache 0.21.0 and
