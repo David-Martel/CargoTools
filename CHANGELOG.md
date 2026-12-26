@@ -7,7 +7,8 @@
   version wrote and keeps any other.
 - **Fix: a project's own linker is used.** The wrapper set `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER` on every build,
   which outranks the `linker` in the project's `.cargo/config.toml`. Now it leaves that project alone unless the caller
-  passes `--use-lld` or `--no-lld`.
+  passes `--use-lld` or `--no-lld`. It also gives the variable back after each build, so that the choice of one
+  build does not reach the next project in the same session.
 - **Changed: the remote sccache level works with a store that asks for no login.** A host config without `passwordFile`
   used to turn the level off. Now it means an open store: the generated sccache config names neither a user nor a
   password. A password file that is named but missing, empty or unreadable still turns the level off, with a warning.

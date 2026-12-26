@@ -374,6 +374,33 @@ Describe 'Invoke-CargoWrapper native argv and status contract' {
         Should -Invoke Apply-LinkerSettings -ModuleName CargoTools -Times 3 -Exactly
     }
 
+    It 'gives the linker variable back after each build, so that the next project''s own linker is used' {
+        # Protects: two builds in one session, the first with the wrapper's linker, the second for a project that names its own.
+        # Detects: the first build's variable left behind; it outranks the second project's .cargo/config.toml.
+        #   Controls: the first build itself has the variable, and a value the caller had set is there again afterwards.
+        $env:CARGOTOOLS_CONTRACT_FAIL_COMMAND = 'never'
+        $name = 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER'
+        $before = [Environment]::GetEnvironmentVariable($name)
+        $script:linkerSeen = @()
+        Mock Apply-LinkerSettings -ModuleName CargoTools { $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = 'rust-lld'; $true }
+        Mock Start-SccacheServer -ModuleName CargoTools { $script:linkerSeen += "$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER"; $true }
+        try {
+            foreach ($own in $null, 'link.exe') {
+                Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+                if ($own) { Set-Item "Env:$name" $own }
+                Mock Get-ProjectCargoLinker -ModuleName CargoTools { $null }
+                $null = @(Invoke-CargoWrapper -ArgumentList @('check'))
+                [Environment]::GetEnvironmentVariable($name) | Should -Be $own
+                Mock Get-ProjectCargoLinker -ModuleName CargoTools { 'link.exe' }
+                $null = @(Invoke-CargoWrapper -ArgumentList @('check'))
+                [Environment]::GetEnvironmentVariable($name) | Should -Be $own
+            }
+        } finally {
+            if ($null -eq $before) { Remove-Item "Env:$name" -ErrorAction SilentlyContinue } else { Set-Item "Env:$name" $before }
+        }
+        Should -Invoke Apply-LinkerSettings -ModuleName CargoTools -Times 2 -Exactly
+    }
+
     It 'passes the target directory as --target-dir and keeps CARGO_TARGET_DIR out of cargo''s environment' {
         # Protects: a build in a second checkout shares sccache entries with the first.
         # Detects: exporting CARGO_TARGET_DIR (and CargoTools' CARGO_USE_LLD) to rustc, where sccache hashes

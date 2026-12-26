@@ -59,6 +59,9 @@ PowerShell resolves '-p' as an ambiguous prefix of common parameters (-PipelineV
     # run native tools and overwrite LASTEXITCODE. Exceptions default to failure.
     $wrapperExitCode = 1
     $wrapperThrew = $false
+    # What the caller's session holds, put back at the end: the wrapper's choice is for this one build.
+    $linkerVariable = 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER'
+    $linkerBefore = [Environment]::GetEnvironmentVariable($linkerVariable)
     $popLocation = $false
     try {
     $rawArgs = if ($PSCmdlet.ParameterSetName -eq 'Named') {
@@ -946,6 +949,9 @@ PowerShell resolves '-p' as an ambiguous prefix of common parameters (-PipelineV
         throw
     } finally {
         if ($popLocation) { Pop-Location }
+        # Left behind, it would win over the linker that the next build's project names in its own config.
+        if ($null -eq $linkerBefore) { if (Test-Path "Env:$linkerVariable") { Remove-Item "Env:$linkerVariable" } }
+        else { Set-Item "Env:$linkerVariable" $linkerBefore }
         $global:LASTEXITCODE = $wrapperExitCode
         # `pwsh -Command` (and `&&`, `if ($?)`) read `$?`, not LASTEXITCODE, so a bare return
         # value let a failed build or test run exit 0. Raise a non-terminating error so `$?` is
