@@ -179,8 +179,8 @@ not bring an older config into line. Cross-host hits need:
 1. **One managed cargo config, identical on every host, in `$CARGO_HOME/config.toml` only.** Cargo also reads
    `~/.cargo/config.toml` for any build under the home folder. It concatenates `rustflags` arrays across files,
    so a second copy there doubles them.
-2. **The same linker choice, spelled the same way.** The wrapper adds the linker from `CARGO_USE_LLD` and the
-   machine profile, and it uses an absolute path when lld is chosen.
+2. **The same linker choice, spelled the same way.** CargoTools names the linker `rust-lld`, which rustc finds in
+   its own toolchain, so every host with the toolchain has the same word (see "One linker").
 3. **No `-C target-cpu=native`** (`CARGO_USE_NATIVE`). Its keys are never shared.
 
 Until the hosts converge, the store serves: a host reading back its own entries after its local disk was wiped
@@ -245,6 +245,26 @@ is removed. If the restore file cannot be written, the run stops and `config.tom
 that file already exists from an earlier run, it is left as it is, and that run's removed sections are only in
 `config.toml.bak`. To keep the block, pass `-KeepLegacyDevProfile`. To restore it,
 paste the saved sections back into `config.toml` and run with `-KeepLegacyDevProfile` from then on.
+
+## One linker
+
+rustc's `-C linker=` is part of sccache's key for every crate, also for a library that is never linked. Until this
+change the managed config held `lld-link`, the path of an LLVM installation or the path of `rust-lld.exe` below a
+profile folder, so two hosts rarely had the same key.
+
+- **What CargoTools writes now.** `linker = "rust-lld"` for `x86_64-pc-windows-msvc`, and the wrapper sets the same
+  word. rustc 1.100.1 finds it in its own toolchain, without a path, a `linker-flavor` flag or `LIB`.
+- **Existing configs.** `Initialize-RustDefaults -Scope Cargo` replaces a linker that an earlier CargoTools wrote and
+  says so. Any other linker stays, `link.exe` included.
+- **A project that needs another linker** names it in its own `.cargo/config.toml`, and the wrapper leaves that alone.
+  Before, the wrapper's environment variable won over the project's file. `--use-lld` and `--no-lld` still decide.
+- **To keep another linker on a host,** name it in a `.cargo/config.toml` in a folder above the projects. cargo reads
+  it, the wrapper follows it, and `Initialize-RustDefaults` never touches it. Do not write `lld-link` into
+  `$CARGO_HOME/config.toml`: the next `Initialize-RustDefaults` takes it for the value of an earlier version and
+  replaces it. `link.exe` stays there, but the wrapper still links with lld unless `CARGO_USE_LLD=0`.
+- **For one build,** use `--no-lld`, or set `CARGO_LLD_PATH` to the full path of an `lld-link.exe`.
+- **A host that has `CARGO_LLD_PATH` in its environment for good** keeps that path in every wrapper build and shares
+  nothing with the others. Remove the variable there to get `rust-lld`.
 
 ## Host config
 

@@ -59,6 +59,9 @@ PowerShell resolves '-p' as an ambiguous prefix of common parameters (-PipelineV
     # run native tools and overwrite LASTEXITCODE. Exceptions default to failure.
     $wrapperExitCode = 1
     $wrapperThrew = $false
+    # What the caller's session holds, put back at the end: the wrapper's choice is for this one build.
+    $linkerVariable = 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER'
+    $linkerBefore = [Environment]::GetEnvironmentVariable($linkerVariable)
     $popLocation = $false
     try {
     $rawArgs = if ($PSCmdlet.ParameterSetName -eq 'Named') {
@@ -508,13 +511,19 @@ PowerShell resolves '-p' as an ambiguous prefix of common parameters (-PipelineV
         Write-CargoDebug "CARGO_TARGET_DIR: $env:CARGO_TARGET_DIR"
         Write-CargoDebug "SCCACHE_DIR: $env:SCCACHE_DIR"
 
-        $lldPath = Resolve-LldLinker
-        if ($null -eq $useLld) {
-            if ($env:CARGO_USE_LLD) { $useLld = Test-Truthy $env:CARGO_USE_LLD }
-            else { $useLld = $false }
+        # A project that names its linker gets that one: the environment variable that Apply-LinkerSettings sets would
+        # win over the project's file. --use-lld and --no-lld are the caller's own word and still decide.
+        $projectLinker = if ($null -eq $useLld) { Get-ProjectCargoLinker }
+        if ($projectLinker) {
+            Write-CargoDebug "Linker of the project's .cargo config: $projectLinker"
+            $useLld = $projectLinker -match 'lld'
+        } else {
+            if ($null -eq $useLld) {
+                if ($env:CARGO_USE_LLD) { $useLld = Test-Truthy $env:CARGO_USE_LLD }
+                else { $useLld = $false }
+            }
+            $useLld = Apply-LinkerSettings -UseLld $useLld -LldPath (Resolve-LldLinker)
         }
-
-        $useLld = Apply-LinkerSettings -UseLld $useLld -LldPath $lldPath
 
         if ($null -eq $useNative) {
             if ($env:CARGO_USE_NATIVE) { $useNative = Test-Truthy $env:CARGO_USE_NATIVE }
@@ -940,6 +949,9 @@ PowerShell resolves '-p' as an ambiguous prefix of common parameters (-PipelineV
         throw
     } finally {
         if ($popLocation) { Pop-Location }
+        # Left behind, it would win over the linker that the next build's project names in its own config.
+        if ($null -eq $linkerBefore) { if (Test-Path "Env:$linkerVariable") { Remove-Item "Env:$linkerVariable" } }
+        else { Set-Item "Env:$linkerVariable" $linkerBefore }
         $global:LASTEXITCODE = $wrapperExitCode
         # `pwsh -Command` (and `&&`, `if ($?)`) read `$?`, not LASTEXITCODE, so a bare return
         # value let a failed build or test run exit 0. Raise a non-terminating error so `$?` is

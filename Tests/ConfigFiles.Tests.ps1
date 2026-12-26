@@ -468,9 +468,27 @@ Describe 'Get-DefaultCargoConfig' {
             $config['build'].Contains('rustc-wrapper') | Should -BeFalse
         }
     }
-    It 'Has lld-link as linker' {
-        $config = & $script:GetDefaultCargo
-        $config['target.x86_64-pc-windows-msvc']['linker'] | Should -Match 'lld-link(\.exe)?$'
+    It 'Names rust-lld as the linker, or an installed one without it' {
+        Mock Resolve-BundledRustLld -ModuleName CargoTools { 'C:\toolchain\rust-lld.exe' }
+        (& $script:GetDefaultCargo)['target.x86_64-pc-windows-msvc']['linker'] | Should -Be 'rust-lld'
+        Mock Resolve-BundledRustLld -ModuleName CargoTools { $null }
+        (& $script:GetDefaultCargo)['target.x86_64-pc-windows-msvc']['linker'] | Should -Not -Be 'rust-lld'
+    }
+    It 'Replaces a linker that CargoTools wrote, and no other (<Before>)' -TestCases @(
+        @{ Before = 'lld-link'; After = 'rust-lld' }
+        @{ Before = 'C:\Program Files\LLVM\bin\lld-link.exe'; After = 'rust-lld' }
+        @{ Before = 'C:\Users\someone\.rustup\toolchains\stable-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe'; After = 'rust-lld' }
+        @{ Before = 'link.exe'; After = 'link.exe' }
+        @{ Before = 'D:\mine\lld-link.exe'; After = 'D:\mine\lld-link.exe' }
+        @{ Before = 'rust-lld'; After = 'rust-lld' }
+    ) {
+        param($Before, $After)
+        Mock Resolve-BundledRustLld -ModuleName CargoTools { 'C:\toolchain\rust-lld.exe' }
+        $config = [ordered]@{ 'target.x86_64-pc-windows-msvc' = [ordered]@{ linker = $Before; rustflags = @('-Dwarnings') } }
+        $result = & (Get-Module CargoTools) { param($c) Update-CargoConfigManagedLinker -Config $c } $config
+        $result.Config['target.x86_64-pc-windows-msvc']['linker'] | Should -Be $After
+        $result.Config['target.x86_64-pc-windows-msvc']['rustflags'] | Should -Be @('-Dwarnings')
+        @($result.Changes).Count | Should -Be ([int]($Before -ne $After))
     }
     It 'Writes managed Cargo env values as inline tables' {
         $config = & $script:GetDefaultCargo
@@ -572,38 +590,26 @@ Describe 'Initialize-RustDefaults' {
         Test-Path (Join-Path $script:FakeCargo 'config.toml') | Should -Be $true
     }
 
-    It 'Creates rustfmt.toml in HOME' {
-        # Initialize-RustDefaults uses $HOME for rustfmt/clippy
-        # Since $HOME is read-only in PS Core, test via the real HOME path
-        $expectedPath = Join-Path $HOME 'rustfmt.toml'
-        $hadExisting = Test-Path $expectedPath
-        $savedContent = if ($hadExisting) { Get-Content $expectedPath -Raw } else { $null }
+    # Protects: the rustfmt.toml and .clippy.toml of whoever runs these tests. They used to be rewritten and then put back,
+    # which left the test's own copy in .clippy.toml.bak (2026-12-25).
+    # Detects: a scope that writes into the real home folder, and one that writes nothing. $HOME is read-only, not constant,
+    # so -Force can point it at the test's folder.
+    It 'Creates <File> in HOME, and not in the real one' -TestCases @(
+        @{ Scope = 'Rustfmt'; File = 'rustfmt.toml' }
+        @{ Scope = 'Clippy'; File = '.clippy.toml' }
+    ) {
+        param($Scope, $File)
+        $realHome = $HOME
+        $before = @(Get-ChildItem -LiteralPath $realHome -Force -File -Filter "*$File*" | ForEach-Object { "$($_.Name) $($_.LastWriteTimeUtc.Ticks)" })
+        Set-Variable -Name HOME -Value $script:FakeHome -Scope Global -Force
         try {
-            Initialize-RustDefaults -Scope Rustfmt
-            Test-Path $expectedPath | Should -Be $true
+            $HOME | Should -Be $script:FakeHome
+            Initialize-RustDefaults -Scope $Scope
         } finally {
-            if ($hadExisting -and $savedContent) {
-                Set-Content -Path $expectedPath -Value $savedContent -NoNewline
-            } elseif (-not $hadExisting) {
-                Remove-Item $expectedPath -ErrorAction SilentlyContinue
-            }
+            Set-Variable -Name HOME -Value $realHome -Scope Global -Force
         }
-    }
-
-    It 'Creates clippy.toml in HOME' {
-        $expectedPath = Join-Path $HOME '.clippy.toml'
-        $hadExisting = Test-Path $expectedPath
-        $savedContent = if ($hadExisting) { Get-Content $expectedPath -Raw } else { $null }
-        try {
-            Initialize-RustDefaults -Scope Clippy
-            Test-Path $expectedPath | Should -Be $true
-        } finally {
-            if ($hadExisting -and $savedContent) {
-                Set-Content -Path $expectedPath -Value $savedContent -NoNewline
-            } elseif (-not $hadExisting) {
-                Remove-Item $expectedPath -ErrorAction SilentlyContinue
-            }
-        }
+        Join-Path $script:FakeHome $File | Should -Exist
+        @(Get-ChildItem -LiteralPath $realHome -Force -File -Filter "*$File*" | ForEach-Object { "$($_.Name) $($_.LastWriteTimeUtc.Ticks)" }) | Should -Be $before
     }
 
     It 'Preserves existing values on merge' {

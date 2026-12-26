@@ -442,6 +442,27 @@ function Normalize-CargoConfigUnsupportedKeys {
     }
 }
 
+function Update-CargoConfigManagedLinker {
+    <#
+    .SYNOPSIS
+    Replaces a linker that an earlier CargoTools wrote into the cargo config by the name `rust-lld`.
+    .DESCRIPTION
+    Earlier versions wrote lld-link, its path or the full path of a toolchain's rust-lld.exe, so every host had other
+    rustc flags and none could use what another compiled. Any other linker is somebody's choice and stays, link.exe
+    included. Without a rust-lld in the active toolchain nothing changes.
+    #>
+    param([System.Collections.IDictionary]$Config)
+    $changes = @()
+    $section = $Config['target.x86_64-pc-windows-msvc']
+    $linker = if ($section) { [string]$section['linker'] }
+    $managed = '^(lld-link(\.exe)?|C:[\\/]Program Files[\\/]LLVM[\\/]bin[\\/]lld-link\.exe|.+[\\/]toolchains[\\/].+[\\/]rust-lld(\.exe)?)$'
+    if ($linker -match $managed -and (Resolve-BundledRustLld)) {
+        $section['linker'] = 'rust-lld'
+        $changes += "linker '$linker' is now 'rust-lld', the same on every host"
+    }
+    [PSCustomObject]@{ Config = $Config; Changes = $changes }
+}
+
 function Get-LegacyDevProfileOverride {
     <#
     .SYNOPSIS
@@ -676,16 +697,14 @@ function Get-DefaultCargoConfig {
     $mc = Get-MachineConfig
     $buildJobs = if ($mc['BuildJobs']) { [int]$mc['BuildJobs'] } else { 4 }
 
-    # Resolve linker: prefer LLVM lld-link (absolute path) > MSVC link.exe > bundled rust-lld
+    # Resolve linker: rust-lld of the toolchain by name, the same word on every host > LLVM lld-link > MSVC link.exe
     $linker = 'link.exe'
-    $mc = Get-MachineConfig
-    if ($mc['LldLinkExe'] -and (Test-Path $mc['LldLinkExe'])) {
+    if (Resolve-BundledRustLld) {
+        $linker = 'rust-lld'
+    } elseif ($mc['LldLinkExe'] -and (Test-Path $mc['LldLinkExe'])) {
         $linker = $mc['LldLinkExe']
-    } else {
-        $lldPath = Resolve-LldLinker
-        if ($lldPath) {
-            $linker = if ($lldPath -match '[/\\]rust-lld') { $lldPath } else { 'lld-link' }
-        }
+    } elseif (Resolve-LldLinker) {
+        $linker = 'lld-link'
     }
 
     # Only set rustc-wrapper to sccache if it's actually installed

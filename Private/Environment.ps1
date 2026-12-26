@@ -1253,32 +1253,13 @@ function Initialize-CargoEnv {
     if (-not $env:SCCACHE_NO_DAEMON) { $env:SCCACHE_NO_DAEMON = '0' }
     if (-not $env:SCCACHE_MAX_CONNECTIONS) { $env:SCCACHE_MAX_CONNECTIONS = '8' }  # Matches .cargo/config.toml
 
-    # Auto-enable lld-link when installed (significantly faster linking)
+    # Link with lld when there is one (significantly faster than link.exe)
     if (-not $env:CARGO_USE_LLD) {
-        $lldDefault = 'C:\Program Files\LLVM\bin\lld-link.exe'
-        if (($env:CARGO_LLD_PATH -and (Test-Path $env:CARGO_LLD_PATH)) -or (Test-Path $lldDefault)) {
-            $env:CARGO_USE_LLD = '1'
-        } else {
-            # Fallback: check for bundled rust-lld in active toolchain
-            $bundledLld = Resolve-BundledRustLld
-            if ($bundledLld) {
-                $env:CARGO_USE_LLD = '1'
-            } else {
-                $env:CARGO_USE_LLD = '0'
-            }
-        }
+        $env:CARGO_USE_LLD = if (Resolve-LldLinker) { '1' } else { '0' }
     }
     if (-not $env:CARGO_USE_FASTLINK) { $env:CARGO_USE_FASTLINK = '0' }
-    if (-not $env:CARGO_LLD_PATH) {
-        $lldDefault = 'C:\Program Files\LLVM\bin\lld-link.exe'
-        if (Test-Path $lldDefault) {
-            $env:CARGO_LLD_PATH = $lldDefault
-        }
-    }
-
-    # When lld-link is the active linker, ensure LIB has MSVC + SDK paths
-    $activeLld = $env:CARGO_LLD_PATH
-    if ($activeLld -and (Test-Path $activeLld) -and $activeLld -match 'lld-link') {
+    # When lld is the active linker, ensure LIB has MSVC + SDK paths
+    if ($env:CARGO_USE_LLD -eq '1') {
         $mc = Get-MachineConfig
         $libPaths = @(@($mc['MsvcLibDir'], $mc['WindowsSdkUmLib'], $mc['WindowsSdkUcrtLib']) |
             Where-Object { $_ -and (Test-Path $_) })
@@ -1713,11 +1694,40 @@ function Resolve-LldLinker {
     if ($env:CARGO_LLD_PATH -and (Test-Path $env:CARGO_LLD_PATH)) {
         return $env:CARGO_LLD_PATH
     }
-    # Priority 2: External lld-link on PATH
+    # Priority 2: rust-lld of the active toolchain. Every host with the toolchain has it under the same name, so the
+    # hosts' rustc flags match and one host can use what another compiled.
+    $bundled = Resolve-BundledRustLld
+    if ($bundled) { return $bundled }
+    # Priority 3: an LLVM installation
     $lldPath = Find-CargoCommandPath -Name 'lld-link'
     if ($lldPath) { return $lldPath }
-    # Priority 3: Bundled rust-lld in active toolchain
-    return Resolve-BundledRustLld
+    $lldDefault = 'C:\Program Files\LLVM\bin\lld-link.exe'
+    if (Test-Path $lldDefault) { return $lldDefault }
+    return $null
+}
+
+function Get-ProjectCargoLinker {
+    <#
+    .SYNOPSIS
+    The linker that a project's own .cargo config names for x86_64-pc-windows-msvc, or nothing.
+    .DESCRIPTION
+    cargo reads .cargo/config and .cargo/config.toml in the working directory and in every folder above it; the nearest
+    one wins. The file in $CARGO_HOME belongs to the host, not to a project, and is left out.
+    #>
+    param([string]$Directory = (Get-Location -PSProvider FileSystem).ProviderPath)
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+    $cargoHome = [IO.Path]::GetFullPath($cargoHome).TrimEnd('\', '/')
+    for ($folder = $Directory; $folder; $folder = [IO.Path]::GetDirectoryName($folder)) {
+        $settings = [IO.Path]::Combine($folder, '.cargo')
+        if ([IO.Path]::GetFullPath($settings).TrimEnd('\', '/') -eq $cargoHome) { continue }
+        foreach ($name in 'config', 'config.toml') {
+            $file = [IO.Path]::Combine($settings, $name)
+            if (-not [IO.File]::Exists($file)) { continue }
+            $section = (Read-TomlSections -Path $file)['target.x86_64-pc-windows-msvc']
+            if ($section -and $section['linker']) { return [string]$section['linker'] }
+        }
+    }
+    return $null
 }
 
 function Apply-LinkerSettings {
@@ -1728,11 +1738,9 @@ function Apply-LinkerSettings {
 
     if ($UseLld) {
         if ($LldPath) {
-            $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = $LldPath
-            # Bundled rust-lld requires explicit linker-flavor flag
-            if ($LldPath -match '[/\\]rust-lld') {
-                Add-RustFlags '-C linker-flavor=lld-link'
-            }
+            # rustc finds its own rust-lld by name and needs no linker-flavor for it. The full path and the flag would
+            # both be part of the compiler cache's key and differ from host to host.
+            $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = if ($LldPath -eq (Resolve-BundledRustLld)) { 'rust-lld' } else { $LldPath }
             return $true
         }
         Write-Warning 'CARGO_USE_LLD requested, but no lld-link.exe or bundled rust-lld found. Falling back to link.exe.'

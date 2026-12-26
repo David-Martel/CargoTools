@@ -213,14 +213,15 @@ Describe 'Initialize-CargoEnv' {
     }
 
     Context 'Smart defaults - lld auto-enable' {
-        It 'Auto-enables lld when lld-link.exe exists at default path' {
-            # lld-link.exe is installed at C:\Program Files\LLVM\bin\lld-link.exe
-            if (Test-Path 'C:\Program Files\LLVM\bin\lld-link.exe') {
-                Initialize-CargoEnv
-                $env:CARGO_USE_LLD | Should -Be '1'
-            } else {
-                Set-ItResult -Skipped -Because 'lld-link.exe not installed'
-            }
+        It 'Auto-enables lld when there is one, and only then' {
+            Mock Resolve-LldLinker -ModuleName CargoTools { 'C:\somewhere\rust-lld.exe' }
+            Initialize-CargoEnv
+            $env:CARGO_USE_LLD | Should -Be '1'
+            $env:CARGO_LLD_PATH | Should -BeNullOrEmpty
+            Remove-Item Env:CARGO_USE_LLD
+            Mock Resolve-LldLinker -ModuleName CargoTools { $null }
+            Initialize-CargoEnv
+            $env:CARGO_USE_LLD | Should -Be '0'
         }
         It 'Auto-enables lld when CARGO_LLD_PATH points to valid file' {
             # Create a temp file to simulate lld-link
@@ -555,6 +556,45 @@ Describe 'Resolve-LldLinker with bundled fallback' {
             Remove-Item Env:CARGO_LLD_PATH -ErrorAction SilentlyContinue
         }
     }
+    It 'Prefers the rust-lld of the toolchain over an installed LLVM' {
+        # Why: every host with the toolchain has it under one name; an LLVM installation is there or not.
+        Remove-Item Env:CARGO_LLD_PATH -ErrorAction SilentlyContinue
+        Mock Resolve-BundledRustLld -ModuleName CargoTools { 'C:\toolchain\rust-lld.exe' }
+        Mock Find-CargoCommandPath -ModuleName CargoTools { 'C:\LLVM\bin\lld-link.exe' }
+        & $script:ResolveLldLinker | Should -Be 'C:\toolchain\rust-lld.exe'
+        Mock Resolve-BundledRustLld -ModuleName CargoTools { $null }
+        & $script:ResolveLldLinker | Should -Be 'C:\LLVM\bin\lld-link.exe'
+    }
+}
+
+Describe 'Get-ProjectCargoLinker' {
+    BeforeEach {
+        $script:savedCargoHome = $env:CARGO_HOME
+        $script:project = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $script:deep = Join-Path $script:project 'a\b'
+        New-Item -ItemType Directory -Path $script:deep, "$script:project\.cargo", "$script:project\a\.cargo" | Out-Null
+        $env:CARGO_HOME = Join-Path $script:project '.cargo'
+        function script:Set-Linker([string]$Folder, [string]$Linker) {
+            [IO.File]::WriteAllText("$Folder\.cargo\config.toml", "[target.x86_64-pc-windows-msvc]`nlinker = `"$Linker`"`n")
+        }
+        $script:find = { & (Get-Module CargoTools) { param($d) Get-ProjectCargoLinker -Directory $d } $script:deep }
+    }
+    AfterEach { $env:CARGO_HOME = $script:savedCargoHome }
+
+    It 'finds the nearest project setting above the working directory' {
+        $env:CARGO_HOME = Join-Path $TestDrive 'elsewhere'
+        Set-Linker $script:project 'far.exe'
+        & $script:find | Should -Be 'far.exe'
+        Set-Linker "$script:project\a" 'link.exe'
+        & $script:find | Should -Be 'link.exe'
+    }
+    It 'does not take the config of the host for one of a project' {
+        # Detects: rust-lld of $CARGO_HOME\config.toml read as the word of every project below the profile folder.
+        Set-Linker $script:project 'rust-lld'
+        & $script:find | Should -BeNullOrEmpty
+        Set-Linker "$script:project\a" 'link.exe'
+        & $script:find | Should -Be 'link.exe'
+    }
 }
 
 Describe 'Apply-LinkerSettings with bundled rust-lld' {
@@ -563,12 +603,20 @@ Describe 'Apply-LinkerSettings with bundled rust-lld' {
         Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
     }
 
-    It 'Sets linker-flavor flag for bundled rust-lld' {
+    It 'Names the rust-lld of the toolchain without its path or a flag' {
+        # Why: the compiler cache's key holds the rustc flags. A path below a profile folder, or a flag that one host
+        # has, makes every other host compile again.
         $fakeLldPath = 'C:\fake\toolchain\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe'
+        Mock Resolve-BundledRustLld -ModuleName CargoTools { $fakeLldPath }
         $result = & $script:ApplyLinkerSettings -UseLld $true -LldPath $fakeLldPath
         $result | Should -Be $true
-        $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER | Should -Be $fakeLldPath
-        $env:RUSTFLAGS | Should -Match 'linker-flavor=lld-link'
+        $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER | Should -Be 'rust-lld'
+        $env:RUSTFLAGS | Should -BeNullOrEmpty
+    }
+    It 'Keeps the path of a rust-lld that is not the toolchain''s' {
+        Mock Resolve-BundledRustLld -ModuleName CargoTools { 'C:\toolchain\rust-lld.exe' }
+        $null = & $script:ApplyLinkerSettings -UseLld $true -LldPath 'D:\mine\rust-lld.exe'
+        $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER | Should -Be 'D:\mine\rust-lld.exe'
     }
     It 'Does not set linker-flavor for external lld-link' {
         $fakeLldPath = 'C:\Program Files\LLVM\bin\lld-link.exe'
