@@ -359,6 +359,21 @@ Describe 'Invoke-CargoWrapper native argv and status contract' {
         $result[-1] | Should -Be 0
     }
 
+    It 'leaves the linker to a project that names one, unless the caller names another' {
+        # Protects: a project that asks for link.exe in its own .cargo/config.toml.
+        # Detects: the wrapper's linker variable, which outranks that file, set although the project has its own word.
+        #   Controls: a project without one, and --use-lld and --no-lld beside a project's own.
+        $env:CARGOTOOLS_CONTRACT_FAIL_COMMAND = 'never'
+        Mock Get-ProjectCargoLinker -ModuleName CargoTools { 'link.exe' }
+        $null = @(Invoke-CargoWrapper -ArgumentList @('check'))
+        Should -Invoke Apply-LinkerSettings -ModuleName CargoTools -Times 0 -Exactly
+        foreach ($flag in '--use-lld', '--no-lld') { $null = @(Invoke-CargoWrapper -ArgumentList @('check', $flag)) }
+        Should -Invoke Apply-LinkerSettings -ModuleName CargoTools -Times 2 -Exactly
+        Mock Get-ProjectCargoLinker -ModuleName CargoTools { $null }
+        $null = @(Invoke-CargoWrapper -ArgumentList @('check'))
+        Should -Invoke Apply-LinkerSettings -ModuleName CargoTools -Times 3 -Exactly
+    }
+
     It 'passes the target directory as --target-dir and keeps CARGO_TARGET_DIR out of cargo''s environment' {
         # Protects: a build in a second checkout shares sccache entries with the first.
         # Detects: exporting CARGO_TARGET_DIR (and CargoTools' CARGO_USE_LLD) to rustc, where sccache hashes

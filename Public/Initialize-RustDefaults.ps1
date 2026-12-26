@@ -5,7 +5,8 @@ Generates or updates global Rust configuration files with optimal defaults.
 .DESCRIPTION
 Creates or merges defaults into ~/.cargo/config.toml, ~/rustfmt.toml, and
 ~/.clippy.toml. Existing user customizations are preserved (merge-not-overwrite).
-Use -Force to overwrite all values. One exception: the legacy dev-profile dependency overrides are removed
+Use -Force to overwrite all values. Two exceptions: a linker that an earlier CargoTools wrote becomes `rust-lld`
+(see docs/remote-sccache.md), and the legacy dev-profile dependency overrides are removed
 from the cargo config when they hold exactly their old values (see -KeepLegacyDevProfile).
 .PARAMETER Scope
 Which configs to generate: All, Cargo, Rustfmt, or Clippy.
@@ -56,6 +57,8 @@ Initialize-RustDefaults -PassThru
         $existing = $normalization.Config
         $unsupportedNormalization = Normalize-CargoConfigUnsupportedKeys -Config $existing
         $existing = $unsupportedNormalization.Config
+        $linkerUpdate = Update-CargoConfigManagedLinker -Config $existing
+        $existing = $linkerUpdate.Config
         $legacyProfileChanges = @()
         $legacyProfileRestorePath = $null
         $legacyProfileRestoreExisted = $null
@@ -93,6 +96,9 @@ Initialize-RustDefaults -PassThru
         foreach ($change in $unsupportedNormalization.Changes) {
             Write-Host "  cargo/config.toml: $change" -ForegroundColor Yellow
         }
+        foreach ($change in $linkerUpdate.Changes) {
+            Write-Host "  cargo/config.toml: $change" -ForegroundColor Yellow
+        }
         foreach ($change in $legacyProfileChanges) {
             Write-Host "  cargo/config.toml: $change" -ForegroundColor Yellow
         }
@@ -104,14 +110,14 @@ Initialize-RustDefaults -PassThru
         foreach ($addition in $mergeResult.Additions) {
             Write-Host "  cargo/config.toml: $addition" -ForegroundColor Green
         }
-        if ($mergeResult.Additions.Count -eq 0 -and $normalization.Changes.Count -eq 0 -and $unsupportedNormalization.Changes.Count -eq 0 -and $legacyProfileChanges.Count -eq 0 -and -not $Force) {
+        if ($mergeResult.Additions.Count -eq 0 -and $normalization.Changes.Count -eq 0 -and $unsupportedNormalization.Changes.Count -eq 0 -and $linkerUpdate.Changes.Count -eq 0 -and $legacyProfileChanges.Count -eq 0 -and -not $Force) {
             Write-Host "  cargo/config.toml: already up to date" -ForegroundColor Gray
         }
 
         $results['CargoConfig'] = [PSCustomObject]@{
             Path      = $cargoConfigPath
             Additions = $mergeResult.Additions
-            Changes   = @($normalization.Changes) + @($unsupportedNormalization.Changes) + @($legacyProfileChanges)
+            Changes   = @($normalization.Changes) + @($unsupportedNormalization.Changes) + @($linkerUpdate.Changes) + @($legacyProfileChanges)
             LegacyDevProfileRestorePath = $legacyProfileRestorePath
             Config    = $mergeResult.Config
         }

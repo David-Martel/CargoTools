@@ -468,9 +468,27 @@ Describe 'Get-DefaultCargoConfig' {
             $config['build'].Contains('rustc-wrapper') | Should -BeFalse
         }
     }
-    It 'Has lld-link as linker' {
-        $config = & $script:GetDefaultCargo
-        $config['target.x86_64-pc-windows-msvc']['linker'] | Should -Match 'lld-link(\.exe)?$'
+    It 'Names rust-lld as the linker, or an installed one without it' {
+        Mock Resolve-BundledRustLld -ModuleName CargoTools { 'C:\toolchain\rust-lld.exe' }
+        (& $script:GetDefaultCargo)['target.x86_64-pc-windows-msvc']['linker'] | Should -Be 'rust-lld'
+        Mock Resolve-BundledRustLld -ModuleName CargoTools { $null }
+        (& $script:GetDefaultCargo)['target.x86_64-pc-windows-msvc']['linker'] | Should -Not -Be 'rust-lld'
+    }
+    It 'Replaces a linker that CargoTools wrote, and no other (<Before>)' -TestCases @(
+        @{ Before = 'lld-link'; After = 'rust-lld' }
+        @{ Before = 'C:\Program Files\LLVM\bin\lld-link.exe'; After = 'rust-lld' }
+        @{ Before = 'C:\Users\someone\.rustup\toolchains\stable-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe'; After = 'rust-lld' }
+        @{ Before = 'link.exe'; After = 'link.exe' }
+        @{ Before = 'D:\mine\lld-link.exe'; After = 'D:\mine\lld-link.exe' }
+        @{ Before = 'rust-lld'; After = 'rust-lld' }
+    ) {
+        param($Before, $After)
+        Mock Resolve-BundledRustLld -ModuleName CargoTools { 'C:\toolchain\rust-lld.exe' }
+        $config = [ordered]@{ 'target.x86_64-pc-windows-msvc' = [ordered]@{ linker = $Before; rustflags = @('-Dwarnings') } }
+        $result = & (Get-Module CargoTools) { param($c) Update-CargoConfigManagedLinker -Config $c } $config
+        $result.Config['target.x86_64-pc-windows-msvc']['linker'] | Should -Be $After
+        $result.Config['target.x86_64-pc-windows-msvc']['rustflags'] | Should -Be @('-Dwarnings')
+        @($result.Changes).Count | Should -Be ([int]($Before -ne $After))
     }
     It 'Writes managed Cargo env values as inline tables' {
         $config = & $script:GetDefaultCargo

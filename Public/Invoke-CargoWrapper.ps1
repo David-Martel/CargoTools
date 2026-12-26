@@ -508,13 +508,19 @@ PowerShell resolves '-p' as an ambiguous prefix of common parameters (-PipelineV
         Write-CargoDebug "CARGO_TARGET_DIR: $env:CARGO_TARGET_DIR"
         Write-CargoDebug "SCCACHE_DIR: $env:SCCACHE_DIR"
 
-        $lldPath = Resolve-LldLinker
-        if ($null -eq $useLld) {
-            if ($env:CARGO_USE_LLD) { $useLld = Test-Truthy $env:CARGO_USE_LLD }
-            else { $useLld = $false }
+        # A project that names its linker gets that one: the environment variable that Apply-LinkerSettings sets would
+        # win over the project's file. --use-lld and --no-lld are the caller's own word and still decide.
+        $projectLinker = if ($null -eq $useLld) { Get-ProjectCargoLinker }
+        if ($projectLinker) {
+            Write-CargoDebug "Linker of the project's .cargo config: $projectLinker"
+            $useLld = $projectLinker -match 'lld'
+        } else {
+            if ($null -eq $useLld) {
+                if ($env:CARGO_USE_LLD) { $useLld = Test-Truthy $env:CARGO_USE_LLD }
+                else { $useLld = $false }
+            }
+            $useLld = Apply-LinkerSettings -UseLld $useLld -LldPath (Resolve-LldLinker)
         }
-
-        $useLld = Apply-LinkerSettings -UseLld $useLld -LldPath $lldPath
 
         if ($null -eq $useNative) {
             if ($env:CARGO_USE_NATIVE) { $useNative = Test-Truthy $env:CARGO_USE_NATIVE }
