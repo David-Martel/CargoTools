@@ -454,26 +454,55 @@ Describe 'Set-SccacheRemoteEnv' {
         & $script:M { param($s) Test-SccacheRemoteRestartNeeded -State $s -RunningLevels 2 -Port 43123 } $now | Should -BeTrue
         & $script:M { param($s) Test-SccacheRemoteRestartNeeded -State $s -RunningLevels 2 -Port 43200 } $now | Should -BeFalse
     }
-    It 'turns the remote level off while an sccache backend variable is set, naming it but not its value' {
-        # sccache merges backend variables over its config file: a leftover SCCACHE_REDIS_ENDPOINT would point the
-        # store level at another Redis (held-pr-sccache finding, 2026-12-11).
+    It 'skips the generated chain only for the build with a backend variable' {
+        # #47: Private/SccacheRemote.ps1 must isolate a process override. Seed a real two-level
+        # fixture and server stamp so losing either one, or requesting a restart, is observable.
         $first = & $script:M { Set-SccacheRemoteEnv }
         $first.Configured | Should -BeTrue   # positive control: the same fixture is configured without the variable
+        $first.DesiredLevels | Should -Be 2
         & $script:M { Save-SccacheRemoteStamp -State $script:SccacheRemoteState -Port 43124 }
+        $stamp = & $script:M { Get-SccacheRemoteStampPath -Port 43124 }
+        $probe = & $script:M { Get-SccacheRemoteProbePath }
+        $paths = @($first.ConfPath, $stamp, $probe)
+        $before = (Get-FileHash -LiteralPath $paths).Hash
+        $before.Count | Should -Be 3
         $env:SCCACHE_REDIS_ENDPOINT = 'redis://198.51.100.7:6379'
         try {
             $out = & $script:M { Set-SccacheRemoteEnv } 3>&1
             $state = @($out | Where-Object { $_ -isnot [System.Management.Automation.WarningRecord] })[-1]
             $warning = (@($out | Where-Object { $_ -is [System.Management.Automation.WarningRecord] }) | ForEach-Object Message) -join ' '
             $state.Configured | Should -BeFalse
-            $state.RollbackPort | Should -Be 43124
+            $state.RollbackPort | Should -BeNullOrEmpty
+            $state.Skipped | Should -BeTrue
             $env:SCCACHE_CONF | Should -BeNullOrEmpty
             $warning | Should -Match 'SCCACHE_REDIS_ENDPOINT'
             $warning | Should -Not -Match '198\.51\.100\.7'
-            Get-Content -LiteralPath (& $script:M { Get-SccacheRemoteGeneratedConfPath }) -Raw | Should -Not -Match ([regex]::Escape($script:Secret))
+            $warning | Should -Not -Match ([regex]::Escape($script:Secret))
+            & $script:M { Test-SccacheRemoteRestartNeeded -State $script:SccacheRemoteState -RunningLevels 2 -Port 43124 } | Should -BeFalse
+            & $script:M { Save-SccacheRemoteStamp -State $script:SccacheRemoteState -Port 43124 -IfAbsent }
+            (Get-FileHash -LiteralPath $paths).Hash | Should -Be $before
         } finally {
             Remove-Item Env:SCCACHE_REDIS_ENDPOINT -ErrorAction SilentlyContinue
         }
+        $next = & $script:M { Set-SccacheRemoteEnv }
+        $next.DesiredLevels | Should -Be 2
+        $env:SCCACHE_CONF | Should -Be $first.ConfPath
+    }
+    It 'detaches an inherited chain on a backend override even when the host config is hidden' {
+        # #47 and #45 overlap when a worker inherits SCCACHE_CONF but uses a redirected home.
+        # Exercise Set-SccacheRemoteEnv against a missing config with a working loopback store.
+        $first = & $script:M { Set-SccacheRemoteEnv }
+        $first.DesiredLevels | Should -Be 2
+        $env:SCCACHE_CONF | Should -Be $first.ConfPath
+        $before = (Get-FileHash -LiteralPath $first.ConfPath).Hash
+        $env:SCCACHE_GHA_ENABLED = 'true'
+        try {
+            $state = & $script:M { param($p) Set-SccacheRemoteEnv -ConfigPath $p -WarningAction SilentlyContinue } (Join-Path $TestDrive 'missing.json')
+            $env:SCCACHE_CONF | Should -BeNullOrEmpty
+            $state.Skipped | Should -BeTrue
+            $state.RollbackPort | Should -BeNullOrEmpty
+            (Get-FileHash -LiteralPath $first.ConfPath).Hash | Should -Be $before
+        } finally { Remove-Item Env:SCCACHE_GHA_ENABLED -ErrorAction SilentlyContinue }
     }
     It 'recognises each backend family by name and ignores unrelated sccache settings' {
         $names = 'SCCACHE_BUCKET', 'SCCACHE_GCS_BUCKET', 'SCCACHE_GHA_ENABLED', 'SCCACHE_MEMCACHED', 'SCCACHE_MULTILEVEL_CHAIN', 'SCCACHE_WEBDAV_ENDPOINT'

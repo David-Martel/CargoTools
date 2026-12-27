@@ -567,30 +567,30 @@ function Set-SccacheRemoteEnv {
     param([string]$ConfigPath = (Get-SccacheRemoteConfigPath))
 
     $confPath = Get-SccacheRemoteGeneratedConfPath
-    if (-not (Test-Path -LiteralPath $ConfigPath) -and (Test-SccacheRemoteConfMultiLevel -Path $confPath)) {
-        # This build sees no host config, yet the shared generated config uses the store, so another build on this
-        # host does see one. A missing file cannot tell "removed" from "not visible here" (a redirected home, a
-        # caller's CARGOTOOLS_SCCACHE_REMOTE_CONFIG), so leave the shared config, stamps and server alone.
-        # Rollback is "enabled": false, which every build sees.
-        Write-Warning "[sccache-remote] no host config at $ConfigPath, but $confPath uses the fleet store; leaving it as it is. To switch the store off, set `"enabled`": false in the host config."
-        $script:SccacheRemoteState = New-SccacheRemoteState -Configured $false -Skipped $true
-        return $script:SccacheRemoteState
-    }
-    $config = Get-SccacheRemoteConfig -Path $ConfigPath
+    $hiddenConfig = -not (Test-Path -LiteralPath $ConfigPath) -and (Test-SccacheRemoteConfMultiLevel -Path $confPath)
+    $config = if (-not $hiddenConfig) { Get-SccacheRemoteConfig -Path $ConfigPath }
     if ($config -and $env:SCCACHE_CONF -and $env:SCCACHE_CONF -ne $confPath) {
-        # A build with its own sccache config is left alone entirely, before any other check: the backend
-        # check below would otherwise roll back the host's generated config for a one-off build.
+        # A caller that owns its config also owns its backend settings.
         Write-Warning "[sccache-remote] SCCACHE_CONF is set by the caller ($env:SCCACHE_CONF); leaving it and skipping the remote level."
         $script:SccacheRemoteState = New-SccacheRemoteState -Configured $false -Skipped $true
         return $script:SccacheRemoteState
     }
-    $backendVars = @(if ($config) { Get-SccacheBackendEnvName })
+    $backendVars = @(if ($config -or $hiddenConfig) { Get-SccacheBackendEnvName })
     if ($backendVars.Count -gt 0) {
         # sccache lets environment variables override its config file, backend by backend. A leftover
         # SCCACHE_REDIS_ENDPOINT would send the store level to another Redis; SCCACHE_REDIS_EXPIRATION and
         # SCCACHE_REDIS_TTL together make the server refuse to start. Names only: values can hold credentials.
-        Write-Warning "[sccache-remote] $($backendVars -join ', ') set in the environment; sccache would merge them into the store config, so the remote level is off until they are removed."
-        $config = $null
+        if ($env:SCCACHE_CONF -eq $confPath) { Remove-Item Env:SCCACHE_CONF -ErrorAction SilentlyContinue }
+        Write-Warning "[sccache-remote] $($backendVars -join ', ') set in the environment. Skipping the generated store config for this build only."
+        $script:SccacheRemoteState = New-SccacheRemoteState -Configured $false -Skipped $true
+        return $script:SccacheRemoteState
+    }
+    if ($hiddenConfig) {
+        # A redirected home can hide the host config even when another build uses the store.
+        # Only detach a conflicting backend above. Leave the shared files and server alone.
+        Write-Warning "[sccache-remote] no host config at $ConfigPath, but $confPath uses the fleet store; leaving it as it is. To switch the store off, set `"enabled`": false in the host config."
+        $script:SccacheRemoteState = New-SccacheRemoteState -Configured $false -Skipped $true
+        return $script:SccacheRemoteState
     }
     if (-not $config) {
         # Unconfigured: never set up, switched off, or rolled back. Drop our own pointer and basedirs. If a
