@@ -48,7 +48,10 @@ PS C:\> Import-Module CargoTools
 ### From source
 
 For optional command discovery acceleration, [the bootstrap](Private/Environment.ps1)
-tries `PC-AI.Common` by name, then the user module folders under Documents and OneDrive.
+first tries `ProfileAccelerator` by name. When it provides native lookup and a cached
+lookup with `BypassCache`, a fresh shell can resolve commands without loading the
+full PC-AI suite. Missing or older installations use the existing fallback.
+It tries `PC-AI.Common` by name, then the user module folders under Documents and OneDrive.
 The final fallback is `C:\codedev\PC-AI\Modules\PC-AI.Common\PC-AI.Common.psm1`.
 [The fallback test](Tests/AccelerationFallback.Tests.ps1) checks installed and checkout-only setups
 without loading either copy.

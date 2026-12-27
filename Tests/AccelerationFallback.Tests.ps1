@@ -1,5 +1,40 @@
 #Requires -Version 5.1
 Describe 'CargoTools acceleration bootstrap' -Tag 'Unit' {
+    # Protects: a first command lookup must not initialize unrelated PC-AI modules.
+    # Detects: unnecessary bootstrap, missing native or bypass support, and repeated imports.
+    # Needs: an isolated module with an import double and a counted working fallback.
+    # Breadcrumb: Private/Environment.ps1 Initialize-CargoToolsCommandAcceleration.
+    It 'loads a complete accelerator once and falls back for missing or partial modules' {
+        $source = Join-Path $PSScriptRoot '../Private/Environment.ps1'
+        foreach ($mode in 'complete', 'missing', 'old', 'noNative') {
+            $fixture = New-Module -ArgumentList $source, $mode -ScriptBlock {
+                param($Source, $Mode)
+                . $Source
+                $script:Attempts = 0
+                $script:Fallbacks = 0
+                function Import-Module {
+                    param($Name, [switch]$PassThru)
+                    if ($Name -ne 'ProfileAccelerator' -or !$PassThru) { throw 'unexpected import' }
+                    $script:Attempts++
+                    if ($Mode -eq 'missing') { throw 'module unavailable' }
+                    $exports = @{ 'Find-CommandCached' = @{ Parameters = @{} } }
+                    if ($Mode -ne 'old') { $exports['Find-CommandCached'].Parameters['BypassCache'] = $true }
+                    if ($Mode -ne 'noNative') { $exports['Find-CommandNative'] = $true }
+                    [pscustomobject]@{ ExportedCommands = $exports }
+                }
+                function Import-CargoToolsAccelerationStack {
+                    $script:Fallbacks++
+                    [pscustomobject]@{ CommandLookupAvailable = $true }
+                }
+                Export-ModuleMember -Function @()
+            }
+            & $fixture { Initialize-CargoToolsCommandAcceleration } | Should -BeTrue
+            & $fixture { Initialize-CargoToolsCommandAcceleration } | Should -BeTrue
+            & $fixture { $script:Attempts } | Should -Be 1 -Because $mode
+            & $fixture { $script:Fallbacks } | Should -Be ([int]($mode -ne 'complete')) -Because $mode
+        }
+    }
+
     # Protects: command discovery on machines with only the canonical PC-AI checkout.
     # Detects: a missing or misspelled fallback and a checkout shadowing an installed module.
     # Needs: isolated module lookup doubles, no installed acceleration modules.
