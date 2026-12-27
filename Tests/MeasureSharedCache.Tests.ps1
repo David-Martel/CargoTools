@@ -18,7 +18,10 @@ BeforeAll {
         Set-Content8 (Join-Path $Folder 'CargoTools.psd1') "@{ ModuleVersion = '1.0'; RootModule = 'CargoTools.psm1'; FunctionsToExport = '*' }"
         # Each build takes the next line of plan.txt: disk hits, store hits, misses, exit code. '-' starts the counts anew.
         Set-Content8 (Join-Path $Folder 'CargoTools.psm1') (@'
-function Initialize-CargoEnv { if (-not $env:CARGO_HOME) { $env:CARGO_HOME = Join-Path $env:HOME 'cargo-home' } }
+function Initialize-CargoEnv {
+    if (-not $env:CARGO_HOME) { $env:CARGO_HOME = Join-Path $env:HOME 'cargo-home' }
+    if (-not $env:SCCACHE_DISABLE) { sccache --show-stats *> $null } # As the real one does when a config forces the port.
+}
 function Invoke-CargoWrapper {
     $state = $env:MEASURE_TEST_STATE
     $plan = [Collections.Generic.List[string]](Get-Content (Join-Path $state 'plan.txt'))
@@ -59,6 +62,17 @@ if ($args[0] -eq '--show-stats') {
 }
 '@
         if ($Store) { Set-Content8 (Join-Path $bench 'home/store.json') ($Store | ConvertTo-Json) }
+        # cargo reads its config in every folder above a build, so above TestDrive the host's own files count, and a host can
+        # force a port there. The script under test is a copy that sees such files only inside the case.
+        $null = New-Item -ItemType Directory (Join-Path $bench 'tree/tools'), (Join-Path $bench 'tree/Private')
+        Copy-Item -LiteralPath $script:Measure (Join-Path $bench 'tree/tools')
+        $private = Join-Path (Split-Path -Parent (Split-Path -Parent $script:Measure)) 'Private'
+        Copy-Item -LiteralPath (Join-Path $private 'ConfigFiles.ps1') (Join-Path $bench 'tree/Private')
+        Set-Content8 (Join-Path $bench 'tree/Private/SccachePort.ps1') ([IO.File]::ReadAllText((Join-Path $private 'SccachePort.ps1')) + @"
+
+`$readForced = `${function:Get-CargoConfigForcedSccachePort}
+function Get-CargoConfigForcedSccachePort([string]`$CargoHome) { if (`$CargoHome.StartsWith('$bench')) { & `$readForced -CargoHome `$CargoHome } }
+"@)
         $bench
     }
 
@@ -76,7 +90,7 @@ Remove-Item Env:CARGO_HOME -ErrorAction Ignore; Set-Location '$Bench'
 `$env:CARGOTOOLS_SCCACHE_REMOTE_CONFIG = '$(Join-Path $home2 'store.json')'
 `$env:SCCACHE_CONF = 'of the caller'; `$env:MEASURE_TEST_HIDE = 'hide me'; `$env:CARGO_MEASURE_TEST = 'keep me'
 `$before = Get-ChildItem Env: | ForEach-Object { "`$(`$_.Name)=`$(`$_.Value)" }
-& '$script:Measure' -Module '$Module' -Name abc -Root '$Root' -Port $port $($Arguments -join ' ')
+& '$(Join-Path $Bench 'tree/tools/Measure-SharedCache.ps1')' -Module '$Module' -Name abc -Root '$Root' -Port $port $($Arguments -join ' ')
 "exit code `$LASTEXITCODE"
 `$after = Get-ChildItem Env: | ForEach-Object { "`$(`$_.Name)=`$(`$_.Value)" }
 "changed variables: [`$((Compare-Object `$before `$after).InputObject -join ' ')]"

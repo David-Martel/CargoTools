@@ -85,7 +85,8 @@ function Get-ForcedServerPort([string]$Folder) {
     # CARGO_HOME, which the module can choose or replace, in the folder of the build and in every folder above that.
     . (Join-Path $PSScriptRoot '../Private/ConfigFiles.ps1')
     . (Join-Path $PSScriptRoot '../Private/SccachePort.ps1')
-    $command = "Import-Module '$($manifest.Replace("'", "''"))' -Force; Initialize-CargoEnv *> `$null; `"cargo home: `$env:CARGO_HOME`""
+    # With sccache on, the module would ask the server on a forced port for its state.
+    $command = "`$env:SCCACHE_DISABLE = '1'; Import-Module '$($manifest.Replace("'", "''"))' -Force; Initialize-CargoEnv *> `$null; `"cargo home: `$env:CARGO_HOME`""
     $answer = @(& pwsh -NoLogo -NoProfile -Command $command 2>&1) -match '^cargo home: .'
     if (-not $answer) { throw "the module in $Module did not say which CARGO_HOME it uses" }
     $places = @("$($answer[-1])".Substring(12)) + @(for ($above = $Folder; $above; $above = [IO.Path]::GetDirectoryName($above)) { Join-Path $above '.cargo' })
