@@ -104,8 +104,11 @@ answering:
 sccache lets environment variables override the config file per backend. If any `SCCACHE_REDIS*`,
 `SCCACHE_MEMCACHED`, `SCCACHE_WEBDAV_*`, `SCCACHE_GCS_*`, `SCCACHE_AZURE_*`, `SCCACHE_GHA_*`, `SCCACHE_OSS_*`,
 `SCCACHE_COS_*`, `SCCACHE_S3_*`, `SCCACHE_MULTILEVEL_*`, `SCCACHE_BUCKET`, `SCCACHE_REGION` or
-`SCCACHE_ENDPOINT` variable is set, CargoTools turns the remote level off and warns with the variable names
-(never their values), because the server would otherwise mix that backend into the generated chain.
+`SCCACHE_ENDPOINT` variable is set, CargoTools skips the generated configuration for that process
+and warns with the variable names only. It clears an inherited `SCCACHE_CONF` pointing at that file
+even if the process cannot see the host configuration. A caller's own file takes precedence.
+The shared configuration, probe and server stamp stay intact. An already running server keeps
+its current backend. To roll back the host, set `"enabled": false` in the host configuration.
 
 The state of each server is kept per port (`sccache-remote.server.<port>.json` next to the generated config), so
 a private server on another port cannot hide a change from the shared one. `Get-SccacheRemoteStatus` reports
