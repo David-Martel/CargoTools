@@ -2,6 +2,8 @@
 
 BeforeAll {
     Set-StrictMode -Version Latest
+    . (Join-Path $PSScriptRoot 'Support/SccacheRemoteIsolation.ps1')
+    Enter-SccacheRemoteTestIsolation -Root (Join-Path $TestDrive 'remote')
     Import-Module (Join-Path (Split-Path -Parent $PSScriptRoot) 'CargoTools.psd1') -Force
     $script:originalLocation = Get-Location
     $script:controlledEnvironment = @(
@@ -28,6 +30,7 @@ BeforeAll {
     $env:CARGOTOOLS_CWD_SHIM = Join-Path $TestDrive 'rustup-cwd.ps1'
     @'
 [IO.File]::AppendAllText($env:CARGOTOOLS_CWD_LOG, (ConvertTo-Json -InputObject @{ cwd = (Get-Location).ProviderPath; argv = @($args) } -Compress) + [Environment]::NewLine)
+if (($args -join ' ') -ceq 'run stable cargo --version') { 'cargo 1.2.3 (fixture)' }
 exit [int]$env:CARGOTOOLS_CWD_EXIT
 '@ | Set-Content -LiteralPath $env:CARGOTOOLS_CWD_FIXTURE
     @'
@@ -54,6 +57,7 @@ if ($env:CARGOTOOLS_CWD_THROW -eq '1') {
 }
 
 AfterAll {
+    Exit-SccacheRemoteTestIsolation
     Set-Location -LiteralPath $script:originalLocation.Path
     foreach ($name in $script:controlledEnvironment) {
         $value = $script:savedEnvironment[$name]
@@ -103,6 +107,81 @@ Describe 'Invoke-CargoWrapper literal working directory custody' {
     }
 
     AfterEach { Set-Location -LiteralPath $script:caller }
+
+    # Protects fleet inventory from MSVC, rustfmt sync and sccache startup.
+    # Detects argv or project drift with the synthetic rustup peer above.
+    # Needs pwsh. See Public/Invoke-CargoWrapper.ps1 and docs/Invoke-CargoWrapper.md.
+    It 'queries <Label> without initializing a build' -ForEach @(
+        @{ Label = 'long'; Query = @('--version') }
+        @{ Label = 'short'; Query = @('-V') }
+        @{ Label = 'verbose'; Query = @('--version','--verbose') }
+        @{ Label = 'verbose first'; Query = @('--verbose','-V') }
+        @{ Label = 'short verbose'; Query = @('-V','-v') }
+    ) {
+        $result = @(Invoke-CargoWrapper -ArgumentList $Query)
+        $calls = @(Read-CwdCall)
+        $calls.Count | Should -Be 1
+        $calls[0].argv | Should -BeExactly (@('run', 'stable', 'cargo') + $Query)
+        $result[-1] | Should -Be 0
+        Should -Invoke Initialize-CargoEnv -ModuleName CargoTools -Times 0 -Exactly
+        Should -Invoke Resolve-CacheRoot -ModuleName CargoTools -Times 0 -Exactly
+        Should -Invoke Ensure-MsvcEnv -ModuleName CargoTools -Times 0 -Exactly
+        Should -Invoke Start-SccacheServer -ModuleName CargoTools -Times 0 -Exactly
+    }
+
+    # Protects normal setup for child flags and lowercase verbosity. The same
+    # module mocks must observe setup here for the zero-call checks to mean anything.
+    # Needs the synthetic peer. See Public/Invoke-CargoWrapper.ps1.
+    It 'keeps setup for <Label>' -ForEach @(
+        @{ Label = 'child version'; Query = @('run','--','--version') }
+        @{ Label = 'lowercase verbosity'; Query = @('-v') }
+    ) {
+        Invoke-CargoWrapper -ArgumentList $Query | Out-Null
+        Should -Invoke Initialize-CargoEnv -ModuleName CargoTools -Times 1 -Exactly
+    }
+
+    # Protects version parsers calling wrappers/cargo.ps1 through the real router.
+    # Detects a diagnostic or banner on stdout. Needs pwsh and the synthetic rustup peer.
+    It 'prints one unprefixed Cargo version through the shim' {
+        $root = Split-Path -Parent $PSScriptRoot
+        $probe = Join-Path $TestDrive 'version-probe.ps1'
+        @'
+param($Root)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $Root 'Tests/Support/TestEnvironment.ps1')
+Set-TestEnvVariable CARGOTOOLS_MANIFEST (Join-Path $Root 'CargoTools.psd1')
+Set-TestEnvVariable CARGO_ROUTE_DEFAULT 'windows'
+Set-TestEnvVariable CARGOTOOLS_RUST_TOOLCHAIN 'stable'
+function global:rustup { throw 'Unexpected PATH rustup invocation' }
+Import-Module $env:CARGOTOOLS_MANIFEST
+& (Get-Module CargoTools) {
+    function script:Get-RustupPath { $env:CARGOTOOLS_CWD_SHIM }
+    function script:Resolve-WslSharedCacheRoot { throw 'Unexpected WSL cache lookup' }
+    function script:Resolve-CacheRoot { throw 'Unexpected cache lookup' }
+    function script:Initialize-CargoEnv { throw 'Unexpected build setup' }
+}
+& (Join-Path $Root 'wrappers/cargo.ps1') --version
+exit $LASTEXITCODE
+'@ | Set-Content -LiteralPath $probe
+        $output = @(pwsh -NoProfile -NonInteractive -File $probe $root)
+        $LASTEXITCODE | Should -Be 0
+        $output | Should -BeExactly @('cargo 1.2.3 (fixture)')
+        @(Read-CwdCall).Count | Should -Be 1
+    }
+
+    # Protects toolchain selection and native failure propagation in the early return.
+    # Detects ignored +pins, lost status or cwd leaks using the synthetic peer and pwsh.
+    # See Public/Invoke-CargoWrapper.ps1 and Private/Environment.ps1.
+    It 'keeps a pinned version failure in the selected project' {
+        $env:CARGOTOOLS_CWD_EXIT = '37'
+        $result = @(Invoke-CargoWrapper -Command '+fixture' -AdditionalArgs '-V' -WorkingDirectory $script:project -ErrorAction SilentlyContinue)
+        $global:LASTEXITCODE | Should -Be 37
+        $result[-1] | Should -Be 37
+        Should -Invoke Resolve-CargoToolchain -ModuleName CargoTools -Times 1 -Exactly -ParameterFilter { $RequestedToolchain -ceq 'fixture' }
+        Should -Invoke Initialize-CargoEnv -ModuleName CargoTools -Times 0 -Exactly
+        (Read-CwdCall).cwd | Should -Be $script:project
+        (Get-Location).ProviderPath | Should -Be $script:caller
+    }
 
     # Protects: raw, passthrough and normal invocations execute in the requested project.
     # Detects: early raw return bypassing WorkingDirectory and commands targeting the caller's repository.

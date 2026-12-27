@@ -4,6 +4,8 @@ function Invoke-CargoWrapper {
 Centralized cargo wrapper with sccache and diagnostics support.
 .DESCRIPTION
 Sets sccache defaults, optional linkers, and runs preflight diagnostics before cargo builds.
+Standalone --version or -V queries accept --verbose or -v in either order.
+They use the selected toolchain without initializing the build environment.
 .PARAMETER ArgumentList
 Raw cargo arguments to pass through.
 .PARAMETER WorkingDirectory
@@ -93,9 +95,9 @@ PowerShell resolves '-p' as an ambiguous prefix of common parameters (-PipelineV
     $enforceQuality = $true
     $runPostBuildNextest = $true
     $runPostBuildDoctest = $true
-    $sharedCacheRoot = Resolve-CacheRoot
 
     function Show-WrapperHelp {
+        $sharedCacheRoot = Resolve-CacheRoot
         Write-Host 'cargo-wrapper.ps1 - Centralized Rust build wrapper' -ForegroundColor Cyan
         Write-Host ''
         Write-Host 'Usage:' -ForegroundColor Yellow
@@ -397,9 +399,21 @@ PowerShell resolves '-p' as an ambiguous prefix of common parameters (-PipelineV
         $popLocation = $true
     }
 
-    # Raw/passthrough mode: bypass all wrapper behavior, run cargo directly
-    if ($rawMode) {
-        Ensure-MsvcEnv
+    # Match the complete query before verbosity parsing consumes Cargo's -v.
+    # Reject extra wrapper flags and child arguments. -V and -v are distinct.
+    $versionOnly = $false
+    if ($rawArgs.Count -eq $passThrough.Count + [int][bool]$requestedToolchain) {
+        $versionFlags = @('--version', '-V')
+        $verboseFlags = @('--verbose', '-v')
+        $versionOnly = ($passThrough.Count -eq 1 -and $passThrough[0] -cin $versionFlags) -or
+            ($passThrough.Count -eq 2 -and (
+                ($passThrough[0] -cin $versionFlags -and $passThrough[1] -cin $verboseFlags) -or
+                ($passThrough[1] -cin $versionFlags -and $passThrough[0] -cin $verboseFlags)))
+    }
+
+    # Share toolchain resolution and native exit handling with passthrough.
+    if ($rawMode -or $versionOnly) {
+        if (-not $versionOnly) { Ensure-MsvcEnv }
         $rustupPath = Get-RustupPath
         if (-not (Test-Path $rustupPath)) {
             Write-Error "Error: rustup.exe not found at $rustupPath"

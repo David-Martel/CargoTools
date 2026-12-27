@@ -24,6 +24,14 @@ Invoke-CargoWrapper -Command <String> [-AdditionalArgs <String[]>] [-WorkingDire
 ## DESCRIPTION
 Sets sccache defaults, optional linkers, and runs preflight diagnostics before cargo builds.
 
+Standalone `--version` or `-V` queries accept `--verbose` or `-v` in either order.
+The [wrapper](../Public/Invoke-CargoWrapper.ps1) resolves the selected toolchain
+in the requested directory and forwards the query without loading MSVC,
+syncing rustfmt defaults or starting sccache. A version argument after
+`run --` belongs to the child program and keeps normal build setup.
+See the [Pester cases](../Tests/Invoke-CargoWrapper.WorkingDirectory.Tests.ps1)
+and their [review record](../Tests/WORKING_DIRECTORY_TEST_REVIEW.csv).
+
 ## EXAMPLES
 
 ### EXAMPLE 1
