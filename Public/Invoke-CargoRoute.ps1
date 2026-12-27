@@ -33,13 +33,13 @@ Invoke-CargoRoute --help
     $DockerZigbuild = $false
     $DockerNoZigbuild = $false
     $helpRequested = $false
-    $sharedWslCacheRoot = Resolve-WslSharedCacheRoot
 
     foreach ($arg in $rawArgs) {
         if ($arg -eq '--help' -or $arg -eq '-h') { $helpRequested = $true }
     }
 
     function Show-Help {
+        $sharedWslCacheRoot = Resolve-WslSharedCacheRoot
         Write-Host 'cargo-route - Route cargo builds by target' -ForegroundColor Cyan
         Write-Host ''
         Write-Host 'Usage:' -ForegroundColor Yellow
