@@ -191,6 +191,20 @@ function Initialize-CargoToolsCommandAcceleration {
     }
 
     $script:CargoToolsAccelerationInitialized = $true
+    # Only command lookup needs to be ready here. Probing every PC-AI capability
+    # can autoload the entire suite, including inference, during a cache status check.
+    try {
+        $accelerator = Import-Module ProfileAccelerator -PassThru -ErrorAction Stop
+        $exports = $accelerator.ExportedCommands
+        if ($exports.ContainsKey('Find-CommandCached') -and
+            $exports['Find-CommandCached'].Parameters.ContainsKey('BypassCache') -and
+            $exports.ContainsKey('Find-CommandNative')) {
+            $script:CargoToolsUseProfileAccelerator = $true
+            return $true
+        }
+    } catch {
+        Write-Verbose 'ProfileAccelerator unavailable by name. Trying the PC-AI bootstrap.'
+    }
     $bootstrapStatus = Import-CargoToolsAccelerationStack
     if ($bootstrapStatus) {
         $script:CargoToolsUseProfileAccelerator = [bool]$bootstrapStatus.CommandLookupAvailable
