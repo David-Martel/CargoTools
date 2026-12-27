@@ -18,6 +18,7 @@ BeforeAll {
         Set-Content8 (Join-Path $Folder 'CargoTools.psd1') "@{ ModuleVersion = '1.0'; RootModule = 'CargoTools.psm1'; FunctionsToExport = '*' }"
         # Each build takes the next line of plan.txt: disk hits, store hits, misses, exit code. '-' starts the counts anew.
         Set-Content8 (Join-Path $Folder 'CargoTools.psm1') (@'
+function Initialize-CargoEnv { if (-not $env:CARGO_HOME) { $env:CARGO_HOME = Join-Path $env:HOME 'cargo-home' } }
 function Invoke-CargoWrapper {
     $state = $env:MEASURE_TEST_STATE
     $plan = [Collections.Generic.List[string]](Get-Content (Join-Path $state 'plan.txt'))
@@ -61,7 +62,8 @@ if ($args[0] -eq '--show-stats') {
         $bench
     }
 
-    function Invoke-Measure([string]$Bench, [string[]]$Arguments = @(), [string]$Levels = '1', [string]$Module = (Join-Path $Bench 'checkout')) {
+    function Invoke-Measure([string]$Bench, [string[]]$Arguments = @(), [string]$Levels = '1', [string]$Module = (Join-Path $Bench 'checkout'),
+        [string]$Root = (Join-Path $Bench 'runs')) {
         # A session of its own; after the script it prints every variable, so that a case can compare them.
         $home2 = Join-Path $Bench 'home'; $null = New-Item -ItemType Directory -Force $home2
         $port = 20000 + (Get-Random -Maximum 20000)
@@ -69,11 +71,12 @@ if ($args[0] -eq '--show-stats') {
 `$env:USERPROFILE = `$env:HOME = `$env:LOCALAPPDATA = '$home2'
 `$env:PATH = '$(Join-Path $Bench 'bin')' + [IO.Path]::PathSeparator + `$env:PATH
 `$env:PSModulePath = '$(Join-Path $Bench 'installed')' + [IO.Path]::PathSeparator + `$env:PSModulePath
+Remove-Item Env:CARGO_HOME -ErrorAction Ignore; Set-Location '$Bench'
 `$env:MEASURE_TEST_STATE = '$(Join-Path $Bench 'state')'; `$env:MEASURE_TEST_LEVELS = '$Levels'
 `$env:CARGOTOOLS_SCCACHE_REMOTE_CONFIG = '$(Join-Path $home2 'store.json')'
 `$env:SCCACHE_CONF = 'of the caller'; `$env:MEASURE_TEST_HIDE = 'hide me'; `$env:CARGO_MEASURE_TEST = 'keep me'
 `$before = Get-ChildItem Env: | ForEach-Object { "`$(`$_.Name)=`$(`$_.Value)" }
-& '$script:Measure' -Module '$Module' -Name abc -Root '$(Join-Path $Bench 'runs')' -Port $port $($Arguments -join ' ')
+& '$script:Measure' -Module '$Module' -Name abc -Root '$Root' -Port $port $($Arguments -join ' ')
 "exit code `$LASTEXITCODE"
 `$after = Get-ChildItem Env: | ForEach-Object { "`$(`$_.Name)=`$(`$_.Value)" }
 "changed variables: [`$((Compare-Object `$before `$after).InputObject -join ' ')]"
@@ -208,5 +211,37 @@ Describe 'Measure-SharedCache' {
         $again = Invoke-Measure $bench
         $again.Text | Should -Match 'take another -Name'
         $again.Text | Should -Match 'exit code 2'
+    }
+
+    It 'refuses before the first build when <Case> forces another server port' -ForEach @(
+        @{ Case = 'the cargo home'; File = 'home/cargo-home/config.toml'; Text = "[env]`nSCCACHE_SERVER_PORT = { value = `"4810`", force = true }`n" }
+        @{ Case = 'a table in the older config file'; File = 'home/cargo-home/config'; Text = "[env.SCCACHE_SERVER_PORT]`nvalue = `"4810`"`nforce = true`n" }
+        @{ Case = 'a folder above the runs'; File = '.cargo/config.toml'; Text = "[env]`nSCCACHE_SERVER_PORT = { value = `"4810`", force = true }`n" }
+    ) {
+        # Detects: builds that use the host's own server, while the counts and the stop at the end go to the run's port.
+        $bench = New-Bench
+        Set-Content8 (Join-Path $bench $File) $Text
+        $run = Invoke-Measure $bench
+        $run.Text | Should -Match 'forces SCCACHE_SERVER_PORT=4810' -Because $run.Text
+        $run.Text | Should -Match 'exit code 2'
+        $run.Builds.Count | Should -Be 0
+        $run.Sccache.Count | Should -Be 0 -Because 'neither the shared server nor one of its own may be asked, started or stopped'
+        # Without the entry the same name works: the refused run left nothing that looks like an earlier measurement.
+        Set-Content8 (Join-Path $bench $File) ($Text -replace 'force = true', 'force = false')
+        $again = Invoke-Measure $bench
+        $again.Text | Should -Match 'exit code 0' -Because $again.Text
+        $again.Builds.port | Select-Object -Unique | Should -Be "$($again.Port)"
+    }
+
+    It 'takes relative paths from the caller''s folder' {
+        # Detects: a build output, a log and a disk cache below the generated crate, whose folder the build runs in.
+        $bench = New-Bench
+        Set-Content8 (Join-Path $bench 'other.lock') 'of the first host'
+        $run = Invoke-Measure $bench -Root 'runs' -Module 'checkout' -Arguments '-LockFile', 'other.lock'
+        $run.Text | Should -Match 'exit code 0' -Because $run.Text
+        $run.Builds.target | Should -Be @(foreach ($output in 'abc-run/target-one', 'abc-run/target-two', 'abc-same-target') { Join-Path $bench "runs/$output" })
+        $run.Builds.disk | Select-Object -Unique | Should -Be (Join-Path $bench 'runs/abc-run/disk')
+        $run.Builds.lock | Select-Object -Unique | Should -Be 'of the first host'
+        $run.Result.builds.Count | Should -Be 3
     }
 }

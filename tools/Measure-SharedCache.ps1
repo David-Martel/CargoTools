@@ -45,10 +45,11 @@ Environment variables to hide from the builds, as if the host did not have them.
 Do not let cargo download anything.
 
 .PARAMETER Root
-Folder for the runs. Nothing below it is deleted except the generated cache settings.
+Folder for the runs. Only the generated cache settings, and the folder of a run that was refused before its first build,
+are deleted below it.
 
 .PARAMETER Port
-Port of the run's own sccache server.
+Port of the run's own sccache server. The script refuses when a cargo config of the host forces another one.
 
 .EXAMPLE
 ./tools/Measure-SharedCache.ps1 -Name try1 -Label before -Module $installed; ./tools/Measure-SharedCache.ps1 -Name try1 -Label after
@@ -77,6 +78,21 @@ function New-MeasuredCrate([string]$Folder) {
     $manifest = @('[package]', 'name = "cache_measure"', 'version = "0.1.0"', 'edition = "2021"', '[dependencies]') + $crates
     [IO.File]::WriteAllText((Join-Path $Folder 'Cargo.toml'), ($manifest -join "`n") + "`n")
     [IO.File]::WriteAllText((Join-Path $Folder 'src/main.rs'), "fn main() {`n    println!(`"$Name {}`", itoa::Buffer::new().format(1));`n}`n")
+}
+
+function Get-ForcedServerPort([string]$Folder) {
+    # cargo gives rustc, and so the sccache client, a forced [env] entry whatever this script sets. It reads its config in
+    # CARGO_HOME, which the module can choose or replace, in the folder of the build and in every folder above that.
+    . (Join-Path $PSScriptRoot '../Private/ConfigFiles.ps1')
+    . (Join-Path $PSScriptRoot '../Private/SccachePort.ps1')
+    $command = "Import-Module '$($manifest.Replace("'", "''"))' -Force; Initialize-CargoEnv *> `$null; `"cargo home: `$env:CARGO_HOME`""
+    $answer = @(& pwsh -NoLogo -NoProfile -Command $command 2>&1) -match '^cargo home: .'
+    if (-not $answer) { throw "the module in $Module did not say which CARGO_HOME it uses" }
+    $places = @("$($answer[-1])".Substring(12)) + @(for ($above = $Folder; $above; $above = [IO.Path]::GetDirectoryName($above)) { Join-Path $above '.cargo' })
+    foreach ($place in $places) {
+        $forced = Get-CargoConfigForcedSccachePort -CargoHome $place
+        if ($forced -and $forced.Port -ne "$Port") { return $forced }
+    }
 }
 
 function Get-CacheCount {
@@ -120,6 +136,8 @@ $saved = @{}; Get-ChildItem Env: | ForEach-Object { $saved[$_.Name] = $_.Value }
 $process = Get-Process -Id $PID; $priority = $process.PriorityClass
 $state = $null; $serverUsed = $false; $exitCode = 2
 try {
+    # The builds run in other folders, where a relative path would mean another place.
+    $Root = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($Root)
     $manifest = (Resolve-Path -LiteralPath (Join-Path $Module 'CargoTools.psd1')).ProviderPath
     if (-not (Get-Command sccache -ErrorAction SilentlyContinue)) { throw 'sccache is not on PATH' }
     if (Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue) { throw "port $Port is in use, choose another -Port" }
@@ -152,6 +170,11 @@ try {
     $env:CARGOTOOLS_DISABLE_GLOBAL_RUSTFMT_SYNC = '1'
     $env:CARGO_TERM_VERBOSE = 'true' # The rustc command lines; the wrapper keeps -v for itself.
     $process.PriorityClass = 'BelowNormal'
+
+    $forced = Get-ForcedServerPort $run
+    if ($forced) {
+        throw "$($forced.Path) forces SCCACHE_SERVER_PORT=$($forced.Port) on every cargo build, so the builds would use that server and not the run's own on port $Port. Take the entry out for the measurement"
+    }
 
     $lock = Join-Path $Root "$Name.lock"
     if ($LockFile) { Copy-Item -LiteralPath $LockFile $lock }
@@ -189,8 +212,10 @@ try {
     Write-Output "NOT MEASURED: $($_.Exception.Message)"
 } finally {
     if ($serverUsed) { & sccache --stop-server *> $null }
-    # The module writes the store's login into the settings that it generates.
-    if ($state -and (Test-Path -LiteralPath $state)) { Remove-Item -LiteralPath $state -Recurse -Force }
+    # The module writes the store's login into the settings that it generates. A run that built nothing leaves no folder,
+    # so that the same -Name can be used once the reason for the refusal is gone.
+    $left = if ($serverUsed) { $state } elseif ($state) { $run }
+    if ($left -and (Test-Path -LiteralPath $left)) { Remove-Item -LiteralPath $left -Recurse -Force }
     foreach ($entry in Get-ChildItem Env:) { if (-not $saved.ContainsKey($entry.Name)) { Remove-Item "Env:$($entry.Name)" } }
     foreach ($key in $saved.Keys) { if ([Environment]::GetEnvironmentVariable($key) -cne $saved[$key]) { Set-Item "Env:$key" $saved[$key] } }
     $process.PriorityClass = $priority
