@@ -9,7 +9,7 @@ rustup, or cargo install as appropriate. Existing commands are skipped unless
 #>
     [CmdletBinding(SupportsShouldProcess)]
     param(
-        [ValidateSet('Core', 'Deep', 'All')]
+        [ValidateSet('Core', 'Profiling', 'Deep', 'All')]
         [string]$Profile = 'Deep',
 
         [switch]$Force,
@@ -29,8 +29,18 @@ rustup, or cargo install as appropriate. Existing commands are skipped unless
     $rustup = Find-CargoCommandPath -Name 'rustup'
     $winget = Find-CargoCommandPath -Name 'winget'
 
+    $needsRustupProbe = @($tools | Where-Object { $_.Manager -eq 'RustupComponent' }).Count -gt 0
+    $installedComponents = @()
+    if ($needsRustupProbe -and $rustup) {
+        $installedComponents = @(& $rustup component list --installed 2>$null | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+    }
+
     foreach ($tool in $tools) {
-        $existingPath = Find-CargoCommandPath -Name $tool.Command -BypassCache
+        $existingPath = if ($tool.Manager -eq 'RustupComponent') {
+            if (Test-CargoRustupComponentInstalled -PackageName $tool.Package -InstalledComponents $installedComponents) { "rustup-component:$($tool.Package)" } else { $null }
+        } else {
+            Find-CargoCommandPath -Name $tool.Command -BypassCache
+        }
         if ($existingPath -and -not $Force) {
             $results.Add([pscustomobject]@{
                 Name = $tool.Name
@@ -91,7 +101,12 @@ rustup, or cargo install as appropriate. Existing commands are skipped unless
                 }
             }
 
-            $path = Find-CargoCommandPath -Name $tool.Command -BypassCache
+            $path = if ($tool.Manager -eq 'RustupComponent') {
+                $installedComponents = if ($rustup) { @(& $rustup component list --installed 2>$null | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) } else { @() }
+                if (Test-CargoRustupComponentInstalled -PackageName $tool.Package -InstalledComponents $installedComponents) { "rustup-component:$($tool.Package)" } else { $null }
+            } else {
+                Find-CargoCommandPath -Name $tool.Command -BypassCache
+            }
         }
 
         $results.Add([pscustomobject]@{
