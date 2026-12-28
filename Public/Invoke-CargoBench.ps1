@@ -7,6 +7,8 @@ Dispatches structured benchmarking, profiling, and telemetry runs across WinRust
 repositories. When `tools/winrust-bench/Cargo.toml` exists under -RepoRoot (or -HarnessExe is
 provided), it builds/invokes `winrust-bench` with the requested controls. Otherwise it falls back
 to `cargo bench --locked`. Use -DryRun to inspect the resolved invocation without executing.
+.PARAMETER Compare
+Compare two result files in order, baseline first and candidate second.
 #>
     [CmdletBinding()]
     param(
@@ -25,6 +27,8 @@ to `cargo bench --locked`. Use -DryRun to inspect the resolved invocation withou
         [string]$Format,
         [string]$OutFile,
         [string]$UpdateBaseline,
+        [ValidateCount(2, 2)]
+        [ValidateNotNullOrEmpty()]
         [string[]]$Compare,
         [switch]$RedactPaths,
         [string[]]$AdditionalArgs,
@@ -75,7 +79,7 @@ to `cargo bench --locked`. Use -DryRun to inspect the resolved invocation withou
 
         if ($Doctor) {
             $benchArgs.Add('doctor')
-        } elseif ($Compare -and $Compare.Count -eq 2) {
+        } elseif ($Compare) {
             $benchArgs.Add('compare')
             $benchArgs.Add($Compare[0])
             $benchArgs.Add($Compare[1])
