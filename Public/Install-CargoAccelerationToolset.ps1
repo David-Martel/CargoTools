@@ -9,7 +9,7 @@ rustup, or cargo install as appropriate. Existing commands are skipped unless
 #>
     [CmdletBinding(SupportsShouldProcess)]
     param(
-        [ValidateSet('Core', 'Deep', 'All')]
+        [ValidateSet('Core', 'Profiling', 'Deep', 'All')]
         [string]$Profile = 'Deep',
 
         [switch]$Force,

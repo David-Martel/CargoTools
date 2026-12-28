@@ -11,7 +11,7 @@ function Test-CargoMachineDependencies {
         [switch]$Quiet,
         [switch]$Detailed,
 
-        [ValidateSet('Core', 'Deep', 'All')]
+        [ValidateSet('Core', 'Profiling', 'Deep', 'All')]
         [string]$ToolProfile = 'Core'
     )
 

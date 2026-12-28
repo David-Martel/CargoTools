@@ -1,11 +1,11 @@
 function Get-CargoAccelerationToolCatalog {
     <#
     .SYNOPSIS
-    Returns CargoTools' curated Rust acceleration and diagnostics tool catalog.
+    Returns CargoTools' curated Rust acceleration, profiling, and diagnostics tool catalog.
     #>
     [CmdletBinding()]
     param(
-        [ValidateSet('Core', 'Deep', 'All')]
+        [ValidateSet('Core', 'Profiling', 'Deep', 'All')]
         [string]$Profile = 'Deep'
     )
 
@@ -15,21 +15,26 @@ function Get-CargoAccelerationToolCatalog {
         @{ Name = 'sccache'; Command = 'sccache'; Manager = 'Winget'; Package = 'Mozilla.sccache'; Profile = 'Core'; Mandatory = $true; Install = 'winget install -e --id Mozilla.sccache'; Notes = 'Compiler cache for Rust and native dependencies.' },
         @{ Name = 'ninja'; Command = 'ninja'; Manager = 'Winget'; Package = 'Ninja-build.Ninja'; Profile = 'Core'; Mandatory = $false; Install = 'winget install -e --id Ninja-build.Ninja'; Notes = 'Fast CMake generator backend.' },
         @{ Name = 'hyperfine'; Command = 'hyperfine'; Manager = 'Winget'; Package = 'sharkdp.hyperfine'; Profile = 'Core'; Mandatory = $false; Install = 'winget install -e --id sharkdp.hyperfine'; Notes = 'Repeatable command benchmark runner.' },
+        @{ Name = 'samply'; Command = 'samply'; Manager = 'Binstall'; Package = 'samply'; Profile = 'Profiling'; Mandatory = $false; Install = 'cargo binstall samply --locked'; Notes = 'Interactive sampling profiler.' },
+        @{ Name = 'cargo-llvm-lines'; Command = 'cargo-llvm-lines'; Manager = 'Binstall'; Package = 'cargo-llvm-lines'; Profile = 'Profiling'; Mandatory = $false; Install = 'cargo binstall cargo-llvm-lines --locked'; Notes = 'LLVM IR line/copy count breakdown for compile/bloat triage.' },
+        @{ Name = 'cargo-llvm-cov'; Command = 'cargo-llvm-cov'; Manager = 'Binstall'; Package = 'cargo-llvm-cov'; Profile = 'Profiling'; Mandatory = $false; Install = 'cargo binstall cargo-llvm-cov --locked; rustup component add llvm-tools-preview'; Notes = 'Coverage wrapper with nextest support.' },
+        @{ Name = 'llvm-tools-preview'; Command = 'rust-objdump'; Manager = 'RustupComponent'; Package = 'llvm-tools-preview'; Profile = 'Profiling'; Mandatory = $false; Install = 'rustup component add llvm-tools-preview'; Notes = 'Rust LLVM tools used by cargo-llvm-cov and cargo-binutils.' },
+        @{ Name = 'cargo-bloat'; Command = 'cargo-bloat'; Manager = 'Binstall'; Package = 'cargo-bloat'; Profile = 'Profiling'; Mandatory = $false; Install = 'cargo binstall cargo-bloat --locked'; Notes = 'Binary size attribution.' },
+        @{ Name = 'cargo-show-asm'; Command = 'cargo-asm'; Manager = 'Binstall'; Package = 'cargo-show-asm'; Profile = 'Profiling'; Mandatory = $false; Install = 'cargo binstall cargo-show-asm --locked'; Notes = 'Generated assembly diagnostics.' },
+        @{ Name = 'flamegraph'; Command = 'cargo-flamegraph'; Manager = 'Binstall'; Package = 'flamegraph'; Profile = 'Profiling'; Mandatory = $false; Install = 'cargo binstall flamegraph --locked'; Notes = 'Flamegraph profiler wrapper.' },
         @{ Name = 'bacon'; Command = 'bacon'; Manager = 'Binstall'; Package = 'bacon'; Profile = 'Deep'; Mandatory = $false; Install = 'cargo binstall bacon --locked'; Notes = 'Interactive Rust check/test UI.' },
         @{ Name = 'cargo-watch'; Command = 'cargo-watch'; Manager = 'Binstall'; Package = 'cargo-watch'; Profile = 'Deep'; Mandatory = $false; Install = 'cargo binstall cargo-watch --locked'; Notes = 'Simple watch-and-run workflow.' },
         @{ Name = 'cargo-expand'; Command = 'cargo-expand'; Manager = 'Binstall'; Package = 'cargo-expand'; Profile = 'Deep'; Mandatory = $false; Install = 'cargo binstall cargo-expand --locked'; Notes = 'Macro expansion diagnostics.' },
         @{ Name = 'cargo-edit'; Command = 'cargo-upgrade'; Manager = 'Binstall'; Package = 'cargo-edit'; Profile = 'Deep'; Mandatory = $false; Install = 'cargo binstall cargo-edit --locked'; Notes = 'Dependency edit and upgrade helpers.' },
         @{ Name = 'cargo-audit'; Command = 'cargo-audit'; Manager = 'Binstall'; Package = 'cargo-audit'; Profile = 'Deep'; Mandatory = $false; Install = 'cargo binstall cargo-audit --locked'; Notes = 'RustSec advisory checks.' },
         @{ Name = 'cargo-deny'; Command = 'cargo-deny'; Manager = 'Binstall'; Package = 'cargo-deny'; Profile = 'Deep'; Mandatory = $false; Install = 'cargo binstall cargo-deny --locked'; Notes = 'Advisory, license, source, and dependency policy checks.' },
+        @{ Name = 'cargo-geiger'; Command = 'cargo-geiger'; Manager = 'Binstall'; Package = 'cargo-geiger'; Profile = 'Deep'; Mandatory = $false; Install = 'cargo binstall cargo-geiger --locked'; Notes = 'Counts unsafe Rust usage across dependency trees.' },
+        @{ Name = 'cargo-pgo'; Command = 'cargo-pgo'; Manager = 'Binstall'; Package = 'cargo-pgo'; Profile = 'Deep'; Mandatory = $false; Install = 'cargo binstall cargo-pgo --locked'; Notes = 'Profile-guided optimization (PGO) and BOLT build helper.' },
         @{ Name = 'cargo-outdated'; Command = 'cargo-outdated'; Manager = 'Binstall'; Package = 'cargo-outdated'; Profile = 'Deep'; Mandatory = $false; Install = 'cargo binstall cargo-outdated --locked'; Notes = 'Dependency freshness checks.' },
         @{ Name = 'cargo-machete'; Command = 'cargo-machete'; Manager = 'Binstall'; Package = 'cargo-machete'; Profile = 'Deep'; Mandatory = $false; Install = 'cargo binstall cargo-machete --locked'; Notes = 'Fast unused dependency scan; expect false positives.' },
         @{ Name = 'cargo-msrv'; Command = 'cargo-msrv'; Manager = 'Binstall'; Package = 'cargo-msrv'; Profile = 'Deep'; Mandatory = $false; Install = 'cargo binstall cargo-msrv --locked'; Notes = 'Minimum supported Rust version checks.' },
-        @{ Name = 'cargo-llvm-cov'; Command = 'cargo-llvm-cov'; Manager = 'Binstall'; Package = 'cargo-llvm-cov'; Profile = 'Deep'; Mandatory = $false; Install = 'cargo binstall cargo-llvm-cov --locked; rustup component add llvm-tools-preview'; Notes = 'Coverage wrapper with nextest support.' },
-        @{ Name = 'llvm-tools-preview'; Command = 'rust-objdump'; Manager = 'RustupComponent'; Package = 'llvm-tools-preview'; Profile = 'Deep'; Mandatory = $false; Install = 'rustup component add llvm-tools-preview'; Notes = 'Rust LLVM tools used by cargo-llvm-cov and cargo-binutils.' },
         @{ Name = 'cargo-semver-checks'; Command = 'cargo-semver-checks'; Manager = 'Binstall'; Package = 'cargo-semver-checks'; Profile = 'Deep'; Mandatory = $false; Install = 'cargo binstall cargo-semver-checks --locked'; Notes = 'SemVer breakage checks for public APIs.' },
         @{ Name = 'cargo-hack'; Command = 'cargo-hack'; Manager = 'Binstall'; Package = 'cargo-hack'; Profile = 'Deep'; Mandatory = $false; Install = 'cargo binstall cargo-hack --locked'; Notes = 'Feature-combination matrix checks.' },
-        @{ Name = 'cargo-bloat'; Command = 'cargo-bloat'; Manager = 'Binstall'; Package = 'cargo-bloat'; Profile = 'Deep'; Mandatory = $false; Install = 'cargo binstall cargo-bloat --locked'; Notes = 'Binary size attribution.' },
-        @{ Name = 'cargo-show-asm'; Command = 'cargo-asm'; Manager = 'Binstall'; Package = 'cargo-show-asm'; Profile = 'Deep'; Mandatory = $false; Install = 'cargo binstall cargo-show-asm --locked'; Notes = 'Generated assembly diagnostics.' },
         @{ Name = 'cargo-mutants'; Command = 'cargo-mutants'; Manager = 'Binstall'; Package = 'cargo-mutants'; Profile = 'Deep'; Mandatory = $false; Install = 'cargo binstall cargo-mutants --locked'; Notes = 'Mutation testing.' },
         @{ Name = 'cargo-insta'; Command = 'cargo-insta'; Manager = 'Binstall'; Package = 'cargo-insta'; Profile = 'Deep'; Mandatory = $false; Install = 'cargo binstall cargo-insta --locked'; Notes = 'Snapshot test review tooling.' },
         @{ Name = 'cargo-make'; Command = 'cargo-make'; Manager = 'Binstall'; Package = 'cargo-make'; Profile = 'Deep'; Mandatory = $false; Install = 'cargo binstall cargo-make --locked'; Notes = 'Rust task runner.' },
@@ -44,8 +49,6 @@ function Get-CargoAccelerationToolCatalog {
         @{ Name = 'cargo-license'; Command = 'cargo-license'; Manager = 'Binstall'; Package = 'cargo-license'; Profile = 'Deep'; Mandatory = $false; Install = 'cargo binstall cargo-license --locked'; Notes = 'Dependency license inventory.' },
         @{ Name = 'cargo-careful'; Command = 'cargo-careful'; Manager = 'Binstall'; Package = 'cargo-careful'; Profile = 'Deep'; Mandatory = $false; Install = 'cargo binstall cargo-careful --locked'; Notes = 'Extra runtime checks; nightly-oriented.' },
         @{ Name = 'cargo-generate'; Command = 'cargo-generate'; Manager = 'Binstall'; Package = 'cargo-generate'; Profile = 'Deep'; Mandatory = $false; Install = 'cargo binstall cargo-generate --locked'; Notes = 'Project template generator.' },
-        @{ Name = 'samply'; Command = 'samply'; Manager = 'Binstall'; Package = 'samply'; Profile = 'Deep'; Mandatory = $false; Install = 'cargo binstall samply --locked'; Notes = 'Interactive sampling profiler.' },
-        @{ Name = 'flamegraph'; Command = 'cargo-flamegraph'; Manager = 'Binstall'; Package = 'flamegraph'; Profile = 'Deep'; Mandatory = $false; Install = 'cargo binstall flamegraph --locked'; Notes = 'Flamegraph profiler wrapper.' },
         @{ Name = 'watchexec'; Command = 'watchexec'; Manager = 'Binstall'; Package = 'watchexec-cli'; Profile = 'Deep'; Mandatory = $false; Install = 'cargo binstall watchexec-cli --locked'; Notes = 'General watch-and-run tool.' },
         @{ Name = 'just'; Command = 'just'; Manager = 'Binstall'; Package = 'just'; Profile = 'Deep'; Mandatory = $false; Install = 'cargo binstall just --locked'; Notes = 'Fast command runner.' },
         @{ Name = 'ripgrep'; Command = 'rg'; Manager = 'Winget'; Package = 'BurntSushi.ripgrep.MSVC'; Profile = 'Deep'; Mandatory = $false; Install = 'winget install -e --id BurntSushi.ripgrep.MSVC'; Notes = 'Fast source search.' },
@@ -62,8 +65,9 @@ function Get-CargoAccelerationToolCatalog {
 
     $allowedProfiles = switch ($Profile) {
         'Core' { @('Core') }
-        'Deep' { @('Core', 'Deep') }
-        default { @('Core', 'Deep', 'All') }
+        'Profiling' { @('Core', 'Profiling') }
+        'Deep' { @('Core', 'Profiling', 'Deep') }
+        default { @('Core', 'Profiling', 'Deep', 'All') }
     }
 
     foreach ($tool in $tools) {

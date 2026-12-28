@@ -1,0 +1,112 @@
+<#
+.SYNOPSIS
+Deploys or repairs a CargoTools checkout on this Windows host without OneDrive shadowing.
+
+.DESCRIPTION
+1. Optionally fast-forwards the canonical git checkout (default C:\codedev\CargoTools).
+2. Ensures $env:LOCALAPPDATA\PowerShell\Modules\CargoTools is a Junction to the canonical checkout
+   (backing up any duplicate directory clone first to ~\.machine\backups\ps-modules\).
+3. Never creates junctions or links into OneDrive-synced module folders.
+4. With -CleanOneDriveDebris, checks that OneDrive\Documents\PowerShell\Modules\CargoTools is NOT
+   a link and has NO named module entry point (.psd1/.psm1/etc.), backs it up to
+   ~\.machine\backups\ps-modules\, and removes the dead cloud debris directory.
+5. Runs tools/Install-Wrappers.ps1 -Force and validates with tools/Test-CargoToolsInstall.ps1.
+#>
+[CmdletBinding(SupportsShouldProcess)]
+param(
+    [string]$RepoPath = 'C:\codedev\CargoTools',
+    [switch]$SkipPull,
+    [switch]$CleanOneDriveDebris,
+    [switch]$SkipWrappers,
+    [switch]$NoFetch
+)
+
+$ErrorActionPreference = 'Stop'
+
+function Test-HasNamedEntryPoint([string]$Folder) {
+    foreach ($ext in '.psd1', '.psm1', '.cdxml', '.xaml', '.ni.dll', '.dll', '.exe') {
+        if (Test-Path -LiteralPath (Join-Path $Folder "CargoTools$ext") -PathType Leaf) { return $true }
+    }
+    foreach ($sub in Get-ChildItem -LiteralPath $Folder -Directory -Force -ErrorAction SilentlyContinue) {
+        if (($sub.Name -as [version]) -and (Test-Path -LiteralPath (Join-Path $sub.FullName 'CargoTools.psd1') -PathType Leaf)) {
+            return $true
+        }
+    }
+    return $false
+}
+
+$repoFull = [System.IO.Path]::GetFullPath($RepoPath).TrimEnd('\', '/')
+if (-not (Test-Path -LiteralPath (Join-Path $repoFull 'CargoTools.psd1') -PathType Leaf)) {
+    throw "CargoTools checkout missing at '$repoFull'"
+}
+
+if (-not $SkipPull -and $PSCmdlet.ShouldProcess($repoFull, 'git pull --ff-only origin main')) {
+    git -C $repoFull fetch --quiet origin main
+    if ($LASTEXITCODE -ne 0) { throw "git fetch origin main failed in $repoFull" }
+    git -C $repoFull pull --ff-only origin main
+    if ($LASTEXITCODE -ne 0) { throw "git pull --ff-only failed in $repoFull" }
+}
+
+$backupRoot = Join-Path $env:USERPROFILE '.machine\backups\ps-modules'
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+
+$localModules = Join-Path $env:LOCALAPPDATA 'PowerShell\Modules'
+$localLink = Join-Path $localModules 'CargoTools'
+if (-not (Test-Path -LiteralPath $localModules)) {
+    New-Item -ItemType Directory -Path $localModules -Force | Out-Null
+}
+
+$needJunction = $true
+$existing = Get-Item -LiteralPath $localLink -Force -ErrorAction SilentlyContinue
+if ($existing) {
+    $isLink = ($existing.LinkType -eq 'Junction' -or $existing.LinkType -eq 'SymbolicLink')
+    $target = if ($isLink -and $existing.Target) { [System.IO.Path]::GetFullPath((@($existing.Target)[0]) -replace '^\\\\\?\\', '').TrimEnd('\', '/') } else { '' }
+    if ($isLink -and [string]::Equals($target, $repoFull, [StringComparison]::OrdinalIgnoreCase)) {
+        $needJunction = $false
+        Write-Output "[OK] Junction already points to $repoFull"
+    } elseif ($PSCmdlet.ShouldProcess($localLink, 'Backup and replace with Junction to canonical checkout')) {
+        New-Item -ItemType Directory -Path $backupRoot -Force | Out-Null
+        $bak = Join-Path $backupRoot "CargoTools-local-$stamp"
+        Move-Item -LiteralPath $localLink -Destination $bak
+        Write-Output "[BACKUP] Moved previous local CargoTools copy to $bak"
+    }
+}
+
+if ($needJunction -and $PSCmdlet.ShouldProcess($localLink, "Create Junction -> $repoFull")) {
+    New-Item -ItemType Junction -Path $localLink -Target $repoFull | Out-Null
+    Write-Output "[OK] Created Junction $localLink -> $repoFull"
+}
+
+if ($CleanOneDriveDebris) {
+    $odCandidates = @(
+        (Join-Path $env:USERPROFILE 'OneDrive\Documents\PowerShell\Modules\CargoTools'),
+        (Join-Path $env:USERPROFILE 'OneDrive\Documents\WindowsPowerShell\Modules\CargoTools')
+    )
+    foreach ($od in $odCandidates) {
+        if (-not (Test-Path -LiteralPath $od)) { continue }
+        $odItem = Get-Item -LiteralPath $od -Force
+        if ($odItem.LinkType -eq 'Junction' -or $odItem.LinkType -eq 'SymbolicLink') {
+            Write-Warning "[SKIP] Refusing to remove linked path '$od' (LinkType=$($odItem.LinkType))."
+            continue
+        }
+        if (Test-HasNamedEntryPoint $od) {
+            Write-Warning "[SKIP] '$od' contains a named module entry point; inspect manually before removing."
+            continue
+        }
+        if ($PSCmdlet.ShouldProcess($od, 'Backup and remove incomplete OneDrive CargoTools debris')) {
+            New-Item -ItemType Directory -Path $backupRoot -Force | Out-Null
+            $bak = Join-Path $backupRoot "CargoTools-onedrive-debris-$stamp"
+            Move-Item -LiteralPath $od -Destination $bak
+            Write-Output "[CLEAN] Moved incomplete OneDrive debris '$od' -> '$bak'"
+        }
+    }
+}
+
+if (-not $SkipWrappers -and $PSCmdlet.ShouldProcess($env:USERPROFILE, 'Install CargoTools wrappers')) {
+    & (Join-Path $repoFull 'tools\Install-Wrappers.ps1') -Force
+}
+
+$checkArgs = @()
+if ($NoFetch) { $checkArgs += '-NoFetch' }
+& (Join-Path $repoFull 'tools\Test-CargoToolsInstall.ps1') @checkArgs
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

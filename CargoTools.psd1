@@ -92,7 +92,8 @@ FunctionsToExport = 'Invoke-CargoRoute', 'Invoke-CargoWrapper', 'Invoke-CargoWsl
                'Initialize-ProjectCargoConfig',
                # Acceleration toolset management
                'Install-CargoAccelerationToolset',
-               'Get-CargoAccelerationToolCatalog'
+               'Get-CargoAccelerationToolCatalog',
+               'Invoke-CargoBench'
 
 # Cmdlets to export from this module, for best performance, do not use wildcards and do not delete the entry, use an empty array if there are no cmdlets to export.
 CmdletsToExport = @()
@@ -180,6 +181,9 @@ FileList = @(
     'Public\\Test-BuildEnvironment.ps1',
     'Public\\Test-CargoMachineDependencies.ps1',
     'Public\\Get-CargoQueueStatus.ps1',
+    'Public\\Invoke-CargoBench.ps1',
+    'Tests\\Invoke-CargoBench.Tests.ps1',
+    'tools\\Deploy-CargoToolsFleet.ps1',
     'en-US\\CargoTools-help.xml'
 )
 
