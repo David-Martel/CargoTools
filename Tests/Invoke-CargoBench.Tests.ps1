@@ -78,6 +78,33 @@ Describe 'Profiling tool catalog and Invoke-CargoBench' -Tag 'Unit' {
         $plan.RepoRoot | Should -Be ([System.IO.Path]::GetFullPath($other).TrimEnd('\', '/'))
     }
 
+    # Protects: Invoke-CargoBench stops before running or popping the location stack when -RepoRoot does not exist.
+    # Detects: non-terminating Push-Location running cargo bench in the caller directory and popping an unrelated entry.
+    # Needs: TestDrive temp dirs. Breadcrumb: Public/Invoke-CargoBench.ps1.
+    It 'throws and preserves location stack when -RepoRoot is missing under Continue preference' {
+        $missing = Join-Path $TestDrive 'does-not-exist-winrust'
+        $marker = Join-Path $TestDrive 'should-not-run.txt'
+        $fakeExe = Join-Path $TestDrive 'touch-marker.cmd'
+        Set-Content -LiteralPath $fakeExe -Value "@echo off`r`necho ran > `"$marker`""
+        $sentinelDir = Join-Path $TestDrive 'sentinel-dir'
+        New-Item -ItemType Directory -Path $sentinelDir -Force | Out-Null
+        Push-Location -LiteralPath $sentinelDir
+        $stackBefore = (Get-Location -Stack).Count
+        $oldPref = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            { Invoke-CargoBench -RepoRoot $missing -HarnessExe $fakeExe } | Should -Throw
+        } finally {
+            $ErrorActionPreference = $oldPref
+            $stackAfter = (Get-Location -Stack).Count
+            $locAfter = (Get-Location).Path
+            Pop-Location
+        }
+        $stackAfter | Should -Be $stackBefore
+        $locAfter | Should -Be ([System.IO.Path]::GetFullPath($sentinelDir).TrimEnd('\', '/'))
+        Test-Path -LiteralPath $marker | Should -BeFalse
+    }
+
     # Protects: Deploy-CargoToolsFleet preserves RepoPath when it equals LOCALAPPDATA module dir and splats -NoFetch by name.
     # Detects: moving the canonical checkout into backup or positional-splat failure for -NoFetch.
     # Needs: TestDrive temp dirs. Breadcrumb: tools/Deploy-CargoToolsFleet.ps1.

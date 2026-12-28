@@ -102,7 +102,7 @@ to `cargo bench --locked`. Use -DryRun to inspect the resolved invocation withou
 
     Initialize-CargoEnv | Out-Null
     $exitCode = 0
-    Push-Location -LiteralPath $root
+    Push-Location -LiteralPath $root -ErrorAction Stop
     try {
         $global:LASTEXITCODE = 0
         & $command @benchArgs
