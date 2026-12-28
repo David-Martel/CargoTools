@@ -71,7 +71,8 @@ if ([string]::Equals($localLinkFull, $repoFull, [StringComparison]::OrdinalIgnor
     $existing = Get-Item -LiteralPath $localLink -Force -ErrorAction SilentlyContinue
     if ($existing) {
         $isLink = ($existing.LinkType -eq 'Junction' -or $existing.LinkType -eq 'SymbolicLink')
-        $target = if ($isLink -and $existing.Target) { [System.IO.Path]::GetFullPath((@($existing.Target)[0]) -replace '^\\\\\?\\', '').TrimEnd('\', '/') } else { '' }
+        $rawTarget = if ($isLink -and $existing.Target) { (@($existing.Target)[0]) -replace '^\\\\\?\\', '' } else { '' }
+        $target = if ($rawTarget) { [System.IO.Path]::GetFullPath($rawTarget).TrimEnd('\', '/') } else { '' }
         if ($isLink -and [string]::Equals($target, $repoFull, [StringComparison]::OrdinalIgnoreCase)) {
             $needJunction = $false
             Write-Output "[OK] Junction already points to $repoFull"
