@@ -29,19 +29,15 @@ rustup, or cargo install as appropriate. Existing commands are skipped unless
     $rustup = Find-CargoCommandPath -Name 'rustup'
     $winget = Find-CargoCommandPath -Name 'winget'
 
+    $needsRustupProbe = @($tools | Where-Object { $_.Manager -eq 'RustupComponent' }).Count -gt 0
     $installedComponents = @()
-    if ($rustup) {
+    if ($needsRustupProbe -and $rustup) {
         $installedComponents = @(& $rustup component list --installed 2>$null | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
-    }
-
-    function Test-RustupComponentPresent([string]$PackageName, [string[]]$Installed) {
-        $pattern = '^' + [regex]::Escape($PackageName) + '(-|\s|$)'
-        return (@($Installed | Where-Object { $_ -match $pattern }).Count -gt 0)
     }
 
     foreach ($tool in $tools) {
         $existingPath = if ($tool.Manager -eq 'RustupComponent') {
-            if (Test-RustupComponentPresent -PackageName $tool.Package -Installed $installedComponents) { "rustup-component:$($tool.Package)" } else { $null }
+            if (Test-CargoRustupComponentInstalled -PackageName $tool.Package -InstalledComponents $installedComponents) { "rustup-component:$($tool.Package)" } else { $null }
         } else {
             Find-CargoCommandPath -Name $tool.Command -BypassCache
         }
@@ -107,7 +103,7 @@ rustup, or cargo install as appropriate. Existing commands are skipped unless
 
             $path = if ($tool.Manager -eq 'RustupComponent') {
                 $installedComponents = if ($rustup) { @(& $rustup component list --installed 2>$null | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) } else { @() }
-                if (Test-RustupComponentPresent -PackageName $tool.Package -Installed $installedComponents) { "rustup-component:$($tool.Package)" } else { $null }
+                if (Test-CargoRustupComponentInstalled -PackageName $tool.Package -InstalledComponents $installedComponents) { "rustup-component:$($tool.Package)" } else { $null }
             } else {
                 Find-CargoCommandPath -Name $tool.Command -BypassCache
             }

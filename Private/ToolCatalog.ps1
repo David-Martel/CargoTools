@@ -76,3 +76,19 @@ function Get-CargoAccelerationToolCatalog {
         }
     }
 }
+
+function Test-CargoRustupComponentInstalled {
+    <#
+    .SYNOPSIS
+    Checks whether a rustup component is present in `rustup component list --installed` output,
+    normalizing `-preview` aliases (e.g. `llvm-tools-preview` matches `llvm-tools-x86_64-pc-windows-msvc`).
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$PackageName,
+        [string[]]$InstalledComponents = @()
+    )
+    $base = $PackageName -replace '-preview$', ''
+    $pattern = '^' + [regex]::Escape($base) + '(-preview)?(-(x86_64|aarch64|i686|armv7|arm|riscv64|powerpc64|s390x|wasm32|loongarch64)-[^\s]+)?(\s|$)'
+    return (@($InstalledComponents | Where-Object { $_ -and ($_.Trim() -match $pattern) }).Count -gt 0)
+}

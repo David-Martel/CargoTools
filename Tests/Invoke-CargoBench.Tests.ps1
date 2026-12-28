@@ -142,10 +142,23 @@ Describe 'Profiling tool catalog and Invoke-CargoBench' -Tag 'Unit' {
 
         $installer = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'Public\Install-CargoAccelerationToolset.ps1') -Raw
         $installer | Should -Match 'component list --installed'
-        $installer | Should -Match 'Test-RustupComponentPresent'
+        $installer | Should -Match 'Test-CargoRustupComponentInstalled'
 
         $depCheck = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'Public\Test-CargoMachineDependencies.ps1') -Raw
         $depCheck | Should -Match 'component list --installed'
-        $depCheck | Should -Match "Manager -eq 'RustupComponent'"
+        $depCheck | Should -Match "Test-CargoRustupComponentInstalled"
+    }
+
+    # Protects: Test-CargoRustupComponentInstalled normalizes -preview aliases for rustup component output.
+    # Detects: missing llvm-tools-x86_64-pc-windows-msvc when catalog specifies llvm-tools-preview.
+    # Needs: none. Breadcrumb: Private/ToolCatalog.ps1.
+    It 'matches rustup component names with and without -preview suffix' {
+        InModuleScope CargoTools {
+            Test-CargoRustupComponentInstalled -PackageName 'llvm-tools-preview' -InstalledComponents @('llvm-tools-x86_64-pc-windows-msvc') | Should -BeTrue
+            Test-CargoRustupComponentInstalled -PackageName 'llvm-tools-preview' -InstalledComponents @('llvm-tools-preview-x86_64-pc-windows-msvc') | Should -BeTrue
+            Test-CargoRustupComponentInstalled -PackageName 'llvm-tools-preview' -InstalledComponents @('llvm-tools-aarch64-pc-windows-msvc') | Should -BeTrue
+            Test-CargoRustupComponentInstalled -PackageName 'llvm-tools-preview' -InstalledComponents @('clippy-x86_64-pc-windows-msvc') | Should -BeFalse
+            Test-CargoRustupComponentInstalled -PackageName 'llvm-tools-preview' -InstalledComponents @('llvm-tools-extra-x86_64-pc-windows-msvc') | Should -BeFalse
+        }
     }
 }

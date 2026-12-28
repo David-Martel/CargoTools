@@ -24,19 +24,21 @@ function Test-CargoMachineDependencies {
         @{ Name = $_.Name; Command = $_.Command; Manager = $_.Manager; Package = $_.Package; Mandatory = [bool]$_.Mandatory; Install = $_.Install }
     })
 
+    $needsRustupProbe = @($checks | Where-Object { $_['Manager'] -eq 'RustupComponent' }).Count -gt 0
     $installedComponents = @()
-    $rustupCmd = Find-CargoCommandPath -Name 'rustup'
-    if ($rustupCmd) {
-        $installedComponents = @(& $rustupCmd component list --installed 2>$null | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+    if ($needsRustupProbe) {
+        $rustupCmd = Find-CargoCommandPath -Name 'rustup'
+        if ($rustupCmd) {
+            $installedComponents = @(& $rustupCmd component list --installed 2>$null | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+        }
     }
     $results = @()
     $missingMandatory = @()
     $missingOptional = @()
 
     foreach ($check in $checks) {
-        $cmdPath = if ($check.Manager -eq 'RustupComponent') {
-            $pattern = '^' + [regex]::Escape($check.Package) + '(-|\s|$)'
-            if (@($installedComponents | Where-Object { $_ -match $pattern }).Count -gt 0) { "rustup-component:$($check.Package)" } else { $null }
+        $cmdPath = if ($check['Manager'] -eq 'RustupComponent') {
+            if (Test-CargoRustupComponentInstalled -PackageName $check['Package'] -InstalledComponents $installedComponents) { "rustup-component:$($check['Package'])" } else { $null }
         } else {
             Find-CargoCommandPath -Name $check.Command
         }
