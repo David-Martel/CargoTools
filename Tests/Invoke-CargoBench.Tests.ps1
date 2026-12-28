@@ -149,6 +149,23 @@ Describe 'Profiling tool catalog and Invoke-CargoBench' -Tag 'Unit' {
         $depCheck | Should -Match "Test-CargoRustupComponentInstalled"
     }
 
+    # Protects: Deploy-CargoToolsFleet parses existing Junction Target values without hitting the 2-arg GetFullPath overload.
+    # Detects: PowerShell parsing `-replace '^\\\\\?\\', ''` inside GetFullPath(...) as GetFullPath(path, basePath).
+    # Needs: TestDrive temp dirs. Breadcrumb: tools/Deploy-CargoToolsFleet.ps1.
+    It 'normalizes an existing Junction target without invoking GetFullPath(path, basePath)' {
+        $realDir = Join-Path $TestDrive 'real-ct'
+        $juncDir = Join-Path $TestDrive 'junc-ct'
+        New-Item -ItemType Directory -Path $realDir -Force | Out-Null
+        New-Item -ItemType Junction -Path $juncDir -Target $realDir | Out-Null
+        $item = Get-Item -LiteralPath $juncDir -Force
+        $rawTarget = (@($item.Target)[0]) -replace '^\\\\\?\\', ''
+        $norm = [System.IO.Path]::GetFullPath($rawTarget).TrimEnd('\', '/')
+        $norm | Should -Be ([System.IO.Path]::GetFullPath($realDir).TrimEnd('\', '/'))
+        $deployText = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'tools\Deploy-CargoToolsFleet.ps1') -Raw
+        $deployText | Should -Match '\$rawTarget\s*='
+        $deployText | Should -Match '\[System\.IO\.Path\]::GetFullPath\(\$rawTarget\)'
+    }
+
     # Protects: Test-CargoRustupComponentInstalled normalizes -preview aliases for rustup component output.
     # Detects: missing llvm-tools-x86_64-pc-windows-msvc when catalog specifies llvm-tools-preview.
     # Needs: none. Breadcrumb: Private/ToolCatalog.ps1.
