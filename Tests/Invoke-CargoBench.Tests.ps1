@@ -105,15 +105,47 @@ Describe 'Profiling tool catalog and Invoke-CargoBench' -Tag 'Unit' {
         Test-Path -LiteralPath $marker | Should -BeFalse
     }
 
-    # Protects: Deploy-CargoToolsFleet preserves RepoPath when it equals LOCALAPPDATA module dir and splats -NoFetch by name.
-    # Detects: moving the canonical checkout into backup or positional-splat failure for -NoFetch.
+    # Protects: Invoke-CargoBench does not let a global winrust-bench hijack unrelated repos or silently drop harness-only flags.
+    # Detects: calling winrust-bench from PATH without a repo manifest, or passing -Doctor/-Compare/-Profile to cargo bench.
+    # Needs: TestDrive temp dirs. Breadcrumb: Public/Invoke-CargoBench.ps1.
+    It 'does not hijack unrelated repos with PATH winrust-bench and rejects harness-only switches' {
+        $plain = Join-Path $TestDrive 'unrelated-rust'
+        New-Item -ItemType Directory -Path $plain -Force | Out-Null
+        $fakeBin = Join-Path $TestDrive 'fake-path'
+        New-Item -ItemType Directory -Path $fakeBin -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $fakeBin 'winrust-bench.exe') -Value 'stub'
+        $oldPath = $env:PATH
+        try {
+            $env:PATH = "$fakeBin;$oldPath"
+            $plan = Invoke-CargoBench -RepoRoot $plain -DryRun
+            $plan.Mode | Should -Be 'cargo-bench-fallback'
+            { Invoke-CargoBench -RepoRoot $plain -Doctor -DryRun } | Should -Throw '*harness-only*'
+            { Invoke-CargoBench -RepoRoot $plain -Profile 'hyperfine' -DryRun } | Should -Throw '*harness-only*'
+            { Invoke-CargoBench -RepoRoot $plain -Compare @('a.json', 'b.json') -DryRun } | Should -Throw '*harness-only*'
+        } finally {
+            $env:PATH = $oldPath
+        }
+    }
+
+    # Protects: Deploy-CargoToolsFleet preserves RepoPath when it equals LOCALAPPDATA module dir, rejects OneDrive roots, guards ReparsePoint, and splats -NoFetch.
+    # Detects: moving canonical checkout into backup, removing OneDrive ReparsePoint dirs, or positional-splat failure for -NoFetch.
     # Needs: TestDrive temp dirs. Breadcrumb: tools/Deploy-CargoToolsFleet.ps1.
-    It 'preserves canonical RepoPath and binds -NoFetch via hashtable splatting' {
+    It 'preserves canonical RepoPath, rejects OneDrive roots, guards ReparsePoint, and checks rustup components' {
         $deploy = Join-Path $script:RepoRoot 'tools\Deploy-CargoToolsFleet.ps1'
         $text = Get-Content -LiteralPath $deploy -Raw
         $text | Should -Match 'GetUnresolvedProviderPathFromPSPath\(\$RepoPath\)'
         $text | Should -Match '\[string\]::Equals\(\$localLinkFull,\s*\$repoFull'
+        $text | Should -Match 'FileAttributes\]::ReparsePoint'
+        $text | Should -Match 'Refusing to use OneDrive-synced path'
         $text | Should -Match '\$checkParams\[''NoFetch''\]\s*=\s*\$true'
         $text | Should -Match '@checkParams'
+
+        $installer = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'Public\Install-CargoAccelerationToolset.ps1') -Raw
+        $installer | Should -Match 'component list --installed'
+        $installer | Should -Match 'Test-RustupComponentPresent'
+
+        $depCheck = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'Public\Test-CargoMachineDependencies.ps1') -Raw
+        $depCheck | Should -Match 'component list --installed'
+        $depCheck | Should -Match "Manager -eq 'RustupComponent'"
     }
 }

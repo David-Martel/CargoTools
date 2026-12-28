@@ -37,6 +37,11 @@ function Test-HasNamedEntryPoint([string]$Folder) {
 
 $repoResolved = try { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RepoPath) } catch { $RepoPath }
 $repoFull = [System.IO.Path]::GetFullPath($repoResolved).TrimEnd('\', '/')
+$odRoots = @($env:OneDrive, $env:OneDriveCommercial, $env:OneDriveConsumer) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { [System.IO.Path]::GetFullPath($_).TrimEnd('\', '/') }
+$inOneDrive = ($repoFull -match '(^|[\\/])OneDrive([\\/]|$)') -or (@($odRoots | Where-Object { $repoFull.StartsWith("$_\", [StringComparison]::OrdinalIgnoreCase) -or [string]::Equals($repoFull, $_, [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0)
+if ($inOneDrive) {
+    throw "Refusing to use OneDrive-synced path '$repoFull' as canonical CargoTools RepoPath."
+}
 if (-not (Test-Path -LiteralPath (Join-Path $repoFull 'CargoTools.psd1') -PathType Leaf)) {
     throw "CargoTools checkout missing at '$repoFull'"
 }
@@ -92,8 +97,9 @@ if ($CleanOneDriveDebris) {
     foreach ($od in $odCandidates) {
         if (-not (Test-Path -LiteralPath $od)) { continue }
         $odItem = Get-Item -LiteralPath $od -Force
-        if ($odItem.LinkType -eq 'Junction' -or $odItem.LinkType -eq 'SymbolicLink') {
-            Write-Warning "[SKIP] Refusing to remove linked path '$od' (LinkType=$($odItem.LinkType))."
+        $isReparse = [bool]($odItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
+        if ($odItem.LinkType -eq 'Junction' -or $odItem.LinkType -eq 'SymbolicLink' -or $isReparse) {
+            Write-Warning "[SKIP] Refusing to remove reparse/linked path '$od' (LinkType=$($odItem.LinkType), ReparsePoint=$isReparse)."
             continue
         }
         if (Test-HasNamedEntryPoint $od) {

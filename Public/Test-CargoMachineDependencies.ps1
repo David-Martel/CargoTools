@@ -21,15 +21,25 @@ function Test-CargoMachineDependencies {
         @{ Name = 'rustc'; Command = 'rustc'; Mandatory = $true; Install = 'rustup update stable' }
     )
     $checks += @(Get-CargoAccelerationToolCatalog -Profile $ToolProfile | ForEach-Object {
-        @{ Name = $_.Name; Command = $_.Command; Mandatory = [bool]$_.Mandatory; Install = $_.Install }
+        @{ Name = $_.Name; Command = $_.Command; Manager = $_.Manager; Package = $_.Package; Mandatory = [bool]$_.Mandatory; Install = $_.Install }
     })
 
+    $installedComponents = @()
+    $rustupCmd = Find-CargoCommandPath -Name 'rustup'
+    if ($rustupCmd) {
+        $installedComponents = @(& $rustupCmd component list --installed 2>$null | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+    }
     $results = @()
     $missingMandatory = @()
     $missingOptional = @()
 
     foreach ($check in $checks) {
-        $cmdPath = Find-CargoCommandPath -Name $check.Command
+        $cmdPath = if ($check.Manager -eq 'RustupComponent') {
+            $pattern = '^' + [regex]::Escape($check.Package) + '(-|\s|$)'
+            if (@($installedComponents | Where-Object { $_ -match $pattern }).Count -gt 0) { "rustup-component:$($check.Package)" } else { $null }
+        } else {
+            Find-CargoCommandPath -Name $check.Command
+        }
         $entry = [pscustomobject]@{
             Name = $check.Name
             Mandatory = [bool]$check.Mandatory
