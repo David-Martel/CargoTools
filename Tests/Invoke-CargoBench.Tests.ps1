@@ -48,6 +48,19 @@ Describe 'Profiling tool catalog and Invoke-CargoBench' -Tag 'Unit' {
         ($fbPlan.Args -join ' ') | Should -Be 'bench --locked'
     }
 
+    # Protects comparison mode from silently launching a benchmark on malformed input.
+    # A dry run with an explicit harness exercises Public/Invoke-CargoBench.ps1 without a binary.
+    It 'requires exactly two nonempty comparison paths and preserves their order' {
+        $options = @{ RepoRoot = $TestDrive; HarnessExe = 'winrust-bench.exe'; DryRun = $true }
+        $plan = Invoke-CargoBench @options -Compare 'old result.json', 'new result.json'
+        $plan.Args | Should -Be @('compare', 'old result.json', 'new result.json')
+        $bindingError = [System.Management.Automation.ParameterBindingException]
+        { Invoke-CargoBench @options -Compare @() } | Should -Throw -ExceptionType $bindingError
+        { Invoke-CargoBench @options -Compare 'a' } | Should -Throw -ExceptionType $bindingError
+        { Invoke-CargoBench @options -Compare 'a', 'b', 'c' } | Should -Throw -ExceptionType $bindingError
+        { Invoke-CargoBench @options -Compare 'a', '' } | Should -Throw -ExceptionType $bindingError
+    }
+
     # Protects: Invoke-CargoBench propagates non-zero native exit codes through WriteError.
     # Detects: silent benchmark failures when the harness or cargo bench exits non-zero.
     # Needs: pwsh. Breadcrumb: Public/Invoke-CargoBench.ps1.
