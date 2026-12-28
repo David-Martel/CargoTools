@@ -47,10 +47,26 @@ if (-not (Test-Path -LiteralPath (Join-Path $repoFull 'CargoTools.psd1') -PathTy
 }
 
 if (-not $SkipPull -and $PSCmdlet.ShouldProcess($repoFull, 'git pull --ff-only origin main')) {
+    $headBefore = (& git -C $repoFull rev-parse HEAD 2>$null | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) { throw "git rev-parse HEAD failed in $repoFull" }
     git -C $repoFull fetch --quiet origin main
     if ($LASTEXITCODE -ne 0) { throw "git fetch origin main failed in $repoFull" }
     git -C $repoFull pull --ff-only origin main
     if ($LASTEXITCODE -ne 0) { throw "git pull --ff-only failed in $repoFull" }
+    $headAfter = (& git -C $repoFull rev-parse HEAD 2>$null | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) { throw "git rev-parse HEAD failed after pull in $repoFull" }
+    if ($headBefore -and $headAfter -and $headBefore -ne $headAfter) {
+        Write-Output "[RELOAD] CargoTools updated ($($headBefore.Substring(0, [Math]::Min(7, $headBefore.Length))) -> $($headAfter.Substring(0, [Math]::Min(7, $headAfter.Length)))); re-running updated Deploy-CargoToolsFleet.ps1"
+        $reloadParams = @{
+            RepoPath             = $repoFull
+            SkipPull             = $true
+            CleanOneDriveDebris  = [bool]$CleanOneDriveDebris
+            SkipWrappers         = [bool]$SkipWrappers
+            NoFetch              = [bool]$NoFetch
+        }
+        & (Join-Path $repoFull 'tools\Deploy-CargoToolsFleet.ps1') @reloadParams
+        exit $LASTEXITCODE
+    }
 }
 
 $backupRoot = Join-Path $env:USERPROFILE '.machine\backups\ps-modules'
@@ -120,7 +136,9 @@ if (-not $SkipWrappers -and $PSCmdlet.ShouldProcess($env:USERPROFILE, 'Install C
     & (Join-Path $repoFull 'tools\Install-Wrappers.ps1') -Force
 }
 
-$checkParams = @{}
-if ($NoFetch) { $checkParams['NoFetch'] = $true }
-& (Join-Path $repoFull 'tools\Test-CargoToolsInstall.ps1') @checkParams
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+if (-not $WhatIfPreference) {
+    $checkParams = @{}
+    if ($NoFetch) { $checkParams['NoFetch'] = $true }
+    & (Join-Path $repoFull 'tools\Test-CargoToolsInstall.ps1') @checkParams
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
