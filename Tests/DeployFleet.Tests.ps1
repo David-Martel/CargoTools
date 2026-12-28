@@ -21,6 +21,9 @@ Describe 'Deploy-CargoToolsFleet self-pull reload' {
 
         git clone --quiet --bare --no-hardlinks $script:RepoRoot $bare 2>&1 | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'bare clone failed' }
+        # Ensure refs/heads/main exists even when CI checks out a detached HEAD.
+        git -C $bare update-ref refs/heads/main HEAD
+        git -C $bare symbolic-ref HEAD refs/heads/main
         git clone --quiet $bare $work 2>&1 | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'work clone failed' }
 
@@ -38,7 +41,7 @@ exit 0
         git -C $seed add tools/Deploy-CargoToolsFleet.ps1
         git -C $seed -c commit.gpgsign=false commit --quiet -m 'advance deploy script'
         if ($LASTEXITCODE -ne 0) { throw 'seed commit failed' }
-        git -C $seed push --quiet origin HEAD:main
+        git -C $seed push --quiet origin HEAD:refs/heads/main
         if ($LASTEXITCODE -ne 0) { throw 'seed push failed' }
 
         $prevLocal = $env:LOCALAPPDATA
@@ -65,9 +68,25 @@ exit 0
         $text | Should -Match '\$headBefore\s*='
         $text | Should -Match '\$headAfter\s*='
         $text | Should -Match '\bSkipPull\s+=\s+\$true'
-        $out = & $script:Pwsh -NoLogo -NoProfile -File $script:DeployScript -RepoPath $script:RepoRoot -SkipPull -SkipWrappers -NoFetch -WhatIf 2>&1 | Out-String
-        $LASTEXITCODE | Should -Be 0 -Because $out
-        $out | Should -Not -Match '\[RELOAD\]'
+        $localApp = Join-Path $TestDrive 'skip-local'
+        $userHome = Join-Path $TestDrive 'skip-home'
+        [void](New-Item -ItemType Directory -Path $localApp, $userHome -Force)
+        $prevLocal = $env:LOCALAPPDATA
+        $prevProfile = $env:USERPROFILE
+        $prevHome = $env:HOME
+        try {
+            $env:LOCALAPPDATA = $localApp
+            $env:USERPROFILE = $userHome
+            $env:HOME = $userHome
+            $out = & $script:Pwsh -NoLogo -NoProfile -File $script:DeployScript -RepoPath $script:RepoRoot -SkipPull -SkipWrappers -NoFetch -WhatIf 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            $out | Should -Not -Match '\[RELOAD\]'
+            $out | Should -Not -Match 'git pull'
+        } finally {
+            $env:LOCALAPPDATA = $prevLocal
+            $env:USERPROFILE = $prevProfile
+            $env:HOME = $prevHome
+        }
     }
 
     It 'refuses an OneDrive RepoPath before touching git' {

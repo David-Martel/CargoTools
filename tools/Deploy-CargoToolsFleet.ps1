@@ -136,7 +136,9 @@ if (-not $SkipWrappers -and $PSCmdlet.ShouldProcess($env:USERPROFILE, 'Install C
     & (Join-Path $repoFull 'tools\Install-Wrappers.ps1') -Force
 }
 
-$checkParams = @{}
-if ($NoFetch) { $checkParams['NoFetch'] = $true }
-& (Join-Path $repoFull 'tools\Test-CargoToolsInstall.ps1') @checkParams
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+if (-not $WhatIfPreference) {
+    $checkParams = @{}
+    if ($NoFetch) { $checkParams['NoFetch'] = $true }
+    & (Join-Path $repoFull 'tools\Test-CargoToolsInstall.ps1') @checkParams
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
