@@ -35,7 +35,8 @@ function Test-HasNamedEntryPoint([string]$Folder) {
     return $false
 }
 
-$repoFull = [System.IO.Path]::GetFullPath($RepoPath).TrimEnd('\', '/')
+$repoResolved = try { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RepoPath) } catch { $RepoPath }
+$repoFull = [System.IO.Path]::GetFullPath($repoResolved).TrimEnd('\', '/')
 if (-not (Test-Path -LiteralPath (Join-Path $repoFull 'CargoTools.psd1') -PathType Leaf)) {
     throw "CargoTools checkout missing at '$repoFull'"
 }

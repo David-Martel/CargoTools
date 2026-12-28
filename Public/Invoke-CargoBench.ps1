@@ -31,7 +31,7 @@ to `cargo bench --locked`. Use -DryRun to inspect the resolved invocation withou
         [switch]$DryRun
     )
 
-    $root = [System.IO.Path]::GetFullPath($RepoRoot)
+    $root = Get-CargoToolsNormalizedPath -Path $RepoRoot
     $harnessManifest = Join-Path $root 'tools\winrust-bench\Cargo.toml'
     $resolvedExe = $null
     if ($HarnessExe) {

@@ -59,12 +59,32 @@ Describe 'Profiling tool catalog and Invoke-CargoBench' -Tag 'Unit' {
         { Invoke-CargoBench -RepoRoot $repo -HarnessExe $failCmd -ErrorAction Stop } | Should -Throw '*exit code 3*'
     }
 
+    # Protects: Invoke-CargoBench resolves relative -RepoRoot against PowerShell's current location, not process cwd.
+    # Detects: calling [System.IO.Path]::GetFullPath directly and targeting the wrong checkout after Set-Location.
+    # Needs: TestDrive temp dirs. Breadcrumb: Public/Invoke-CargoBench.ps1.
+    It 'resolves relative -RepoRoot against PowerShell current location' {
+        $other = Join-Path $TestDrive 'rel-location-winrust'
+        $benchDir = Join-Path $other 'tools\winrust-bench'
+        New-Item -ItemType Directory -Path $benchDir -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $benchDir 'Cargo.toml') -Value '[package]'
+
+        Push-Location -LiteralPath $other
+        try {
+            $plan = Invoke-CargoBench -RepoRoot '.' -DryRun
+        } finally {
+            Pop-Location
+        }
+        $plan.Mode | Should -Be 'winrust-bench-cargo'
+        $plan.RepoRoot | Should -Be ([System.IO.Path]::GetFullPath($other).TrimEnd('\', '/'))
+    }
+
     # Protects: Deploy-CargoToolsFleet preserves RepoPath when it equals LOCALAPPDATA module dir and splats -NoFetch by name.
     # Detects: moving the canonical checkout into backup or positional-splat failure for -NoFetch.
     # Needs: TestDrive temp dirs. Breadcrumb: tools/Deploy-CargoToolsFleet.ps1.
     It 'preserves canonical RepoPath and binds -NoFetch via hashtable splatting' {
         $deploy = Join-Path $script:RepoRoot 'tools\Deploy-CargoToolsFleet.ps1'
         $text = Get-Content -LiteralPath $deploy -Raw
+        $text | Should -Match 'GetUnresolvedProviderPathFromPSPath\(\$RepoPath\)'
         $text | Should -Match '\[string\]::Equals\(\$localLinkFull,\s*\$repoFull'
         $text | Should -Match '\$checkParams\[''NoFetch''\]\s*=\s*\$true'
         $text | Should -Match '@checkParams'
