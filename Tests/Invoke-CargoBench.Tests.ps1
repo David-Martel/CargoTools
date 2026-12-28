@@ -47,4 +47,26 @@ Describe 'Profiling tool catalog and Invoke-CargoBench' -Tag 'Unit' {
         $fbPlan.Mode | Should -Be 'cargo-bench-fallback'
         ($fbPlan.Args -join ' ') | Should -Be 'bench --locked'
     }
+
+    # Protects: Invoke-CargoBench propagates non-zero native exit codes through WriteError.
+    # Detects: silent benchmark failures when the harness or cargo bench exits non-zero.
+    # Needs: pwsh. Breadcrumb: Public/Invoke-CargoBench.ps1.
+    It 'propagates non-zero harness exit codes via WriteError' {
+        $repo = Join-Path $TestDrive 'fail-repo'
+        New-Item -ItemType Directory -Path $repo -Force | Out-Null
+        $failCmd = Join-Path $TestDrive 'fail-bench.cmd'
+        Set-Content -LiteralPath $failCmd -Value "@echo off`r`nexit /b 3"
+        { Invoke-CargoBench -RepoRoot $repo -HarnessExe $failCmd -ErrorAction Stop } | Should -Throw '*exit code 3*'
+    }
+
+    # Protects: Deploy-CargoToolsFleet preserves RepoPath when it equals LOCALAPPDATA module dir and splats -NoFetch by name.
+    # Detects: moving the canonical checkout into backup or positional-splat failure for -NoFetch.
+    # Needs: TestDrive temp dirs. Breadcrumb: tools/Deploy-CargoToolsFleet.ps1.
+    It 'preserves canonical RepoPath and binds -NoFetch via hashtable splatting' {
+        $deploy = Join-Path $script:RepoRoot 'tools\Deploy-CargoToolsFleet.ps1'
+        $text = Get-Content -LiteralPath $deploy -Raw
+        $text | Should -Match '\[string\]::Equals\(\$localLinkFull,\s*\$repoFull'
+        $text | Should -Match '\$checkParams\[''NoFetch''\]\s*=\s*\$true'
+        $text | Should -Match '@checkParams'
+    }
 }

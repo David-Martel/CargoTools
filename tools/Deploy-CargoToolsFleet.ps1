@@ -52,23 +52,29 @@ $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 
 $localModules = Join-Path $env:LOCALAPPDATA 'PowerShell\Modules'
 $localLink = Join-Path $localModules 'CargoTools'
+$localLinkFull = [System.IO.Path]::GetFullPath($localLink).TrimEnd('\', '/')
 if (-not (Test-Path -LiteralPath $localModules)) {
     New-Item -ItemType Directory -Path $localModules -Force | Out-Null
 }
 
 $needJunction = $true
-$existing = Get-Item -LiteralPath $localLink -Force -ErrorAction SilentlyContinue
-if ($existing) {
-    $isLink = ($existing.LinkType -eq 'Junction' -or $existing.LinkType -eq 'SymbolicLink')
-    $target = if ($isLink -and $existing.Target) { [System.IO.Path]::GetFullPath((@($existing.Target)[0]) -replace '^\\\\\?\\', '').TrimEnd('\', '/') } else { '' }
-    if ($isLink -and [string]::Equals($target, $repoFull, [StringComparison]::OrdinalIgnoreCase)) {
-        $needJunction = $false
-        Write-Output "[OK] Junction already points to $repoFull"
-    } elseif ($PSCmdlet.ShouldProcess($localLink, 'Backup and replace with Junction to canonical checkout')) {
-        New-Item -ItemType Directory -Path $backupRoot -Force | Out-Null
-        $bak = Join-Path $backupRoot "CargoTools-local-$stamp"
-        Move-Item -LiteralPath $localLink -Destination $bak
-        Write-Output "[BACKUP] Moved previous local CargoTools copy to $bak"
+if ([string]::Equals($localLinkFull, $repoFull, [StringComparison]::OrdinalIgnoreCase)) {
+    $needJunction = $false
+    Write-Output "[OK] Canonical checkout already lives at $repoFull"
+} else {
+    $existing = Get-Item -LiteralPath $localLink -Force -ErrorAction SilentlyContinue
+    if ($existing) {
+        $isLink = ($existing.LinkType -eq 'Junction' -or $existing.LinkType -eq 'SymbolicLink')
+        $target = if ($isLink -and $existing.Target) { [System.IO.Path]::GetFullPath((@($existing.Target)[0]) -replace '^\\\\\?\\', '').TrimEnd('\', '/') } else { '' }
+        if ($isLink -and [string]::Equals($target, $repoFull, [StringComparison]::OrdinalIgnoreCase)) {
+            $needJunction = $false
+            Write-Output "[OK] Junction already points to $repoFull"
+        } elseif ($PSCmdlet.ShouldProcess($localLink, 'Backup and replace with Junction to canonical checkout')) {
+            New-Item -ItemType Directory -Path $backupRoot -Force | Out-Null
+            $bak = Join-Path $backupRoot "CargoTools-local-$stamp"
+            Move-Item -LiteralPath $localLink -Destination $bak
+            Write-Output "[BACKUP] Moved previous local CargoTools copy to $bak"
+        }
     }
 }
 
@@ -106,7 +112,7 @@ if (-not $SkipWrappers -and $PSCmdlet.ShouldProcess($env:USERPROFILE, 'Install C
     & (Join-Path $repoFull 'tools\Install-Wrappers.ps1') -Force
 }
 
-$checkArgs = @()
-if ($NoFetch) { $checkArgs += '-NoFetch' }
-& (Join-Path $repoFull 'tools\Test-CargoToolsInstall.ps1') @checkArgs
+$checkParams = @{}
+if ($NoFetch) { $checkParams['NoFetch'] = $true }
+& (Join-Path $repoFull 'tools\Test-CargoToolsInstall.ps1') @checkParams
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

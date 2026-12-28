@@ -101,10 +101,23 @@ to `cargo bench --locked`. Use -DryRun to inspect the resolved invocation withou
     }
 
     Initialize-CargoEnv | Out-Null
+    $exitCode = 0
     Push-Location -LiteralPath $root
     try {
+        $global:LASTEXITCODE = 0
         & $command @benchArgs
+        $exitCode = $LASTEXITCODE
     } finally {
         Pop-Location
+    }
+    if ($exitCode -ne 0) {
+        $global:LASTEXITCODE = $exitCode
+        $err = [System.Management.Automation.ErrorRecord]::new(
+            [System.InvalidOperationException]::new("Invoke-CargoBench failed with exit code $exitCode ($command)."),
+            'CargoBenchNonZeroExit',
+            [System.Management.Automation.ErrorCategory]::InvalidResult,
+            $exitCode
+        )
+        $PSCmdlet.WriteError($err)
     }
 }
