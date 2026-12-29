@@ -1294,8 +1294,21 @@ function Initialize-CargoEnv {
     if (-not $env:RA_PROC_MACRO_WORKERS) { $env:RA_PROC_MACRO_WORKERS = '1' }  # Single proc-macro worker
     if (-not $env:RUST_ANALYZER_CACHE_DIR) { $env:RUST_ANALYZER_CACHE_DIR = Join-Path $CacheRoot 'ra-cache' }
 
-    # Build job limits for memory management
-    if (-not $env:CARGO_BUILD_JOBS) { $env:CARGO_BUILD_JOBS = (Get-OptimalBuildJobs) }  # Prevent paging file exhaustion
+    # Sample available memory once. A runner can lower the native budget
+    # through Cargo without raising the host's limit for Make or CMake.
+    $nativeJobs = Get-OptimalBuildJobs
+    if (-not $env:CARGO_BUILD_JOBS) {
+        $env:CARGO_BUILD_JOBS = $nativeJobs
+    } else {
+        $jobs = 0
+        if ([int]::TryParse($env:CARGO_BUILD_JOBS, [ref]$jobs) -and $jobs -ne 0) {
+            # Cargo interprets negative jobs relative to available CPUs.
+            if ($jobs -lt 0) { $jobs = [Math]::Max(1, [Environment]::ProcessorCount + $jobs) }
+            $nativeJobs = [Math]::Min($nativeJobs, $jobs)
+        }
+    }
+    if (-not $env:MAKEFLAGS) { $env:MAKEFLAGS = "-j$nativeJobs" }
+    if (-not $env:CMAKE_BUILD_PARALLEL_LEVEL) { $env:CMAKE_BUILD_PARALLEL_LEVEL = "$nativeJobs" }
 
     # Auto-enable nextest for test commands when installed
     if (-not $env:CARGO_USE_NEXTEST) {
@@ -1308,11 +1321,6 @@ function Initialize-CargoEnv {
     if (-not $env:CMAKE_GENERATOR) {
         if (Test-CargoCommand -Name 'ninja') { $env:CMAKE_GENERATOR = 'Ninja' }
     }
-
-    # Parallel make/cmake for native deps
-    $optimalJobs = Get-OptimalBuildJobs
-    if (-not $env:MAKEFLAGS) { $env:MAKEFLAGS = "-j$optimalJobs" }
-    if (-not $env:CMAKE_BUILD_PARALLEL_LEVEL) { $env:CMAKE_BUILD_PARALLEL_LEVEL = "$optimalJobs" }
 
     # Use machine-config-aware defaults for shared caches, but keep project target dirs local by default.
     $targetMode = Get-CargoTargetMode
