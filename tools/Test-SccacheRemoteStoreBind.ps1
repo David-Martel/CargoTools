@@ -42,8 +42,8 @@ $includeV6 = [bool]($state.PSObject.Properties['IncludeIPv6'] -and $state.Includ
 $wantV4 = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
     Where-Object { $_.InterfaceAlias -in @($state.InterfaceAlias) -and $_.IPAddress -notlike '169.254.*' -and "$($_.AddressState)" -eq 'Preferred' } |
     Sort-Object IPAddress | ForEach-Object { $_.IPAddress })
-$wantV6 = if ($includeV6) {
-    @(Get-NetIPAddress -AddressFamily IPv6 -ErrorAction SilentlyContinue |
+$wantV6 = @(if ($includeV6) {
+    Get-NetIPAddress -AddressFamily IPv6 -ErrorAction SilentlyContinue |
         Where-Object {
             $_.InterfaceAlias -in @($state.InterfaceAlias) -and
             "$($_.AddressState)" -eq 'Preferred' -and
@@ -51,9 +51,9 @@ $wantV6 = if ($includeV6) {
             $_.IPAddress -notlike 'fe80:*' -and
             "$($_.SuffixOrigin)" -ne 'Random'
         } |
-        Sort-Object IPAddress | ForEach-Object { $_.IPAddress })
-} else { @() }
-$want = @($wantV4 + $wantV6)
+        Sort-Object IPAddress | ForEach-Object { $_.IPAddress }
+})
+$want = @(@($wantV4) + @($wantV6) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
 $svc = Get-Service -Name $state.ServiceName -ErrorAction SilentlyContinue
 if (-not $svc) { Write-BindLog "service $($state.ServiceName) not installed; nothing to do"; return }
 

@@ -211,4 +211,41 @@ Describe 'Test-CargoRemoteReadiness end-to-end' {
             $env:CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR = $oldState
         }
     }
+
+    It 'reports NotReady (exit 2) for malformed JSON, missing passwordFile, and invalid endpoints' {
+        $oldState = $env:CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR
+        $oldPort = $env:SCCACHE_SERVER_PORT
+        try {
+            $env:CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR = Join-Path $TestDrive 'state-invalid'
+            $env:SCCACHE_SERVER_PORT = ''
+
+            $badJson = Join-Path $TestDrive 'bad.json'
+            Set-Content -LiteralPath $badJson -Value '{ not valid json'
+            $r1 = Test-CargoRemoteReadiness -ConfigPath $badJson -TimeoutMs 500
+            $r1.OverallStatus | Should -Be 'NotReady'
+            $r1.ExitCode | Should -Be 2
+            $r1.ConfigError | Should -Not -BeNullOrEmpty
+
+            $missingPw = Join-Path $TestDrive 'missing-pw.json'
+            [ordered]@{
+                enabled      = $true
+                backend      = 'redis'
+                endpoints    = @('127.0.0.1:6390')
+                passwordFile = (Join-Path $TestDrive 'does-not-exist.password')
+            } | ConvertTo-Json | Set-Content -LiteralPath $missingPw
+            $r2 = Test-CargoRemoteReadiness -ConfigPath $missingPw -TimeoutMs 500
+            $r2.OverallStatus | Should -Be 'NotReady'
+            $r2.ExitCode | Should -Be 2
+            $r2.ConfigError | Should -Match 'Password file'
+
+            $emptyCfg = Join-Path $TestDrive 'empty.json'
+            Set-Content -LiteralPath $emptyCfg -Value 'null'
+            $r3 = Test-CargoRemoteReadiness -ConfigPath $emptyCfg -TimeoutMs 500
+            $r3.OverallStatus | Should -Be 'NotReady'
+            $r3.ExitCode | Should -Be 2
+        } finally {
+            $env:SCCACHE_SERVER_PORT = $oldPort
+            $env:CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR = $oldState
+        }
+    }
 }

@@ -251,7 +251,19 @@ function Test-CargoRemoteReadiness {
     foreach ($f in $keyAudit.Findings) { $remediation.Add($f) }
 
     # 3. Config + DNS (A+AAAA) + IPv4/IPv6 TCP + Redis RESP probe
-    $config = Get-SccacheRemoteConfig -Path $ConfigPath
+    $configWarnings = $null
+    $config = Get-SccacheRemoteConfig -Path $ConfigPath -WarningVariable configWarnings -WarningAction SilentlyContinue
+    $configError = $null
+    if (-not $config -and $configWarnings -and @($configWarnings).Count -gt 0) {
+        $configError = (@($configWarnings) | ForEach-Object { "$_" }) -join '; '
+        $remediation.Add("Invalid remote sccache config: $configError")
+    } elseif (-not $config -and $ConfigPath -and (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
+        $rawContent = Get-Content -LiteralPath $ConfigPath -Raw -ErrorAction SilentlyContinue
+        if ([string]::IsNullOrWhiteSpace($rawContent) -or $rawContent.Trim() -eq 'null') {
+            $configError = "Config file $ConfigPath is empty or null"
+            $remediation.Add("Invalid remote sccache config: $configError")
+        }
+    }
     $endpointResults = [System.Collections.Generic.List[object]]::new()
     $credential = $null
     $legacyAuth = $false
@@ -388,7 +400,7 @@ $qDepth = if (Test-Path $qDir) { @(Get-ChildItem $qDir -File -ErrorAction Silent
         }
     }
 
-    $overall = if ($config -and (-not $anyHealthy -or $anyAuthFail)) {
+    $overall = if ($configError -or ($config -and (-not $anyHealthy -or $anyAuthFail))) {
         'NotReady'
     } elseif ($portConflicts.Count -gt 0 -or $keyAudit.Findings.Count -gt 0 -or $staleBaseDirs.Count -gt 0 -or ($config -and -not $localServer.UserEnvConfMatches) -or ($config -and $anyHealthy -and $null -ne $runningLevels -and $runningLevels -ne 2) -or ($config -and @($endpointResults | Where-Object { -not $_.Healthy }).Count -gt 0)) {
         'Degraded'
@@ -401,6 +413,7 @@ $qDepth = if (Test-Path $qDir) { @(Get-ChildItem $qDir -File -ErrorAction Silent
         OverallStatus  = $overall
         ExitCode       = $exitCode
         Configured     = [bool]$config
+        ConfigError    = $configError
         ConfigPath     = $ConfigPath
         PortAudit      = $portAudit
         KeyAlignment   = $keyAudit
