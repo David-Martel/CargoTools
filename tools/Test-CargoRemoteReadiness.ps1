@@ -12,14 +12,15 @@ param(
     [ValidateRange(100, 15000)][int]$TimeoutMs = 1500,
     [string[]]$OffloadHost = @(),
     [switch]$Json,
-    [switch]$Strict
+    [switch]$Strict,
+    [switch]$CheckNative
 )
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Import-Module (Join-Path $repoRoot 'CargoTools.psd1') -Force
 
-$splat = @{ TimeoutMs = $TimeoutMs }
+$splat = @{ TimeoutMs = $TimeoutMs; CheckNative = $CheckNative }
 if ($ConfigPath) { $splat['ConfigPath'] = $ConfigPath }
 if ($OffloadHost.Count -gt 0) { $splat['OffloadHost'] = $OffloadHost }
 $report = Test-CargoRemoteReadiness @splat
@@ -28,6 +29,14 @@ if ($Json) {
 } else {
     Write-Output "OverallStatus: $($report.OverallStatus) (ExitCode=$($report.ExitCode))"
     Write-Output "ActivePort: $($report.PortAudit.ActivePort)  RunningLevels: $($report.LocalServer.RunningServerLevels)/$($report.LocalServer.ExpectedLevels)  UserEnvConfMatches: $($report.LocalServer.UserEnvConfMatches)"
+    if ($CheckNative) {
+        foreach ($row in $report.NativeTools.Launchers) {
+            Write-Output "CMake $($row.Scope) port=$($row.Port) C=$($row.C) CXX=$($row.CXX) CUDA=$($row.CUDA)"
+        }
+        foreach ($tool in $report.NativeTools.Tools) {
+            Write-Output "$($tool.Name) $($tool.Status) $($tool.Path) alternatives=$($tool.Alternatives -join ', ')"
+        }
+    }
     foreach ($ep in $report.Endpoints) {
         $pSummary = ($ep.Probes | ForEach-Object { "$($_.AddressFamily):$($_.Address) tcp=$($_.TcpOpen) auth=$($_.AuthOk) ping=$($_.PingOk) keys=$($_.KeyCount) $($_.LatencyMs)ms" }) -join '; '
         Write-Output "  Endpoint $($ep.Endpoint) healthy=$($ep.Healthy) v4=$($ep.HasIPv4) v6=$($ep.HasIPv6) [$pSummary]"
