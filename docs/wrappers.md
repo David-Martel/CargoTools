@@ -184,7 +184,9 @@ Direct Windows/MSVC backend. This is the wrapper invoked by `cargo-route` when t
    For [sccache 0.22 client-side compilation](https://github.com/mozilla/sccache/blob/v0.22.0/docs/Architecture.md#client-side-mode-sccache_client_side),
    set `SCCACHE_CLIENT_SIDE=1` before initialization in a fresh shell and leave `SCCACHE_LOG` unset.
    CargoTools omits its default log level in this mode. An explicit log setting is preserved
-   and makes sccache 0.22 use daemon compilation.
+   and makes sccache 0.22 use daemon compilation. Check existing Cargo `[env]` tables
+   for a forced `SCCACHE_LOG` too. New configs omit this key. A configured distributed
+   scheduler also disables client-side compilation.
 4. Resolves and applies the linker (external `lld-link`, bundled `rust-lld`, or default `link.exe`).
 5. Starts (or reuses) the selected sccache endpoint via cross-process mutex, without consolidating other processes.
 6. Runs preflight (`check`/`clippy`/`fmt`/`deny`) if enabled.

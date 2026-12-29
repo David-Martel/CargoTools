@@ -306,7 +306,6 @@ function Get-ManagedCargoEnvDefaults {
         SCCACHE_CACHE_SIZE     = '30G'
         SCCACHE_IDLE_TIMEOUT   = '3600'
         SCCACHE_DIRECT         = 'true'
-        SCCACHE_LOG            = 'warn'
         SCCACHE_ERROR_LOG      = $sccacheErrorLog
         SCCACHE_NO_DAEMON      = '0'
         SCCACHE_STARTUP_TIMEOUT = '30'
