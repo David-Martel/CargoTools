@@ -289,3 +289,79 @@ Describe 'Test-CargoRemoteReadiness end-to-end' {
         }
     }
 }
+
+Describe 'Native CMake readiness' {
+    BeforeEach {
+        # Exercise Public/Test-CargoRemoteReadiness.ps1 with an isolated managed
+        # port and no live daemon, credentials, registry changes or builds.
+        Mock Get-SccacheRemoteStatusPort -ModuleName CargoTools { 4810 }
+        Mock Test-SccacheEndpointListening -ModuleName CargoTools { $false }
+        Mock Get-CargoConfigForcedSccachePort -ModuleName CargoTools { $null }
+        Mock Get-SccachePortStateFile -ModuleName CargoTools { Join-Path $TestDrive 'absent-port' }
+        Mock Get-CargoConfigKeyAudit -ModuleName CargoTools { [pscustomobject]@{ Findings = @() } }
+        $params = @{ ConfigPath = Join-Path $TestDrive 'missing-native.json'; TimeoutMs = 500 }
+    }
+
+    It 'leaves the default report unchanged and makes native findings visible to Strict' {
+        $plain = Test-CargoRemoteReadiness @params -Strict
+        $plain.PSObject.Properties.Name | Should -Not -Contain 'NativeTools'
+        Mock Get-CargoNativeSetting -ModuleName CargoTools { 'sccache' }
+        Mock Get-CargoNativeSetting -ModuleName CargoTools { $null } -ParameterFilter { $Name -eq 'SCCACHE_SERVER_PORT' }
+        Mock Get-CargoNativeTool -ModuleName CargoTools { [pscustomobject]@{ Name = $Name; Status = 'OK' } }
+        $r = Test-CargoRemoteReadiness @params -CheckNative -Json | ConvertFrom-Json
+        $r.NativeTools.Launchers[0].Port | Should -Be 4226
+        $r.NativeTools.Launchers[0].CUDA | Should -Be 'sccache'
+        $r.ExitCode | Should -Be 1
+        { Test-CargoRemoteReadiness @params -CheckNative -Strict } | Should -Throw '*4226*4810*'
+    }
+
+    It 'accepts an aligned launcher and never discloses or runs a custom command' {
+        Mock Get-CargoNativeSetting -ModuleName CargoTools { 'sccache.exe' }
+        Mock Get-CargoNativeSetting -ModuleName CargoTools { '4810' } -ParameterFilter { $Name -eq 'SCCACHE_SERVER_PORT' }
+        Mock Get-CargoNativeSetting -ModuleName CargoTools { 'custom;secret-flag' } -ParameterFilter { $Name -eq 'CMAKE_C_COMPILER_LAUNCHER' }
+        Mock Get-CargoNativeTool -ModuleName CargoTools { [pscustomobject]@{ Name = $Name; Status = 'OK' } }
+        $json = Test-CargoRemoteReadiness @params -CheckNative -Strict -Json
+        $json | Should -Not -Match 'secret-flag'
+        $r = $json | ConvertFrom-Json
+        $r.NativeTools.Launchers[0].C | Should -Be 'Custom'
+        $r.NativeTools.Launchers[0].CXX | Should -Be 'sccache'
+        $r.ExitCode | Should -Be 0
+        Should -Invoke Get-CargoNativeTool -ModuleName CargoTools -Exactly -Times 2
+    }
+
+    It 'flags a stale shell with a persistent sccache launcher' {
+        Mock Test-IsWindows -ModuleName CargoTools { $true }
+        Mock Get-CargoNativeSetting -ModuleName CargoTools { $null }
+        Mock Get-CargoNativeSetting -ModuleName CargoTools { 'sccache' } -ParameterFilter { $Scope -eq 'Persistent' -and $Name -eq 'CMAKE_C_COMPILER_LAUNCHER' }
+        Mock Get-CargoNativeTool -ModuleName CargoTools { [pscustomobject]@{ Name = $Name; Status = 'OK' } }
+        $r = Test-CargoRemoteReadiness @params -CheckNative
+        $r.NativeTools.Launchers[0].C | Should -Be 'Unset'
+        $r.NativeTools.Launchers[1].C | Should -Be 'sccache'
+        $r.Remediation -join ' ' | Should -Match 'new shell'
+        $r.ExitCode | Should -Be 1
+    }
+
+    It 'does not require sccache for an unconfigured standalone CMake build' {
+        Mock Get-CargoNativeSetting -ModuleName CargoTools { $null }
+        Mock Get-CargoNativeTool -ModuleName CargoTools { [pscustomobject]@{ Name = $Name; Status = 'OK' } }
+        $r = Test-CargoRemoteReadiness @params -CheckNative -Strict
+        $r.NativeTools.Tools.Count | Should -Be 1
+        $r.NativeTools.Tools[0].Name | Should -Be 'cmake'
+    }
+
+    It 'reports a broken first cmake even with a later executable on PATH' {
+        $bad = Join-Path $TestDrive 'missing/cmake.exe'
+        $good = (Get-Process -Id $PID).Path
+        InModuleScope CargoTools -Parameters @{ BadPath = $bad; GoodPath = $good } {
+            param($BadPath, $GoodPath)
+            Mock Get-Command {
+                [pscustomobject]@{ Source = $BadPath }
+                [pscustomobject]@{ Source = $GoodPath }
+            } -ParameterFilter { $Name -eq 'cmake' }
+            $tool = Get-CargoNativeTool -Name cmake -TimeoutMs 500
+            $tool.Status | Should -Be 'Failed'
+            $tool.Path | Should -Be $BadPath
+            $tool.Alternatives | Should -Contain $GoodPath
+        }
+    }
+}

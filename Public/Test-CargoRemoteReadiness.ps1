@@ -180,6 +180,87 @@ function Get-CargoConfigKeyAudit {
     }
 }
 
+function Get-CargoNativeSetting {
+    param([string]$Name, [string]$Scope)
+    if ($Scope -eq 'Process') { return [Environment]::GetEnvironmentVariable($Name) }
+    $value = [Environment]::GetEnvironmentVariable($Name, 'User')
+    if ($null -eq $value) { $value = [Environment]::GetEnvironmentVariable($Name, 'Machine') }
+    return $value
+}
+
+function Get-CargoNativeTool {
+    param([ValidateSet('cmake','sccache')][string]$Name, [int]$TimeoutMs)
+    # Probe only the first application. A working later copy cannot fix a broken shim.
+    $paths = @(Get-Command -Name $Name -CommandType Application -All -ErrorAction SilentlyContinue |
+        Select-Object -ExpandProperty Source -Unique)
+    $tool = [pscustomobject]@{ Name = $Name; Path = $null; Alternatives = @(); Status = 'Missing' }
+    if (!$paths.Count) { return $tool }
+    $tool.Path = $paths[0]
+    $tool.Alternatives = @($paths | Select-Object -Skip 1)
+    $tool.Status = 'Failed'
+    $p = [Diagnostics.Process]::new()
+    $p.StartInfo = [Diagnostics.ProcessStartInfo]::new($tool.Path, '--version')
+    $p.StartInfo.UseShellExecute = $false
+    $p.StartInfo.CreateNoWindow = $true
+    $p.StartInfo.RedirectStandardOutput = $true
+    $p.StartInfo.RedirectStandardError = $true
+    try {
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        if (!$p.Start()) { return $tool }
+        $stdout = $p.StandardOutput.ReadToEndAsync()
+        $stderr = $p.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+        $tool.Status = 'Timeout'
+        if (!$p.WaitForExit($TimeoutMs)) { $p.Kill(); return $tool }
+        $left = [int][Math]::Max(0, $TimeoutMs - $timer.ElapsedMilliseconds)
+        if (![Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($stdout, $stderr), $left)) { return $tool }
+        $tool.Status = 'Failed'
+        if ($p.ExitCode -eq 0 -and $stdout.Result -match "^$Name (?:version )?\d+\.") { $tool.Status = 'OK' }
+    } catch { $tool.Status = 'Failed' } finally { $p.Dispose() }
+    return $tool
+}
+
+function Get-CargoNativeReadiness {
+    param([int]$ManagedPort, [int]$TimeoutMs)
+    $issues = [Collections.Generic.List[string]]::new()
+    $scopes = @('Process')
+    if (Test-IsWindows) { $scopes += 'Persistent' }
+    $needsCache = $false
+    $launchers = @(foreach ($scope in $scopes) {
+        $raw = Get-CargoNativeSetting SCCACHE_SERVER_PORT $scope
+        $port = 4226
+        if ($raw -and (![int]::TryParse($raw, [ref]$port) -or $port -lt 1 -or $port -gt 65535)) { $port = $null }
+        $row = [ordered]@{ Scope = $scope; Port = $port }
+        $usesCache = $false
+        foreach ($lang in 'C','CXX','CUDA') {
+            $value = Get-CargoNativeSetting "CMAKE_${lang}_COMPILER_LAUNCHER" $scope
+            # Launcher lists may contain secrets. Never print or execute them.
+            $row[$lang] = if (!$value) { 'Unset' } elseif ($value -match '^sccache(?:\.exe)?(?:;|$)') {
+                $usesCache = $true
+                'sccache'
+            } else { 'Custom' }
+        }
+        if ($usesCache) {
+            $needsCache = $true
+            if (!$port) { $issues.Add("$scope SCCACHE_SERVER_PORT is invalid") }
+            elseif ($port -ne $ManagedPort) { $issues.Add("$scope CMake uses sccache port $port but CargoTools selects $ManagedPort") }
+        }
+        [pscustomobject]$row
+    })
+    if ($launchers.Count -gt 1) {
+        foreach ($lang in 'C','CXX','CUDA') {
+            if ($launchers[1].$lang -eq 'sccache' -and $launchers[0].$lang -eq 'Unset') {
+                $issues.Add("Open a new shell to inherit the $lang sccache launcher")
+            }
+        }
+    }
+    $tools = @(Get-CargoNativeTool cmake $TimeoutMs
+        if ($needsCache) { Get-CargoNativeTool sccache $TimeoutMs })
+    foreach ($tool in $tools) {
+        if ($tool.Status -ne 'OK') { $issues.Add("Check PATH for $($tool.Name) ($($tool.Status))") }
+    }
+    [pscustomobject]@{ Launchers = $launchers; Tools = $tools; Findings = $issues.ToArray() }
+}
+
 function Test-CargoRemoteReadiness {
     <#
     .SYNOPSIS
@@ -191,6 +272,7 @@ function Test-CargoRemoteReadiness {
       3. DNS (A + AAAA) + IPv4/IPv6 TCP + Redis RESP AUTH/PING/DBSIZE probe for each configured endpoint.
       4. Local sccache daemon level health.
       5. Optional SSH offload host readiness probe when -OffloadHost is specified.
+      6. With -CheckNative, standalone CMake launchers, port alignment and fixed tool version probes.
     Returns OverallStatus ('Ready' | 'Degraded' | 'NotReady') and ExitCode (0 | 1 | 2).
     #>
     [CmdletBinding()]
@@ -199,7 +281,8 @@ function Test-CargoRemoteReadiness {
         [ValidateRange(100, 15000)][int]$TimeoutMs = 1500,
         [string[]]$OffloadHost = @(),
         [switch]$Json,
-        [switch]$Strict
+        [switch]$Strict,
+        [switch]$CheckNative
     )
 
     $remediation = [System.Collections.Generic.List[string]]::new()
@@ -400,8 +483,15 @@ $qDepth = if (Test-Path $qDir) { @(Get-ChildItem $qDir -File -ErrorAction Silent
         }
     }
 
+    if ($CheckNative) {
+        $native = Get-CargoNativeReadiness -ManagedPort $activePort -TimeoutMs $TimeoutMs
+        foreach ($issue in $native.Findings) { $remediation.Add($issue) }
+    }
+
     $overall = if ($configError -or ($config -and (-not $anyHealthy -or $anyAuthFail))) {
         'NotReady'
+    } elseif ($CheckNative -and $native.Findings.Count) {
+        'Degraded'
     } elseif ($portConflicts.Count -gt 0 -or $keyAudit.Findings.Count -gt 0 -or $staleBaseDirs.Count -gt 0 -or ($config -and -not $localServer.UserEnvConfMatches) -or ($config -and $anyHealthy -and $null -ne $runningLevels -and $runningLevels -ne 2) -or ($config -and @($endpointResults | Where-Object { -not $_.Healthy }).Count -gt 0)) {
         'Degraded'
     } else {
@@ -423,6 +513,7 @@ $qDepth = if (Test-Path $qDir) { @(Get-ChildItem $qDir -File -ErrorAction Silent
         Remediation    = @($remediation)
     }
 
+    if ($CheckNative) { $report | Add-Member -NotePropertyName NativeTools -NotePropertyValue $native }
     if ($Strict -and $exitCode -ne 0) {
         throw "Remote build cache readiness is $overall (exit $exitCode): $($remediation -join '; ')"
     }
