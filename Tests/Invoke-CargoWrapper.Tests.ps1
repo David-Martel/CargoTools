@@ -276,7 +276,7 @@ Describe 'Test-BuildEnvironment' {
                 Mock Resolve-CacheRoot { Split-Path $env:CARGO_HOME }
                 Mock Test-CargoMachineDependencies { @{ Passed = $true } }
                 Mock Test-CargoToolsModuleResolution { @{ Ok = $true; Findings = @() } }
-                Mock Test-Path { $true } -ParameterFilter { $Path -like '*config.toml' }
+                Mock Test-Path { $Path -like '*config.toml' }
                 Mock Read-TomlSections {
                     if ($Path -eq (Join-Path $env:CARGO_HOME 'config.toml')) {
                         return @{ env = @{ CARGO_INCREMENTAL = '{ value = "0" }'; RUST_BACKTRACE = '1' }
