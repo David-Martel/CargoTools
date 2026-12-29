@@ -276,12 +276,10 @@ Describe 'Test-BuildEnvironment' {
                 Mock Resolve-CacheRoot { Split-Path $env:CARGO_HOME }
                 Mock Test-CargoMachineDependencies { @{ Passed = $true } }
                 Mock Test-CargoToolsModuleResolution { @{ Ok = $true; Findings = @() } }
+                Mock Get-CargoTargetMode { 'local' }
                 Mock Get-OptimalBuildJobs { 2 }
                 Mock Register-CurrentMachine { throw 'Diagnostics fixture must not register a host' }
-                Mock Test-Path {
-                    if ($Path -like '*config.toml') { return $true }
-                    Microsoft.PowerShell.Management\Test-Path -Path $Path
-                }
+                Mock Test-Path { $Path -like '*config.toml' }
                 Mock Read-TomlSections {
                     if ($Path -eq (Join-Path $env:CARGO_HOME 'config.toml')) {
                         return @{ env = @{ CARGO_INCREMENTAL = '{ value = "0" }'; RUST_BACKTRACE = '1' }
