@@ -1262,7 +1262,8 @@ function Initialize-CargoEnv {
     # cargo hands to rustc regardless; see Set-SccacheServerPortEnv. CARGO_HOME is settled first for that check.
     if (-not $env:CARGO_HOME) { $env:CARGO_HOME = if ($mc['CargoHome']) { $mc['CargoHome'] } else { Join-Path $CacheRoot 'cargo-home' } }
     Set-SccacheServerPortEnv -DefaultPort '4293' -CacheRoot $CacheRoot -CargoHome $env:CARGO_HOME -SkipValidation:$sccacheDisabled
-    if (-not $env:SCCACHE_LOG) { $env:SCCACHE_LOG = 'warn' }
+    # sccache 0.22 disables client-side compilation if SCCACHE_LOG is present.
+    if (-not $env:SCCACHE_LOG -and -not (Test-Truthy $env:SCCACHE_CLIENT_SIDE)) { $env:SCCACHE_LOG = 'warn' }
     if (-not $env:SCCACHE_ERROR_LOG) { $env:SCCACHE_ERROR_LOG = (Join-Path $CacheRoot 'sccache\error.log') }
     if (-not $env:SCCACHE_NO_DAEMON) { $env:SCCACHE_NO_DAEMON = '0' }
     if (-not $env:SCCACHE_MAX_CONNECTIONS) { $env:SCCACHE_MAX_CONNECTIONS = '8' }  # Matches .cargo/config.toml
