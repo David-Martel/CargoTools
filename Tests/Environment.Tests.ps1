@@ -250,6 +250,24 @@ Describe 'Initialize-CargoEnv' {
     }
 
     Context 'Smart defaults - parallel build settings' {
+        # Private/Environment.ps1 must bound build.rs native defaults even when a
+        # runner supplies fewer jobs than the host, and sample memory only once.
+        It 'bounds native jobs for <Case>' -ForEach @(
+            @{ Case = 'a runner cap'; Jobs = '2'; Expected = 2 }
+            @{ Case = 'a higher explicit Cargo budget'; Jobs = '12'; Expected = 8 }
+            @{ Case = 'relative Cargo jobs'; Jobs = '-1'; Expected = [Math]::Min(8, [Math]::Max(1, [Environment]::ProcessorCount - 1)) }
+            @{ Case = 'more reserved cores than available'; Jobs = '-65535'; Expected = 1 }
+            @{ Case = 'a nonnumeric Cargo value'; Jobs = 'bad'; Expected = 8 }
+            @{ Case = 'an unset Cargo budget'; Jobs = $null; Expected = 8 }
+        ) {
+            Mock Get-OptimalBuildJobs -ModuleName CargoTools { 8 }
+            Set-TestEnvVariable -Name CARGO_BUILD_JOBS -Value $Jobs
+            Initialize-CargoEnv
+            $env:MAKEFLAGS | Should -Be "-j$Expected"
+            $env:CMAKE_BUILD_PARALLEL_LEVEL | Should -Be "$Expected"
+            $env:CARGO_BUILD_JOBS | Should -Be $(if ($Jobs) { $Jobs } else { '8' })
+            Should -Invoke Get-OptimalBuildJobs -ModuleName CargoTools -Exactly -Times 1
+        }
         It 'Sets MAKEFLAGS with -j flag' {
             Initialize-CargoEnv
             $env:MAKEFLAGS | Should -Match '^-j\d+$'
