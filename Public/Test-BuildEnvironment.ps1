@@ -103,14 +103,13 @@ function Test-BuildEnvironment {
     if ($cacheRoot -match '^([A-Z]):') {
         $driveLetter = $Matches[1]
         try {
-            $vol = Get-Volume -DriveLetter $driveLetter -ErrorAction SilentlyContinue
-            if ($vol) {
-                $results['CacheFileSystem'] = $vol.FileSystemType
-                if ($vol.FileSystemType -eq 'ReFS') {
-                    $results['DevDrive'] = 'Yes (ReFS detected)'
-                } else {
-                    $results['DevDrive'] = 'No (NTFS)'
-                    $optimizations += ("Cache drive {0}: is NTFS - consider a Dev Drive (ReFS) for 10-25% faster builds" -f $driveLetter)
+            # Query the same drive letter without importing the Storage module.
+            $format = [IO.DriveInfo]::new("${driveLetter}:").DriveFormat
+            if ($format) {
+                $results['CacheFileSystem'] = $format
+                $results['DevDrive'] = if ($format -eq 'ReFS') { 'ReFS (Dev Drive status unverified)' } else { "No ($format)" }
+                if ($format -eq 'NTFS') {
+                    $optimizations += ("Cache drive {0}: is NTFS - consider a Dev Drive (ReFS)" -f $driveLetter)
                 }
             }
         } catch {}
@@ -119,7 +118,12 @@ function Test-BuildEnvironment {
     # --- Windows Defender exclusions ---
     if (Test-IsWindows) {
         try {
-            $prefs = Get-MpPreference -ErrorAction SilentlyContinue
+            # Read only the property used below. Keep the cmdlet for older hosts.
+            try {
+                $prefs = Get-CimInstance -Namespace root/Microsoft/Windows/Defender -ClassName MSFT_MpPreference -Property ExclusionPath -ErrorAction Stop
+            } catch {
+                $prefs = Get-MpPreference -ErrorAction Stop
+            }
             if ($prefs) {
                 $exclusions = @($prefs.ExclusionPath)
                 $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $cacheRoot 'cargo-home' }
@@ -174,8 +178,19 @@ function Test-BuildEnvironment {
     # --- Global config files ---
     $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
     $cargoConfigPath = Join-Path $cargoHome 'config.toml'
-    if (Test-Path $cargoConfigPath) {
+    # Snapshot the two managed files once. A custom CARGO_HOME is checked
+    # separately for registry settings and does not change the merge scope.
+    $configs = @{}
+    foreach ($path in (Join-Path $HOME '.cargo\config.toml'), (Join-Path $cacheRoot 'cargo-home\config.toml')) {
+        if (!$configs.ContainsKey($path) -and (Test-Path $path)) {
+            $configs[$path] = Read-TomlSections -Path $path
+        }
+    }
+    $cargoConfig = $configs[$cargoConfigPath]
+    if ($null -eq $cargoConfig -and (Test-Path $cargoConfigPath)) {
         $cargoConfig = Read-TomlSections -Path $cargoConfigPath
+    }
+    if ($null -ne $cargoConfig) {
         $hasSparse = $cargoConfig.Contains('registries.crates-io') -and $cargoConfig['registries.crates-io'].Contains('protocol')
         $results['CargoConfig'] = if ($hasSparse) { "present (sparse registry)" } else { "present (no sparse registry)" }
         if (-not $hasSparse) {
@@ -187,16 +202,10 @@ function Test-BuildEnvironment {
     }
 
     $managedEnv = Get-ManagedCargoEnvDefaults
-    $cargoConfigPaths = @(@(
-        (Join-Path $HOME '.cargo\config.toml'),
-        (Join-Path $cacheRoot 'cargo-home\config.toml')
-    ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique)
-
     $envTypeConflicts = @()
     foreach ($envKey in $managedEnv.Keys) {
         $types = @{}
-        foreach ($configPath in $cargoConfigPaths) {
-            $config = Read-TomlSections -Path $configPath
+        foreach ($config in $configs.Values) {
             if ($config.Contains('env') -and $config['env'].Contains($envKey)) {
                 $raw = [string]$config['env'][$envKey]
                 $typeName = if ($raw.TrimStart().StartsWith('{')) { 'inline-table' } else { 'scalar' }
@@ -211,7 +220,7 @@ function Test-BuildEnvironment {
     if ($envTypeConflicts.Count -gt 0) {
         $results['CargoConfigMerge'] = "conflicting [env] value types: $($envTypeConflicts -join ', ')"
         $issues += 'Cargo config [env] values use mixed scalar/table forms; run Initialize-RustDefaults -Scope Cargo'
-    } elseif ($cargoConfigPaths.Count -gt 0) {
+    } elseif ($configs.Count -gt 0) {
         $results['CargoConfigMerge'] = 'compatible [env] value types'
     } else {
         $results['CargoConfigMerge'] = 'no cargo config files found'

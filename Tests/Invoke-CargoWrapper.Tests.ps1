@@ -250,39 +250,71 @@ Describe 'Quick-Check Flag' {
 }
 
 Describe 'Test-BuildEnvironment' {
+    # Public/Test-BuildEnvironment.ps1 must use a fresh snapshot per diagnostic.
+    # Two files disagree on one key only. Reopening them for each key costs I/O
+    # and can combine different versions of the same file during a config update.
+    It 'reads each config once and still detects a mixed env value' {
+        $savedHome = $env:CARGO_HOME
+        try {
+            $env:CARGO_HOME = Join-Path $TestDrive 'cargo-home'
+            $report = & (Get-Module CargoTools) {
+                # A native query must request only exclusions. A call to the
+                # fallback or to the Storage module would import either one.
+                function Get-CimInstance($Namespace, $ClassName, $Property) {
+                    if ($Namespace -eq 'root/Microsoft/Windows/Defender' -and
+                        $ClassName -eq 'MSFT_MpPreference' -and $Property -eq 'ExclusionPath') {
+                        return @{ ExclusionPath = @($env:CARGO_HOME) }
+                    }
+                }
+                function Get-MpPreference { throw 'Unexpected Defender module import' }
+                function Get-Volume { throw 'Unexpected Storage module import' }
+                Mock Get-RustupPath { Join-Path $env:CARGO_HOME 'missing-rustup' }
+                Mock Get-MsvcInfo { $null }
+                Mock Resolve-LldLinker { $null }
+                Mock Resolve-Sccache { $null }
+                Mock Find-CargoCommandPath { $null }
+                Mock Resolve-CacheRoot { Split-Path $env:CARGO_HOME }
+                Mock Test-CargoMachineDependencies { @{ Passed = $true } }
+                Mock Test-CargoToolsModuleResolution { @{ Ok = $true; Findings = @() } }
+                Mock Test-Path { $true } -ParameterFilter { $Path -like '*config.toml' }
+                Mock Read-TomlSections {
+                    if ($Path -eq (Join-Path $env:CARGO_HOME 'config.toml')) {
+                        return @{ env = @{ CARGO_INCREMENTAL = '{ value = "0" }'; RUST_BACKTRACE = '1' }
+                                  'registries.crates-io' = @{ protocol = 'sparse' } }
+                    }
+                    return @{ env = @{ CARGO_INCREMENTAL = '0'; RUST_BACKTRACE = '0' } }
+                }
+                $result = Test-BuildEnvironment -Detailed 6>$null
+                if ($env:OS -eq 'Windows_NT') {
+                    $result.Results.CacheFileSystem | Should -Be ([IO.DriveInfo]::new($env:CARGO_HOME).DriveFormat)
+                    $result.Results.DefenderExclusions | Should -Match 'cargo-home'
+                }
+                $result.Results.CargoConfig | Should -Be 'present (sparse registry)'
+                $result.Results.CargoConfigMerge | Should -Be 'conflicting [env] value types: CARGO_INCREMENTAL'
+                Should -Invoke Read-TomlSections -Times 2 -Exactly
+                $result
+            }
+            $report.Results.MachineDeps | Should -Be 'pass'
+        } finally {
+            $env:CARGO_HOME = $savedHome
+        }
+    }
+
+    # The default invocation in Public/Test-BuildEnvironment.ps1 also runs without -Detailed.
     It 'Runs without errors' {
         { Test-BuildEnvironment } | Should -Not -Throw
     }
-    It 'Returns detailed object when -Detailed is specified' {
+    # Exercise the public report in Public/Test-BuildEnvironment.ps1 once.
+    # Repeating live host probes for each field makes this contract test slow.
+    It 'Returns the detailed report and its required fields' {
         $result = Test-BuildEnvironment -Detailed
         $result | Should -Not -BeNullOrEmpty
         $result.Results | Should -Not -BeNullOrEmpty
         $result.PSObject.Properties.Name | Should -Contain 'Issues'
         $result.PSObject.Properties.Name | Should -Contain 'Optimizations'
-    }
-    It 'Includes Rustup in results' {
-        $result = Test-BuildEnvironment -Detailed
-        $result.Results.Keys | Should -Contain 'Rustup'
-    }
-    It 'Includes Linker in results' {
-        $result = Test-BuildEnvironment -Detailed
-        $result.Results.Keys | Should -Contain 'Linker'
-    }
-    It 'Includes Sccache in results' {
-        $result = Test-BuildEnvironment -Detailed
-        $result.Results.Keys | Should -Contain 'Sccache'
-    }
-    It 'Includes BuildJobs in results' {
-        $result = Test-BuildEnvironment -Detailed
-        $result.Results.Keys | Should -Contain 'BuildJobs'
-    }
-    It 'Includes CargoConfig in results' {
-        $result = Test-BuildEnvironment -Detailed
-        $result.Results.Keys | Should -Contain 'CargoConfig'
-    }
-    It 'Includes RustfmtConfig in results' {
-        $result = Test-BuildEnvironment -Detailed
-        $result.Results.Keys | Should -Contain 'RustfmtConfig'
+        foreach ($key in 'Rustup', 'Linker', 'Sccache', 'BuildJobs', 'CargoConfig', 'RustfmtConfig') {
+            $result.Results.Keys | Should -Contain $key
+        }
     }
 }
 
