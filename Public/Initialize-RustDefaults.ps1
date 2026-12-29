@@ -5,6 +5,9 @@ Generates or updates global Rust configuration files with optimal defaults.
 .DESCRIPTION
 Creates or merges defaults into ~/.cargo/config.toml, ~/rustfmt.toml, and
 ~/.clippy.toml. Existing user customizations are preserved (merge-not-overwrite).
+Clippy defaults omit msrv so each package can set rust-version in Cargo.toml. Earlier releases
+added a global msrv of 1.75.0. Review that line in ~/.clippy.toml and remove it if unintended.
+An existing msrv is preserved because the file can contain deliberate user settings.
 Use -Force to overwrite all values. Two exceptions: a linker that an earlier CargoTools wrote becomes `rust-lld`
 (see docs/remote-sccache.md), and the legacy dev-profile dependency overrides are removed
 from the cargo config when they hold exactly their old values (see -KeepLegacyDevProfile).

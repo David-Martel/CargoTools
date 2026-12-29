@@ -551,11 +551,22 @@ Describe 'Get-DefaultRustfmtConfig' {
 }
 
 Describe 'Get-DefaultClippyConfig' {
-    It 'Returns msrv and thresholds' {
+    # Protects package-specific rust-version declarations below HOME. Detects an injected
+    # MSRV while checking both defaults. Needs Private/ConfigFiles.ps1 Get-DefaultClippyConfig.
+    It 'leaves MSRV to the project and keeps the thresholds' {
         $config = & $script:GetDefaultClippy
-        $config['']['msrv'] | Should -Be '1.75.0'
+        $config[''].Contains('msrv') | Should -BeFalse
         $config['']['too-many-arguments-threshold'] | Should -Be 8
         $config['']['type-complexity-threshold'] | Should -Be 500
+    }
+
+    # Protects an intentional user setting. Detects deletion or replacement on a defaults refresh.
+    # Needs the real merge function in Private/ConfigFiles.ps1 and a synthetic user configuration.
+    It 'preserves an explicit Clippy MSRV while adding missing defaults' {
+        $existing = [ordered]@{ '' = [ordered]@{ msrv = '1.85.0' } }
+        $merged = & $script:MergeToml -Existing $existing -Defaults (& $script:GetDefaultClippy)
+        $merged.Config['']['msrv'] | Should -Be '1.85.0'
+        $merged.Config['']['too-many-arguments-threshold'] | Should -Be 8
     }
 }
 

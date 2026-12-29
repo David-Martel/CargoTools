@@ -847,7 +847,7 @@ function Get-DefaultClippyConfig {
 
     return [ordered]@{
         '' = [ordered]@{
-            msrv = '1.75.0'
+            # Clippy inherits this file under HOME. Leave the minimum Rust version to each package.
             'too-many-arguments-threshold' = 8
             'type-complexity-threshold' = 500
         }
