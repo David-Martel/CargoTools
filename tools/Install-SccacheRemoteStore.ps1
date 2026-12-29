@@ -67,6 +67,18 @@ param(
     [Parameter(ParameterSetName = 'Install')]
     [string[]]$AllowedRemoteAddress = @(),
 
+    [Parameter(ParameterSetName = 'Install')]
+    [switch]$IncludeIPv6,
+
+    [Parameter(ParameterSetName = 'Install')]
+    [string[]]$KeyPrefixes = @('sccache'),
+
+    [Parameter(ParameterSetName = 'Install')]
+    [string]$SharedUser,
+
+    [Parameter(ParameterSetName = 'Install')]
+    [string]$SharedHash,
+
     # Also an -Uninstall parameter: the firewall rule's name carries the port (review finding, PR #34).
     [Parameter(ParameterSetName = 'Install')]
     [Parameter(ParameterSetName = 'Uninstall')]
@@ -128,12 +140,24 @@ function Assert-Elevated {
 . (Join-Path $PSScriptRoot 'SccacheRemoteStoreLib.ps1')
 
 function Get-BindAddresses {
-    param([string[]]$Alias)
+    param([string[]]$Alias, [switch]$IncludeIPv6)
     # Only Preferred addresses can be bound; a tentative or deprecated one would make the watchdog restart
     # the service on every run.
-    @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+    $v4 = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
         Where-Object { $_.InterfaceAlias -in $Alias -and $_.IPAddress -notlike '169.254.*' -and "$($_.AddressState)" -eq 'Preferred' } |
         Sort-Object IPAddress | ForEach-Object { $_.IPAddress })
+    if (-not $IncludeIPv6) { return $v4 }
+    # Include stable global/ULA/Tailscale IPv6 addresses, excluding link-local, loopback, and random privacy temp addresses.
+    $v6 = @(Get-NetIPAddress -AddressFamily IPv6 -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.InterfaceAlias -in $Alias -and
+            "$($_.AddressState)" -eq 'Preferred' -and
+            $_.IPAddress -ne '::1' -and
+            $_.IPAddress -notlike 'fe80:*' -and
+            "$($_.SuffixOrigin)" -ne 'Random'
+        } |
+        Sort-Object IPAddress | ForEach-Object { $_.IPAddress })
+    return @($v4 + $v6)
 }
 
 function Set-RestrictedAcl {
@@ -200,13 +224,16 @@ $storeDir = Join-Path $DataDir 'data'
 # ("File not found: <conf dir>\redis-server.exe" otherwise), so the config must sit next to the binaries.
 # It holds no secret: the ACL digests live in <DataDir>\ops\users.acl.
 $confPath = Join-Path $RedisHome "$ServiceName.conf"
-$addresses = @(Get-BindAddresses -Alias $BindInterfaceAlias)
-if ($addresses.Count -eq 0) { throw "No IPv4 address found on interfaces: $($BindInterfaceAlias -join ', ')" }
+$addresses = @(Get-BindAddresses -Alias $BindInterfaceAlias -IncludeIPv6:$IncludeIPv6)
+if ($addresses.Count -eq 0) { throw "No bindable address found on interfaces: $($BindInterfaceAlias -join ', ')" }
 
 $remote = [System.Collections.Generic.List[string]]::new()
+$families = if ($IncludeIPv6) { @('InterNetwork', 'InterNetworkV6') } else { @('InterNetwork') }
 foreach ($h in $AllowedRemoteHost) {
-    $resolved = @([System.Net.Dns]::GetHostAddresses($h) | Where-Object AddressFamily -eq 'InterNetwork' | ForEach-Object { $_.ToString() })
-    if ($resolved.Count -eq 0) { throw "Allowed host $h did not resolve to an IPv4 address." }
+    $resolved = @([System.Net.Dns]::GetHostAddresses($h) |
+        Where-Object { "$($_.AddressFamily)" -in $families -and -not $_.IsIPv6LinkLocal } |
+        ForEach-Object { $_.ToString() })
+    if ($resolved.Count -eq 0) { throw "Allowed host $h did not resolve to a supported address." }
     $resolved | ForEach-Object { $remote.Add($_) }
 }
 $AllowedRemoteAddress | ForEach-Object { $remote.Add($_) }
@@ -244,12 +271,13 @@ if ($PSCmdlet.ShouldProcess($opsDir, 'Write configuration and restrict ACLs')) {
     Set-RestrictedAcl -Path $storeDir -ServiceRights 'Modify'
     $utf8 = New-Object System.Text.UTF8Encoding $false
     $confText = Get-SccacheStoreConfText -Port $Port -Addresses $addresses -OpsDir $opsDir -StoreDir $storeDir `
-        -MaxMemory $MaxMemory -SaveSeconds $SaveSeconds
+        -MaxMemory $MaxMemory -SaveSeconds $SaveSeconds -IncludeIPv6:$IncludeIPv6
     [IO.File]::WriteAllText($confPath, $confText, $utf8)
-    [IO.File]::WriteAllText((Join-Path $opsDir 'users.acl'), (Get-SccacheStoreAclText -RwHash $hashes.rw -RoHash $hashes.ro), $utf8)
+    [IO.File]::WriteAllText((Join-Path $opsDir 'users.acl'), (Get-SccacheStoreAclText -RwHash $hashes.rw -RoHash $hashes.ro -KeyPrefixes $KeyPrefixes -SharedUser $SharedUser -SharedHash $SharedHash), $utf8)
     # bind.json is the watchdog's local config: interfaces to bind, and the job bound to re-apply.
     $bindState = [ordered]@{
         InterfaceAlias = $BindInterfaceAlias; Port = $Port; ServiceName = $ServiceName; ConfPath = $confPath
+        IncludeIPv6 = [bool]$IncludeIPv6
         JobName = $jobName; JobMemoryLimitGB = $JobMemoryLimitGB; PriorityClass = $PriorityClass
     }
     [IO.File]::WriteAllText((Join-Path $opsDir 'bind.json'), ($bindState | ConvertTo-Json), $utf8)

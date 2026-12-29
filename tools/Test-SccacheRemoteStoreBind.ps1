@@ -38,14 +38,28 @@ function Write-BindLog([string]$Message) {
     if ($all.Count -gt 500) { Set-Content -LiteralPath $logPath -Value ($all | Select-Object -Last 500) }
 }
 
-$want = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+$includeV6 = [bool]($state.PSObject.Properties['IncludeIPv6'] -and $state.IncludeIPv6)
+$wantV4 = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
     Where-Object { $_.InterfaceAlias -in @($state.InterfaceAlias) -and $_.IPAddress -notlike '169.254.*' -and "$($_.AddressState)" -eq 'Preferred' } |
     Sort-Object IPAddress | ForEach-Object { $_.IPAddress })
+$wantV6 = if ($includeV6) {
+    @(Get-NetIPAddress -AddressFamily IPv6 -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.InterfaceAlias -in @($state.InterfaceAlias) -and
+            "$($_.AddressState)" -eq 'Preferred' -and
+            $_.IPAddress -ne '::1' -and
+            $_.IPAddress -notlike 'fe80:*' -and
+            "$($_.SuffixOrigin)" -ne 'Random'
+        } |
+        Sort-Object IPAddress | ForEach-Object { $_.IPAddress })
+} else { @() }
+$want = @($wantV4 + $wantV6)
 $svc = Get-Service -Name $state.ServiceName -ErrorAction SilentlyContinue
 if (-not $svc) { Write-BindLog "service $($state.ServiceName) not installed; nothing to do"; return }
 
 $conf = @(Get-Content -LiteralPath $confPath)
-$bindLine = (@('127.0.0.1') + @($want | ForEach-Object { "-$_" })) -join ' '
+$loopback = if ($includeV6) { @('127.0.0.1', '-::1') } else { @('127.0.0.1') }
+$bindLine = (@($loopback) + @($want | ForEach-Object { "-$_" })) -join ' '
 $current = ($conf | Where-Object { $_ -match '^bind\s' } | Select-Object -First 1)
 if (-not $current) {
     # Without a bind line Redis would listen on every interface; never write or restart from such a file.

@@ -123,6 +123,20 @@ Describe 'Get-SccacheStoreConfText' {
     It 'binds loopback and marks each interface address optional' {
         $script:Conf | Should -Match '(?m)^bind 127\.0\.0\.1 -192\.0\.2\.10 -198\.51\.100\.20$'
     }
+    It 'adds optional ::1 loopback and IPv6 addresses when -IncludeIPv6 is set' {
+        $v6Conf = Get-SccacheStoreConfText -Port 6390 -Addresses '192.0.2.10', '2001:db8::10' `
+            -OpsDir 'R:\store\ops' -StoreDir 'R:\store\data' -MaxMemory '16gb' -SaveSeconds 21600 -IncludeIPv6
+        $v6Conf | Should -Match '(?m)^bind 127\.0\.0\.1 -::1 -192\.0\.2\.10 -2001:db8::10$'
+    }
+    It 'supports multiple key prefixes and an optional shared fleet user without enabling dangerous commands' {
+        $sharedAcl = Get-SccacheStoreAclText -RwHash ('a' * 64) -RoHash ('b' * 64) -KeyPrefixes @('cargotools', 'sccache') `
+            -SharedUser 'sccache' -SharedHash ('c' * 64)
+        $sharedAcl | Should -Match '(?m)^user sccache on #c{64} ~cargotools\* ~sccache\* '
+        $sharedAcl | Should -Match '(?m)^user sccache-ro on #b{64} ~cargotools\* ~sccache\* '
+        $sharedAcl | Should -Not -Match '\+flushall(\s|$)'
+        { Get-SccacheStoreAclText -RwHash ('a' * 64) -RoHash ('b' * 64) -SharedUser 'sccache-ro' -SharedHash ('c' * 64) } | Should -Throw
+        { Get-SccacheStoreAclText -RwHash ('a' * 64) -RoHash ('b' * 64) -SharedUser 'sccache' -SharedHash 'not-hex' } | Should -Throw
+    }
     It 'uses LF line ends whatever the checkout uses' {
         # A CRLF checkout (the Windows CI runner) put CR before every line end, and the anchored checks above
         # failed there while passing on an LF checkout (PR #34, head 38a5ab2).
