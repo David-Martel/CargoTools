@@ -1,0 +1,251 @@
+#Requires -Modules Pester
+<#
+.SYNOPSIS
+Tests for Test-CargoRemoteReadiness (pre-build port audit, key alignment, DNS/IPv6/TCP, and Redis RESP probes).
+#>
+
+BeforeAll {
+    $script:RepoRoot = Split-Path -Parent $PSScriptRoot
+    Import-Module (Join-Path $script:RepoRoot 'CargoTools.psd1') -Force
+
+    function script:Start-MockServer([string]$AuthReply = '+OK', [string]$PingReply = '+PONG', [string]$DbReply = ':42') {
+        $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+        $listener.Start()
+        $port = $listener.LocalEndpoint.Port
+        $ps = [PowerShell]::Create()
+        $null = $ps.AddScript({
+            param($Listener, $AuthReply, $PingReply, $DbReply)
+            try {
+                $ar = $Listener.AcceptTcpClientAsync()
+                if (-not $ar.Wait(5000)) { return }
+                $client = $ar.Result
+                try {
+                    $client.ReceiveTimeout = 3000
+                    $stream = $client.GetStream()
+                    $utf8 = New-Object System.Text.UTF8Encoding $false
+                    $readLine = {
+                        $buf = [System.Collections.Generic.List[byte]]::new()
+                        while ($true) {
+                            $b = $stream.ReadByte()
+                            if ($b -lt 0) { return $null }
+                            if ($b -eq 10) {
+                                if ($buf.Count -gt 0 -and $buf[$buf.Count - 1] -eq 13) { $buf.RemoveAt($buf.Count - 1) }
+                                return $utf8.GetString($buf.ToArray())
+                            }
+                            $buf.Add([byte]$b)
+                        }
+                    }
+                    $readCmd = {
+                        $hdr = & $readLine
+                        if (-not $hdr -or -not $hdr.StartsWith('*')) { return $null }
+                        $count = [int]$hdr.Substring(1)
+                        $parts = @()
+                        for ($i = 0; $i -lt $count; $i++) {
+                            $null = & $readLine
+                            $parts += & $readLine
+                        }
+                        return ,$parts
+                    }
+                    $send = { param([string]$Line) $b = $utf8.GetBytes("$Line`r`n"); $stream.Write($b, 0, $b.Length); $stream.Flush() }
+                    while ($true) {
+                        $cmd = & $readCmd
+                        if (-not $cmd) { break }
+                        switch ($cmd[0].ToUpperInvariant()) {
+                            'AUTH'   { & $send $AuthReply; if ($AuthReply -ne '+OK') { return } }
+                            'PING'   { & $send $PingReply }
+                            'DBSIZE' { & $send $DbReply; return }
+                            default  { & $send '-ERR unknown' }
+                        }
+                    }
+                } finally { $client.Dispose() }
+            } catch { $null = $_ }
+        }).AddArgument($listener).AddArgument($AuthReply).AddArgument($PingReply).AddArgument($DbReply)
+        $async = $ps.BeginInvoke()
+        [pscustomobject]@{ Listener = $listener; Port = $port; PowerShell = $ps; Async = $async }
+    }
+
+    function script:Stop-MockServer($Mock) {
+        try { $Mock.Listener.Stop() } catch { $null = $_ }
+        try { $null = $Mock.Async.AsyncWaitHandle.WaitOne(1000) } catch { $null = $_ }
+        try { $Mock.PowerShell.Dispose() } catch { $null = $_ }
+    }
+}
+
+Describe 'Invoke-RedisRespReadinessProbe' {
+    It 'passes positive control with AUTH +OK, PING +PONG, and DBSIZE' {
+        $mock = Start-MockServer -AuthReply '+OK' -PingReply '+PONG' -DbReply ':42'
+        try {
+            $res = InModuleScope CargoTools -Parameters @{ Port = $mock.Port } {
+                param($Port)
+                $sec = ConvertTo-ReadOnlySecureString -Value 'secret-token'
+                $cred = [System.Management.Automation.PSCredential]::new('sccache', $sec)
+                Invoke-RedisRespReadinessProbe -Address ([System.Net.IPAddress]::Loopback) -Port $Port -Credential $cred -TimeoutMs 2000
+            }
+            $res.Error | Should -BeNullOrEmpty
+            $res.TcpOpen | Should -BeTrue
+            $res.AuthOk | Should -BeTrue
+            $res.PingOk | Should -BeTrue
+            $res.KeyCount | Should -Be 42
+        } finally { Stop-MockServer $mock }
+    }
+
+    It 'fails closed on -WRONGPASS negative control without leaking password' {
+        $mock = Start-MockServer -AuthReply '-WRONGPASS invalid username-password pair'
+        try {
+            $res = InModuleScope CargoTools -Parameters @{ Port = $mock.Port } {
+                param($Port)
+                $sec = ConvertTo-ReadOnlySecureString -Value 'super-secret-value'
+                $cred = [System.Management.Automation.PSCredential]::new('sccache', $sec)
+                Invoke-RedisRespReadinessProbe -Address ([System.Net.IPAddress]::Loopback) -Port $Port -Credential $cred -TimeoutMs 2000
+            }
+            $res.TcpOpen | Should -BeTrue
+            $res.AuthOk | Should -BeFalse
+            $res.PingOk | Should -BeFalse
+            $res.Error | Should -Match 'WRONGPASS'
+            $res.Error | Should -Not -Match 'super-secret-value'
+        } finally { Stop-MockServer $mock }
+    }
+
+    It 'reports TcpOpen=false for an unreachable loopback port' {
+        $probe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+        $probe.Start(); $unusedPort = $probe.LocalEndpoint.Port; $probe.Stop()
+        $res = InModuleScope CargoTools -Parameters @{ Port = $unusedPort } {
+            param($Port)
+            Invoke-RedisRespReadinessProbe -Address ([System.Net.IPAddress]::Loopback) -Port $Port -TimeoutMs 400
+        }
+        $res.TcpOpen | Should -BeFalse
+        $res.PingOk | Should -BeFalse
+    }
+}
+
+Describe 'Get-CargoConfigKeyAudit' {
+    It 'flags duplicate configs, legacy lld-link, absolute linker path, and conflicting forced ports' {
+        $cargoHome = Join-Path $TestDrive 'cargo-home'
+        $profileDir = Join-Path $TestDrive 'profile'
+        $userCargo = Join-Path $profileDir '.cargo'
+        New-Item -ItemType Directory -Path $cargoHome, $userCargo -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $cargoHome 'config.toml') -Value @"
+[env]
+SCCACHE_SERVER_PORT = { value = "4810", force = true }
+[target.x86_64-pc-windows-msvc]
+linker = "lld-link"
+"@
+        Set-Content -LiteralPath (Join-Path $userCargo 'config.toml') -Value @"
+[env]
+SCCACHE_SERVER_PORT = { value = "4293", force = true }
+[target.x86_64-pc-windows-msvc]
+linker = "C:\\Users\\demo\\.rustup\\rust-lld.exe"
+"@
+        $audit = InModuleScope CargoTools -Parameters @{ CargoHome = $cargoHome; ProfileDir = $profileDir } {
+            param($CargoHome, $ProfileDir)
+            Get-CargoConfigKeyAudit -CargoHome $CargoHome -ProfileDir $ProfileDir
+        }
+        $audit.ConfigFiles.Count | Should -Be 2
+        ($audit.Findings -join "`n") | Should -Match 'Multiple Cargo config files'
+        ($audit.Findings -join "`n") | Should -Match 'lld-link'
+        ($audit.Findings -join "`n") | Should -Match 'Absolute linker path'
+        ($audit.Findings -join "`n") | Should -Match 'Conflicting forced SCCACHE_SERVER_PORT'
+    }
+
+    It 'accepts a single config with linker = rust-lld cleanly' {
+        $cargoHome = Join-Path $TestDrive 'clean-home'
+        $profileDir = Join-Path $TestDrive 'clean-profile'
+        New-Item -ItemType Directory -Path $cargoHome, $profileDir -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $cargoHome 'config.toml') -Value @"
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
+"@
+        $audit = InModuleScope CargoTools -Parameters @{ CargoHome = $cargoHome; ProfileDir = $profileDir } {
+            param($CargoHome, $ProfileDir)
+            Get-CargoConfigKeyAudit -CargoHome $CargoHome -ProfileDir $ProfileDir
+        }
+        $audit.Findings.Count | Should -Be 0
+    }
+}
+
+Describe 'Test-CargoRemoteReadiness end-to-end' {
+    It 'returns healthy endpoint on valid loopback mock Redis and NotReady on bad AUTH' {
+        $pwFile = Join-Path $TestDrive 'pw.txt'
+        Set-Content -LiteralPath $pwFile -Value 'dummy-pass'
+        $good = Start-MockServer -AuthReply '+OK' -PingReply '+PONG' -DbReply ':7'
+        $cfgPath = Join-Path $TestDrive 'remote.json'
+        $oldPort = $env:SCCACHE_SERVER_PORT
+        $oldState = $env:CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR
+        try {
+            $env:CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR = Join-Path $TestDrive 'state'
+            $env:SCCACHE_SERVER_PORT = ''
+            [ordered]@{
+                enabled = $true
+                backend = 'redis'
+                endpoints = @("127.0.0.1:$($good.Port)")
+                username = 'sccache'
+                passwordFile = $pwFile
+                keyPrefix = 'cargotools'
+            } | ConvertTo-Json | Set-Content -LiteralPath $cfgPath
+            $res = Test-CargoRemoteReadiness -ConfigPath $cfgPath -TimeoutMs 2000
+            $res.Endpoints[0].Healthy | Should -BeTrue
+            $res.Endpoints[0].Probes[0].KeyCount | Should -Be 7
+        } finally {
+            Stop-MockServer $good
+            $env:SCCACHE_SERVER_PORT = $oldPort
+            $env:CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR = $oldState
+        }
+
+        $bad = Start-MockServer -AuthReply '-WRONGPASS bad'
+        try {
+            $env:CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR = Join-Path $TestDrive 'state-bad'
+            [ordered]@{
+                enabled = $true
+                backend = 'redis'
+                endpoints = @("127.0.0.1:$($bad.Port)")
+                username = 'sccache'
+                passwordFile = $pwFile
+                keyPrefix = 'cargotools'
+            } | ConvertTo-Json | Set-Content -LiteralPath $cfgPath
+            $resBad = Test-CargoRemoteReadiness -ConfigPath $cfgPath -TimeoutMs 2000
+            $resBad.OverallStatus | Should -Be 'NotReady'
+            $resBad.ExitCode | Should -Be 2
+        } finally {
+            Stop-MockServer $bad
+            $env:SCCACHE_SERVER_PORT = $oldPort
+            $env:CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR = $oldState
+        }
+    }
+
+    It 'reports NotReady (exit 2) for malformed JSON, missing passwordFile, and invalid endpoints' {
+        $oldState = $env:CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR
+        $oldPort = $env:SCCACHE_SERVER_PORT
+        try {
+            $env:CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR = Join-Path $TestDrive 'state-invalid'
+            $env:SCCACHE_SERVER_PORT = ''
+
+            $badJson = Join-Path $TestDrive 'bad.json'
+            Set-Content -LiteralPath $badJson -Value '{ not valid json'
+            $r1 = Test-CargoRemoteReadiness -ConfigPath $badJson -TimeoutMs 500
+            $r1.OverallStatus | Should -Be 'NotReady'
+            $r1.ExitCode | Should -Be 2
+            $r1.ConfigError | Should -Not -BeNullOrEmpty
+
+            $missingPw = Join-Path $TestDrive 'missing-pw.json'
+            [ordered]@{
+                enabled      = $true
+                backend      = 'redis'
+                endpoints    = @('127.0.0.1:6390')
+                passwordFile = (Join-Path $TestDrive 'does-not-exist.password')
+            } | ConvertTo-Json | Set-Content -LiteralPath $missingPw
+            $r2 = Test-CargoRemoteReadiness -ConfigPath $missingPw -TimeoutMs 500
+            $r2.OverallStatus | Should -Be 'NotReady'
+            $r2.ExitCode | Should -Be 2
+            $r2.ConfigError | Should -Match 'Password file'
+
+            $emptyCfg = Join-Path $TestDrive 'empty.json'
+            Set-Content -LiteralPath $emptyCfg -Value 'null'
+            $r3 = Test-CargoRemoteReadiness -ConfigPath $emptyCfg -TimeoutMs 500
+            $r3.OverallStatus | Should -Be 'NotReady'
+            $r3.ExitCode | Should -Be 2
+        } finally {
+            $env:SCCACHE_SERVER_PORT = $oldPort
+            $env:CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR = $oldState
+        }
+    }
+}

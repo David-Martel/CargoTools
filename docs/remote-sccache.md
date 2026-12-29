@@ -324,6 +324,37 @@ file cannot tell "removed" from "not visible to this process", so only `"enabled
 
 Public and fork-PR CI runners get no config and no credential.
 
+## Pre-build readiness check (`Test-CargoRemoteReadiness`)
+
+Before kicking off a heavy or cross-host build, run the read-only pre-build readiness check:
+
+```powershell
+PS C:\> Import-Module CargoTools -Force
+PS C:\> Test-CargoRemoteReadiness -OffloadHost dtm-work,dtm-p1gen7
+PS C:\> pwsh -NoProfile -File tools\Test-CargoRemoteReadiness.ps1 -Json -Strict
+```
+
+It validates five areas without printing any secret:
+
+1. **Port audit**: compares `$env:SCCACHE_SERVER_PORT`, persisted `resolved-port.txt`, forced Cargo config pins, and the active `Get-SccacheRemoteStatusPort`.
+2. **Cross-host key alignment**: flags duplicate Cargo configs (`$CARGO_HOME/config.toml` + `~/.cargo/config.toml`), hardcoded absolute linker paths, legacy `lld-link` (use `rust-lld`), `CARGO_USE_NATIVE=1`, and running `sccache` servers whose `Base directories` point to missing paths.
+3. **DNS (`A` + `AAAA`), IPv4/IPv6 TCP, and Redis RESP handshake**: resolves every configured endpoint (IPv4/IPv6 literals and DNS names), measures TCP latency, and verifies real `AUTH` (if `passwordFile` is set), `PING`, and `DBSIZE`.
+4. **Local `sccache` daemon health**: compares running vs expected cache levels (`2/2` when remote is healthy) and checks user `SCCACHE_CONF`.
+5. **Optional `-OffloadHost` probe**: checks SSH reachability, free RAM/disk, CargoTools queue depth, and `rs-du` availability so heavy builds can be steered off interactive workstations.
+
+Exit codes: `0` (`Ready`), `1` (`Degraded`), `2` (`NotReady`).
+
+## IPv6, DNS, and dual-store failover
+
+`Install-SccacheRemoteStore.ps1` and `Test-SccacheRemoteStoreBind.ps1` support dual-stack IPv4 + IPv6 binding and DNS-resolved firewall rules:
+
+- Pass `-IncludeIPv6` to `Install-SccacheRemoteStore.ps1` to bind `127.0.0.1`, optional `-::1`, and all Preferred stable IPv6 addresses (excluding link-local `fe80:*` and random privacy temporary addresses) alongside IPv4. `IncludeIPv6 = true` is persisted in `bind.json` for the 15-minute bind watchdog.
+- `-AllowedRemoteHost` resolves both `A` and (with `-IncludeIPv6`) `AAAA` records into the Windows Firewall rule.
+- Pass `-KeyPrefixes @('cargotools', 'sccache')` and optional `-SharedUser` / `-SharedHash` when configuring a Windows failover store (such as `dtm-work`) behind a primary Linux store (such as `minisforum-ms01`) so fleet clients authenticate cleanly against both without changing credentials.
+- List preferred LAN/IPv6/DNS/tailnet endpoints in order inside `endpoints` in `~/.config/cargotools/sccache-remote.json` (bracket IPv6 literals: `"[2001:db8::1]:6390"`).
+
+> **Note:** CargoTools implements **2-level remote `sccache` caching** (local disk + shared Redis store), not Windows `sccache-dist` remote compilation. To keep interactive workstations responsive, offload heavy builds via SSH to dedicated build hosts (`dtm-work`, `dtm-super-nuc`, `dtm-p1gen7`) that share the same Redis cache and `rust-lld` key settings.
+
 ## Rollout on a Windows host
 
 1. Upgrade sccache to 0.21.0 or later when no build is running (the `SCCACHE_IGNORE_SERVER_IO_ERROR` fallback
