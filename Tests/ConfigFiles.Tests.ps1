@@ -492,6 +492,8 @@ Describe 'Get-DefaultCargoConfig' {
     }
     It 'Writes managed Cargo env values as inline tables' {
         $config = & $script:GetDefaultCargo
+        # Private/ConfigFiles.ps1 must leave client-side sccache available.
+        $config['env'].Contains('SCCACHE_LOG') | Should -BeFalse
         $config['env']['SCCACHE_REQUEST_TIMEOUT'] | Should -Match '^\{ value = "180", force = true \}$'
         $config['env']['CARGO_INCREMENTAL'] | Should -Match '^\{ value = "0", force = true \}$'
     }

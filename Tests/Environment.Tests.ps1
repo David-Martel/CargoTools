@@ -94,6 +94,23 @@ Describe 'Initialize-CargoEnv' {
     }
 
     Context 'sccache defaults aligned with config.toml' {
+        # Private/Environment.ps1 must not silently disable client-side compilation.
+        It 'respects sccache client mode and logging for <Case>' -ForEach @(
+            @{ Case = 'daemon default'; Client = $null; Log = $null; Expected = 'warn' }
+            @{ Case = 'explicit daemon'; Client = '0'; Log = $null; Expected = 'warn' }
+            @{ Case = 'client opt-in'; Client = '1'; Log = $null; Expected = $null }
+            @{ Case = 'caller logging'; Client = '1'; Log = 'info'; Expected = 'info' }
+        ) {
+            $saved = $env:SCCACHE_CLIENT_SIDE
+            try {
+                $env:SCCACHE_CLIENT_SIDE = $Client
+                $env:SCCACHE_LOG = $Log
+                Initialize-CargoEnv
+                $env:SCCACHE_LOG | Should -Be $Expected
+            } finally {
+                $env:SCCACHE_CLIENT_SIDE = $saved
+            }
+        }
         It 'Sets SCCACHE_STARTUP_TIMEOUT to 30' {
             Initialize-CargoEnv
             $env:SCCACHE_STARTUP_TIMEOUT | Should -Be '30'
