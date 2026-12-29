@@ -329,7 +329,7 @@ function Test-CargoRemoteReadiness {
             foreach ($line in ($stats.Output -split "`r?`n")) {
                 if ($line -match '^\s*Base directories\s+(?<dirs>.+?)\s*$') {
                     foreach ($bd in ($Matches['dirs'] -split ',\s*')) {
-                        if ($bd -and -not (Test-Path -LiteralPath $bd)) {
+                        if ($bd -and $bd -ine '(none)' -and -not (Test-Path -LiteralPath $bd)) {
                             $staleBaseDirs.Add($bd)
                         }
                     }
