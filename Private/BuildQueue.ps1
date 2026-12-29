@@ -46,10 +46,24 @@ function Get-CargoQueueRoot {
 }
 
 function Test-CargoQueuePidActive {
-    param([int]$Pid)
+    param([int]$ProcessId, [datetime]$CreatedUtc)
 
-    if ($Pid -le 0) { return $false }
-    return $null -ne (Get-Process -Id $Pid -ErrorAction SilentlyContinue)
+    if ($ProcessId -le 0) { return $false }
+    try {
+        $owner = [Diagnostics.Process]::GetProcessById($ProcessId)
+    } catch [ArgumentException] {
+        return $false # No process currently owns the PID.
+    } catch {
+        return $true # A failed lookup cannot prove that the slot is free.
+    }
+    try {
+        # The same PID can be assigned again. Allow for coarse process clock precision.
+        return $owner.StartTime.ToUniversalTime() -le $CreatedUtc.ToUniversalTime().AddSeconds(2)
+    } catch {
+        return $true # Access to another process's start time may be restricted.
+    } finally {
+        $owner.Dispose()
+    }
 }
 
 function Read-CargoQueueTicket {
@@ -59,7 +73,8 @@ function Read-CargoQueueTicket {
     )
 
     try {
-        $ticket = Get-Content -LiteralPath $File.FullName -Raw | ConvertFrom-Json
+        $ticket = Get-Content -LiteralPath $File.FullName -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        if ([int]$ticket.Pid -le 0 -or !$ticket.CreatedUtc) { throw 'Incomplete ticket' }
         [PSCustomObject]@{
             Path          = $File.FullName
             Name          = $File.Name
@@ -73,12 +88,12 @@ function Read-CargoQueueTicket {
         }
     } catch {
         $parts = $File.BaseName -split '_', 3
-        $pid = if ($parts.Count -ge 2 -and ($parts[1] -as [int])) { [int]$parts[1] } else { 0 }
+        $ownerId = if ($parts.Count -ge 2 -and ($parts[1] -as [int])) { [int]$parts[1] } else { 0 }
         [PSCustomObject]@{
             Path          = $File.FullName
             Name          = $File.Name
             CreatedUtc    = $File.CreationTimeUtc
-            Pid           = $pid
+            Pid           = $ownerId
             Command       = ''
             WorkingDir    = ''
             Hostname      = $env:COMPUTERNAME
@@ -103,13 +118,24 @@ function Remove-StaleCargoQueueTickets {
     $staleCutoff = (Get-Date).ToUniversalTime().AddMinutes(-$StaleMinutes)
 
     foreach ($file in (Get-ChildItem -LiteralPath $ticketDir -File -Filter '*.json' -ErrorAction SilentlyContinue)) {
+        # Valid tickets have no heartbeat. Age limits only the grace period for
+        # incomplete writes. See docs/troubleshooting.md#build-queue-tickets.
         $ticket = Read-CargoQueueTicket -File $file
-        $pidActive = Test-CargoQueuePidActive -Pid $ticket.Pid
-        $isStale = $ticket.LastWriteTime.ToUniversalTime() -lt $staleCutoff
+        if ($ticket.Pid -le 0) {
+            if ($ticket.LastWriteTime.ToUniversalTime() -ge $staleCutoff) { continue }
+        } elseif (Test-CargoQueuePidActive -ProcessId $ticket.Pid -CreatedUtc $ticket.CreatedUtc) {
+            continue
+        }
 
-        if (-not $pidActive -or $isStale) {
-            Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue
+        try {
+            # A concurrent writer can complete a partial ticket during the owner check.
+            $current = [IO.FileInfo]::new($file.FullName)
+            if (!$current.Exists -or $current.Length -ne $file.Length -or
+                $current.LastWriteTimeUtc -ne $ticket.LastWriteTime) { continue }
+            Remove-Item -LiteralPath $file.FullName -ErrorAction Stop
             $removedCount++
+        } catch {
+            Write-Verbose "Could not remove queue ticket $($file.Name): $_"
         }
     }
 
