@@ -11,6 +11,7 @@ This document is organised by error code, then by symptom. Every code correspond
   - [RUSTUP_NOT_FOUND](#rustup_not_found)
   - [PATH_SHADOWED](#path_shadowed)
   - [STALE_MUTEX](#stale_mutex)
+- [Build queue tickets](#build-queue-tickets)
 - [Reading --doctor Output](#reading---doctor-output)
 - [Reading --llm JSON](#reading---llm-json)
 - [Decision Table for LLM Agents](#decision-table-for-llm-agents)
@@ -185,6 +186,23 @@ session come from `tools/Test-CargoToolsInstall.ps1`.
    PS C:\> Stop-Process -Id <pid> -Force
    ```
 3. Named mutexes are released automatically when the holding process exits, so killing it resolves the contention.
+
+## Build queue tickets
+
+Use `Get-CargoQueueStatus` to inspect a machine-local queue. Both this command and
+[build admission](../Private/BuildQueue.ps1) prune orphaned tickets. Keep the queue
+on the build host. Process IDs have meaning only on that machine.
+
+Builds do not refresh their tickets. A six-hour compile still holds its slot.
+A missing process releases it, as does a replacement process that started more than
+two seconds after ticket creation. If Windows restricts access to the start time,
+the slot stays occupied. Investigate the process before removing any ticket manually.
+
+For a partial write, the filename supplies the process ID and the file creation
+time provides a fallback timestamp. Only tickets with no identifiable owner use
+`CARGOTOOLS_QUEUE_STALE_MINUTES` as a grace period (240 by default, minimum 10).
+See the [isolated regression tests](../Tests/BuildQueue.Tests.ps1) and their
+[review register](../Tests/QUEUE_TEST_REVIEW.csv).
 
 ## Reading `--doctor` Output
 
