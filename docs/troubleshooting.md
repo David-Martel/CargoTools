@@ -75,6 +75,18 @@ Each section below documents one diagnostic code: what it means, when the wrappe
    ```
 3. As a one-shot fix, copy the module to `$LOCALAPPDATA\PowerShell\Modules\CargoTools` and set `CARGOTOOLS_MODULE_PATH` to point there. That copy is not OneDrive-managed.
 
+### Slow environment diagnostics on Windows
+
+[The diagnostic](../Public/Test-BuildEnvironment.ps1) reads the cache drive format
+and queries the Defender exclusion paths directly. It falls back to the Defender
+cmdlet if the query fails. ReFS alone does not confirm a Dev Drive. The disk-space
+and machine dependency checks still run on their usual paths.
+
+Each invocation parses each managed Cargo config once. A custom CARGO_HOME supplies
+the registry settings. The merge check compares the home and managed cache configs.
+Run [the report tests](../Tests/Invoke-CargoWrapper.Tests.ps1) with
+`Invoke-Pester ./Tests/Invoke-CargoWrapper.Tests.ps1`.
+
 ### Module resolution: another CargoTools wins
 
 **Meaning:** `Test-BuildEnvironment` (the `ModuleResolution` line and the `[Shadowed]`, `[SyncedCopy]` or `[LoadedSynced]`
