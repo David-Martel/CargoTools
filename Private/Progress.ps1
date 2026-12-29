@@ -19,13 +19,21 @@ function Initialize-CargoLlmOutput {
 }
 
 function Write-LlmJson {
-    param([hashtable]$Data)
+    param([System.Collections.IDictionary]$Data)
     $Data['ts'] = (Get-Date -Format 'HH:mm:ss')
     # Manual JSON construction to avoid ConvertTo-Json overhead and PS 5.1 compat issues
     $pairs = foreach ($key in $Data.Keys) {
         $val = $Data[$key]
-        if ($null -eq $val) { "`"$key`":null" }
-        else { "`"$key`":`"$($val -replace '\\','\\' -replace '"','\"')`"" }
+        if ($null -eq $val) {
+            "`"$key`":null"
+        } elseif ($val -is [bool]) {
+            "`"$key`":$($val.ToString().ToLowerInvariant())"
+        } elseif ($val -is [int] -or $val -is [int64] -or $val -is [uint64] -or $val -is [double] -or $val -is [decimal]) {
+            "`"$key`":$($val.ToString([System.Globalization.CultureInfo]::InvariantCulture))"
+        } else {
+            $escaped = ([string]$val).Replace('\', '\\').Replace('"', '\"').Replace("`r", '\r').Replace("`n", '\n').Replace("`t", '\t')
+            "`"$key`":`"$escaped`""
+        }
     }
     Write-Host "{$($pairs -join ',')}"
 }

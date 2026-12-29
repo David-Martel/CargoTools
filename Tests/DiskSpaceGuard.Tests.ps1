@@ -340,6 +340,39 @@ Describe 'Get-CargoToolsVolumeInfo' {
         $b.Volume | Should -Be $a.Volume
     }
 
+    It 'matches a local volume id with a loopback UNC path onto the same volume and distinguishes remote hosts' {
+        [CargoTools.DiskSpace]::HostAuthority('C:\RustCache\cargo-target') | Should -Be 'local'
+        [CargoTools.DiskSpace]::HostAuthority('\\localhost\C$\RustCache\cargo-target') | Should -Be 'local'
+        [CargoTools.DiskSpace]::HostAuthority('\\127.0.0.1\C$\RustCache\cargo-target') | Should -Be 'local'
+        [CargoTools.DiskSpace]::HostAuthority("\\$($env:COMPUTERNAME)\C$\RustCache\cargo-target") | Should -Be 'local'
+        [CargoTools.DiskSpace]::HostAuthority('\\?\UNC\127.0.0.1\C$\RustCache') | Should -Be 'local'
+        [CargoTools.DiskSpace]::HostAuthority('\\remote-nas-host\RustCache\cargo-target') | Should -Be 'REMOTE-NAS-HOST'
+
+        $driveLetter = $env:SystemDrive.TrimEnd(':')
+        $uncWin = "\\127.0.0.1\${driveLetter}`$\Windows"
+        if (Test-Path -LiteralPath $uncWin -PathType Container) {
+            $localInfo = & $script:module { param($p) Get-CargoToolsVolumeInfo -Path $p } $env:SystemRoot
+            $uncInfo = & $script:module { param($p) Get-CargoToolsVolumeInfo -Path $p } $uncWin
+            $uncInfo | Should -Not -BeNullOrEmpty
+            $uncInfo.Volume | Should -Be $localInfo.Volume
+        }
+    }
+
+    It 'captures the exact Win32 error code inside C# instead of reading a clobbered PowerShell GetLastWin32Error' {
+        $missing = Join-Path $TestDrive 'definitely-does-not-exist-for-win32-err\sub'
+        $freeErr = 0
+        $free = [CargoTools.DiskSpace]::FreeBytes($missing, [ref]$freeErr)
+        $free | Should -Be -1
+        # ERROR_PATH_NOT_FOUND (3) or ERROR_FILE_NOT_FOUND (2), captured atomically inside C#
+        $freeErr | Should -BeIn @(2, 3)
+
+        $absentLetter = (68..90 | ForEach-Object { [char]$_ } | Where-Object { -not (Test-Path -LiteralPath "${_}:\") } | Select-Object -Last 1)
+        $volErr = 0
+        $vol = [CargoTools.DiskSpace]::VolumeId("${absentLetter}:\missing-volume-path", [ref]$volErr)
+        $vol | Should -BeNullOrEmpty
+        $volErr | Should -BeGreaterThan 0
+    }
+
     It 'returns $null for a drive letter nothing is mounted on instead of throwing' {
         $letter = (68..90 | ForEach-Object { [char]$_ } | Where-Object { -not (Test-Path -LiteralPath "${_}:\") } | Select-Object -Last 1)
         $info = & $script:module { param($p) Get-CargoToolsVolumeInfo -Path $p } "${letter}:\RustCache"
@@ -497,10 +530,11 @@ Describe 'Invoke-CargoToolsDiskGuard' {
     }
 
     It 'stays rerouted and warns on every call while the original target is still full' {
-        $null = Invoke-Guard -WarningVariable w1 -WarningAction SilentlyContinue
-        $second = & $script:module { param($p) Invoke-CargoToolsDiskGuard -CacheRoot 'T:\RustCache' -GetVolumeInfo $p -TestWritable { $true } -WarningVariable w2 -WarningAction SilentlyContinue; $w2 } $script:Probe
+        $first = Invoke-Guard 3>&1
+        $second = Invoke-Guard 3>&1
         $env:CARGO_TARGET_DIR | Should -Be 'K:\DevCache\cargotools-overflow\cargo-target'
-        ($second | Where-Object { $_ -is [System.Management.Automation.WarningRecord] -or $_ -is [string] } | Out-String) | Should -Match 'overflow|K:'
+        ($first | Where-Object { $_ -is [System.Management.Automation.WarningRecord] } | Out-String) | Should -Match 'overflow|K:'
+        ($second | Where-Object { $_ -is [System.Management.Automation.WarningRecord] } | Out-String) | Should -Match 'overflow|K:'
         # The decision judged the ORIGINAL target on the second call, not the overflow dir the first call chose.
         (Invoke-Guard 3>$null).TargetDir | Should -Be 'T:\RustCache\cargo-target'
     }
@@ -608,13 +642,59 @@ Describe 'Invoke-CargoToolsDiskGuard' {
 
     It 'writes the decision to the --llm status stream when LLM output is on, and only then' {
         Mock Write-CargoStatus -ModuleName CargoTools {}
+        Mock Write-LlmJson -ModuleName CargoTools {}
         & $script:module { $script:LlmOutputMode = $true }
         $null = Invoke-Guard 3>$null
         Should -Invoke Write-CargoStatus -ModuleName CargoTools -ParameterFilter { $Phase -eq 'DiskGuard' -and $Type -eq 'Warning' }
+        Should -Invoke Write-LlmJson -ModuleName CargoTools -ParameterFilter { $Data['phase'] -eq 'DiskGuard' -and $Data['event'] -eq 'decision' -and $Data['action'] -eq 'Reroute' }
         & $script:module { $script:LlmOutputMode = $false; Clear-CargoToolsDiskGuardState }
         $env:CARGO_TARGET_DIR = 'T:\RustCache\cargo-target'
         $null = Invoke-Guard 3>$null
         Should -Invoke Write-CargoStatus -ModuleName CargoTools -Times 1 -Exactly -ParameterFilter { $Phase -eq 'DiskGuard' }
+        Should -Invoke Write-LlmJson -ModuleName CargoTools -Times 1 -Exactly -ParameterFilter { $Data['phase'] -eq 'DiskGuard' }
+    }
+
+    It 'emits a valid structured DiskGuard NDJSON decision event for Ok, Reroute, Stay, Blocked and Unmeasured in --llm mode' {
+        & $script:module { $script:LlmOutputMode = $true }
+
+        # Reroute
+        $rerouteOut = & $script:module { param($p) Invoke-CargoToolsDiskGuard -CacheRoot 'T:\RustCache' -GetVolumeInfo $p -TestWritable { $true } } $script:Probe 3>$null 6>&1
+        $rerouteLines = @($rerouteOut | Where-Object { $_ -is [System.Management.Automation.InformationRecord] } | ForEach-Object { $_.MessageData.ToString() } | Where-Object { $_ -like '{*' })
+        $rerouteDecision = @($rerouteLines | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.phase -eq 'DiskGuard' -and $_.event -eq 'decision' })[0]
+        $rerouteDecision.action | Should -Be 'Reroute'
+        $rerouteDecision.target_dir | Should -Be 'T:\RustCache\cargo-target'
+        $rerouteDecision.new_target_dir | Should -Be 'K:\DevCache\cargotools-overflow\cargo-target'
+        $rerouteDecision.free_bytes | Should -Be ([int64](0.1 * 1GB))
+        $rerouteDecision.reason | Should -Match 'using .*K:'
+
+        # Stay
+        $stayOut = & $script:module { param($p) Invoke-CargoToolsDiskGuard -CacheRoot 'T:\RustCache' -GetVolumeInfo $p -TestWritable { $true } } $script:Probe 3>$null 6>&1
+        $stayDecision = @($stayOut | Where-Object { $_ -is [System.Management.Automation.InformationRecord] } | ForEach-Object { $_.MessageData.ToString() } | Where-Object { $_ -like '{*' } | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.event -eq 'decision' })[0]
+        $stayDecision.action | Should -Be 'Stay'
+        $stayDecision.new_target_dir | Should -Be 'K:\DevCache\cargotools-overflow\cargo-target'
+
+        # Ok
+        $script:Free.T = 500
+        $okOut = & $script:module { param($p) Invoke-CargoToolsDiskGuard -CacheRoot 'T:\RustCache' -GetVolumeInfo $p -TestWritable { $true } } $script:Probe 6>&1
+        $okDecision = @($okOut | Where-Object { $_ -is [System.Management.Automation.InformationRecord] } | ForEach-Object { $_.MessageData.ToString() } | Where-Object { $_ -like '{*' } | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.event -eq 'decision' })[0]
+        $okDecision.action | Should -Be 'Ok'
+        $okDecision.target_dir | Should -Be 'T:\RustCache\cargo-target'
+        $okDecision.new_target_dir | Should -BeNullOrEmpty
+        $okDecision.free_bytes | Should -Be ([int64](500 * 1GB))
+
+        # Blocked
+        $script:Free.T = 0.1
+        $script:Free.K = 5
+        $blockedOut = & $script:module { param($p) Invoke-CargoToolsDiskGuard -CacheRoot 'T:\RustCache' -GetVolumeInfo $p -TestWritable { $true } } $script:Probe 3>$null 6>&1
+        $blockedDecision = @($blockedOut | Where-Object { $_ -is [System.Management.Automation.InformationRecord] } | ForEach-Object { $_.MessageData.ToString() } | Where-Object { $_ -like '{*' } | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.event -eq 'decision' })[0]
+        $blockedDecision.action | Should -Be 'Blocked'
+
+        # Unmeasured
+        $env:CARGO_TARGET_DIR = 'Z:\RustCache\cargo-target'
+        $unmeasuredOut = & $script:module { param($p) Invoke-CargoToolsDiskGuard -CacheRoot 'T:\RustCache' -GetVolumeInfo $p -TestWritable { $true } } $script:Probe 3>$null 6>&1
+        $unmeasuredDecision = @($unmeasuredOut | Where-Object { $_ -is [System.Management.Automation.InformationRecord] } | ForEach-Object { $_.MessageData.ToString() } | Where-Object { $_ -like '{*' } | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.event -eq 'decision' })[0]
+        $unmeasuredDecision.action | Should -Be 'Unmeasured'
+        $unmeasuredDecision.free_bytes | Should -BeNullOrEmpty
     }
 }
 

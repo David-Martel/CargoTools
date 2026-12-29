@@ -156,10 +156,14 @@ function Get-CargoToolsVolumeInfo {
     }
 
     if (Test-CargoToolsDiskSpaceAvailable) {
-        $free = [CargoTools.DiskSpace]::FreeBytes($existing)
-        $volume = [CargoTools.DiskSpace]::VolumeId($existing)
+        $freeErr = 0
+        $volErr = 0
+        $free = [CargoTools.DiskSpace]::FreeBytes($existing, [ref]$freeErr)
+        $volume = [CargoTools.DiskSpace]::VolumeId($existing, [ref]$volErr)
         if ($free -lt 0 -or -not $volume) {
-            Write-Verbose "[disk-guard] GetDiskFreeSpaceEx/GetVolumePathName failed for '$existing' (win32 error $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
+            $win32Err = if ($free -lt 0) { $freeErr } else { $volErr }
+            $failedCall = if ($free -lt 0) { 'GetDiskFreeSpaceEx' } else { 'VolumeId' }
+            Write-Verbose "[disk-guard] $failedCall failed for '$existing' (win32 error $win32Err)"
             return $null
         }
         return [pscustomobject]@{ Volume = $volume; FreeBytes = [int64]$free; Path = $existing }
@@ -371,6 +375,23 @@ function Write-CargoToolsDiskGuardStatus {
     }
 }
 
+function Write-CargoToolsDiskGuardEvent {
+    # Structured DiskGuard decision record in the --llm NDJSON stream so tools reading NDJSON see
+    # Action, TargetDir, NewTargetDir, FreeBytes and Reason without scraping prose warnings.
+    param([Parameter(Mandatory)][object]$Decision)
+    if ($script:LlmOutputMode -and (Get-Command Write-LlmJson -ErrorAction SilentlyContinue)) {
+        Write-LlmJson ([ordered]@{
+            phase          = 'DiskGuard'
+            event          = 'decision'
+            action         = [string]$Decision.Action
+            target_dir     = $Decision.TargetDir
+            new_target_dir = $Decision.NewTargetDir
+            free_bytes     = $Decision.FreeBytes
+            reason         = $Decision.Reason
+        })
+    }
+}
+
 function Invoke-CargoToolsDiskGuard {
     <#
     .SYNOPSIS
@@ -469,27 +490,32 @@ function Invoke-CargoToolsDiskGuard {
                 $msg = "$($decision.Reason). A cold target directory rebuilds from sccache where it can."
                 Write-Warning "[disk-guard] $msg"
                 Write-CargoToolsDiskGuardStatus -Type 'Warning' -Message $msg
+                Write-CargoToolsDiskGuardEvent -Decision $decision
             }
             'Stay' {
                 # The reroute is still in force: the state is kept and warned about on every call.
                 Write-Warning "[disk-guard] $($decision.Reason)."
                 Write-CargoToolsDiskGuardStatus -Type 'Warning' -Message $decision.Reason
+                Write-CargoToolsDiskGuardEvent -Decision $decision
             }
             'Warn' {
                 if ($state) { $env:CARGO_TARGET_DIR = $target; Clear-CargoToolsDiskGuardState }
                 Write-Warning "[disk-guard] $($decision.Reason)."
                 Write-CargoToolsDiskGuardStatus -Type 'Warning' -Message $decision.Reason
+                Write-CargoToolsDiskGuardEvent -Decision $decision
             }
             'Blocked' {
                 if ($state) { $env:CARGO_TARGET_DIR = $target; Clear-CargoToolsDiskGuardState }
                 Write-Warning "[disk-guard] $($decision.Reason)."
                 Write-CargoToolsDiskGuardStatus -Type 'Warning' -Message $decision.Reason
+                Write-CargoToolsDiskGuardEvent -Decision $decision
             }
             'Unmeasured' {
                 if ($state) { $env:CARGO_TARGET_DIR = $target; Clear-CargoToolsDiskGuardState }
                 # A configured target that cannot be measured is worth a warning; the build is not stopped.
                 Write-Warning "[disk-guard] $($decision.Reason); not guarded."
                 Write-CargoToolsDiskGuardStatus -Type 'Warning' -Message $decision.Reason
+                Write-CargoToolsDiskGuardEvent -Decision $decision
             }
             'Skip' { Write-Verbose "[disk-guard] skipped: $($decision.Reason)" }
             default {
@@ -498,6 +524,7 @@ function Invoke-CargoToolsDiskGuard {
                     $env:CARGO_TARGET_DIR = $target
                     Clear-CargoToolsDiskGuardState
                 }
+                Write-CargoToolsDiskGuardEvent -Decision $decision
             }
         }
         return $decision

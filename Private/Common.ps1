@@ -156,18 +156,42 @@ namespace CargoTools
 # its own hash, so a missing DiskSpace type is detected and repaired without touching the other helpers.
 $script:CargoToolsDiskSpaceSource = @'
 using System;
+using System.Collections.Generic;
+using System.Net;
+using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace CargoTools
 {
     /// <summary>
     /// Free space and volume identity of an existing path, for the target-drive guard.
-    /// GetDiskFreeSpaceEx follows junctions and volume mount points, which DriveInfo does not.
-    /// Both calls return a sentinel (-1 or null) on failure so the caller can tell "unknown" from "full".
+    /// GetDiskFreeSpaceEx and CreateFile follow junctions and volume mount points, which DriveInfo does not.
+    /// Overloads with out win32Error capture Marshal.GetLastWin32Error() inside C# immediately after the
+    /// failing Win32 call so CLR/PowerShell interop never clobbers the error code before it is read.
     /// </summary>
     public static class DiskSpace
     {
+        private const uint FileShareReadWriteDelete = 0x00000001 | 0x00000002 | 0x00000004;
+        private const uint OpenExisting = 3;
+        private const uint FileFlagBackupSemantics = 0x02000000;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BY_HANDLE_FILE_INFORMATION
+        {
+            public uint FileAttributes;
+            public System.Runtime.InteropServices.ComTypes.FILETIME CreationTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME LastAccessTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME LastWriteTime;
+            public uint VolumeSerialNumber;
+            public uint FileSizeHigh;
+            public uint FileSizeLow;
+            public uint NumberOfLinks;
+            public uint FileIndexHigh;
+            public uint FileIndexLow;
+        }
+
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern bool GetDiskFreeSpaceEx(string directory, out ulong freeToCaller, out ulong total, out ulong totalFree);
 
@@ -177,23 +201,176 @@ namespace CargoTools
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern bool GetVolumeNameForVolumeMountPoint(string mountPoint, StringBuilder volumeName, int bufferLength);
 
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern SafeFileHandle CreateFile(
+            string lpFileName,
+            uint dwDesiredAccess,
+            uint dwShareMode,
+            IntPtr lpSecurityAttributes,
+            uint dwCreationDisposition,
+            uint dwFlagsAndAttributes,
+            IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFileInformationByHandle(
+            SafeFileHandle hFile,
+            out BY_HANDLE_FILE_INFORMATION lpFileInformation);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetFinalPathNameByHandle(
+            SafeFileHandle hFile,
+            StringBuilder lpszFilePath,
+            uint cchFilePath,
+            uint dwFlags);
+
+        private static readonly Lazy<HashSet<IPAddress>> LocalAddresses = new Lazy<HashSet<IPAddress>>(ReadLocalAddresses);
+
+        private static HashSet<IPAddress> ReadLocalAddresses()
+        {
+            var set = new HashSet<IPAddress>();
+            try
+            {
+                foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    foreach (var unicast in nic.GetIPProperties().UnicastAddresses)
+                    {
+                        if (unicast.Address != null) set.Add(unicast.Address);
+                    }
+                }
+            }
+            catch { }
+            return set;
+        }
+
+        /// <summary>True when a UNC server component refers to this machine.</summary>
+        public static bool IsLocalHost(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return false;
+            var trimmed = host.Trim();
+            if (trimmed == "." ||
+                string.Equals(trimmed, "localhost", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(trimmed, Environment.MachineName, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            try
+            {
+                var dnsHost = Dns.GetHostName();
+                if (!string.IsNullOrEmpty(dnsHost) &&
+                    (string.Equals(trimmed, dnsHost, StringComparison.OrdinalIgnoreCase) ||
+                     trimmed.StartsWith(dnsHost + ".", StringComparison.OrdinalIgnoreCase)))
+                {
+                    return true;
+                }
+            }
+            catch { }
+            if (trimmed.StartsWith(Environment.MachineName + ".", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            IPAddress ip;
+            if (IPAddress.TryParse(trimmed, out ip))
+            {
+                if (IPAddress.IsLoopback(ip)) return true;
+                if (ip.IsIPv4MappedToIPv6 && IPAddress.IsLoopback(ip.MapToIPv4())) return true;
+                if (LocalAddresses.Value.Contains(ip)) return true;
+            }
+            return false;
+        }
+
+        /// <summary>Normalizes the host authority of a DOS or UNC path: "local" for local/loopback/self UNC paths, else uppercase server name.</summary>
+        public static string HostAuthority(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return "local";
+            var p = path.Replace('/', '\\');
+            string rest = null;
+            if (p.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+            {
+                rest = p.Substring(8);
+            }
+            else if (p.StartsWith(@"\\", StringComparison.Ordinal) &&
+                     !p.StartsWith(@"\\?\", StringComparison.Ordinal) &&
+                     !p.StartsWith(@"\\.\", StringComparison.Ordinal))
+            {
+                rest = p.Substring(2);
+            }
+            if (rest == null) return "local";
+            int slash = rest.IndexOf('\\');
+            string host = slash >= 0 ? rest.Substring(0, slash) : rest;
+            return IsLocalHost(host) ? "local" : host.ToUpperInvariant();
+        }
+
         /// <summary>Bytes available to the calling user on the volume that holds an existing directory, or -1.</summary>
         public static long FreeBytes(string existingDirectory)
         {
+            int err;
+            return FreeBytes(existingDirectory, out err);
+        }
+
+        /// <summary>Bytes available to the calling user on the volume that holds an existing directory, or -1 with exact Win32 error.</summary>
+        public static long FreeBytes(string existingDirectory, out int win32Error)
+        {
             ulong free, total, totalFree;
-            if (!GetDiskFreeSpaceEx(existingDirectory, out free, out total, out totalFree)) return -1;
+            if (!GetDiskFreeSpaceEx(existingDirectory, out free, out total, out totalFree))
+            {
+                win32Error = Marshal.GetLastWin32Error();
+                return -1;
+            }
+            win32Error = 0;
             return free > long.MaxValue ? long.MaxValue : (long)free;
         }
 
         /// <summary>
-        /// Identity of the volume that holds an existing path: its \\?\Volume{guid}\ name when it has one, else its
-        /// mount point (a network share has no GUID name). Two paths on one volume give the same string, whatever
-        /// letter or folder mounts it. Null on failure.
+        /// Identity of the volume that holds an existing path. Uses handle-based volume serial number scoped by
+        /// host authority so local paths, junctions, and UNC paths to the same local volume (\\localhost\T$\...,
+        /// \\127.0.0.1\T$\..., \\MACHINE\T$\...) report the exact same identity, falling back to volume GUID or mount point.
         /// </summary>
         public static string VolumeId(string existingPath)
         {
+            int err;
+            return VolumeId(existingPath, out err);
+        }
+
+        /// <summary>Identity of the volume that holds an existing path, or null with exact Win32 error.</summary>
+        public static string VolumeId(string existingPath, out int win32Error)
+        {
+            if (string.IsNullOrWhiteSpace(existingPath))
+            {
+                win32Error = 87; // ERROR_INVALID_PARAMETER
+                return null;
+            }
+
+            int handleError = 0;
+            using (var handle = CreateFile(existingPath, 0, FileShareReadWriteDelete, IntPtr.Zero, OpenExisting, FileFlagBackupSemantics, IntPtr.Zero))
+            {
+                if (!handle.IsInvalid)
+                {
+                    BY_HANDLE_FILE_INFORMATION info;
+                    if (GetFileInformationByHandle(handle, out info) && info.VolumeSerialNumber != 0)
+                    {
+                        var finalPath = new StringBuilder(1024);
+                        uint len = GetFinalPathNameByHandle(handle, finalPath, (uint)finalPath.Capacity, 0);
+                        string authorityPath = (len > 0 && len < finalPath.Capacity) ? finalPath.ToString() : existingPath;
+                        win32Error = 0;
+                        return HostAuthority(authorityPath) + ":" + info.VolumeSerialNumber.ToString("X8");
+                    }
+                    handleError = Marshal.GetLastWin32Error();
+                }
+                else
+                {
+                    handleError = Marshal.GetLastWin32Error();
+                }
+            }
+
             var mount = new StringBuilder(1024);
-            if (!GetVolumePathName(existingPath, mount, mount.Capacity)) return null;
+            if (!GetVolumePathName(existingPath, mount, mount.Capacity))
+            {
+                int mountError = Marshal.GetLastWin32Error();
+                win32Error = mountError != 0 ? mountError : handleError;
+                return null;
+            }
+
+            win32Error = 0;
             var guid = new StringBuilder(1024);
             if (GetVolumeNameForVolumeMountPoint(mount.ToString(), guid, guid.Capacity)) return guid.ToString();
             return mount.ToString();

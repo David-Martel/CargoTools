@@ -43,12 +43,13 @@ elsewhere is never moved (the same rule `Repair-CargoToolsCacheEnvironment` foll
 
 **Measurement.** Free space comes from `GetDiskFreeSpaceEx` on the nearest existing ancestor of the path, so a
 target that does not exist yet is measured on the volume that would hold it, and junctions and volume mount points
-are followed (`CargoTools.DiskSpace`, loaded from its own cached assembly; see [native-helper-cache.md](native-helper-cache.md)). If it cannot be loaded the guard falls back to `System.IO.DriveInfo`, which does not follow links, and warns once per process. Volumes are compared by `GetVolumePathName` plus the volume GUID name, so a second path onto the full
-volume (another letter, a mount point, a junction) is never accepted as an overflow.
+are followed (`CargoTools.DiskSpace`, loaded from its own cached assembly; see [native-helper-cache.md](native-helper-cache.md)). If it cannot be loaded the guard falls back to `System.IO.DriveInfo`, which does not follow links, and warns once per process. Volumes are compared by handle-based volume serial number scoped by host authority (falling back to `GetVolumePathName` plus the volume GUID name), so a second path onto the full
+volume (another letter, a mount point, a junction, or a loopback/self UNC share) is never accepted as an overflow.
 
 **Never silent.** Every skipped overflow candidate is named in the verbose stream (`-Verbose`), an unmeasurable
-configured target is a warning, and with `--llm` every warning, reroute and block is also written as a `DiskGuard`
-status line in the NDJSON stream. An unexpected error becomes a warning that names the exception type and line, and
+configured target is a warning, and with `--llm` every guard decision (`Ok`, `Warn`, `Reroute`, `Stay`, `Blocked`,
+`Unmeasured`) is emitted as a structured `DiskGuard` `decision` record (`action`, `target_dir`, `new_target_dir`,
+`free_bytes`, `reason`) in the NDJSON stream alongside the warning status line. An unexpected error becomes a warning that names the exception type and line, and
 the build goes on.
 
 A rerouted build starts with a cold target directory, so it recompiles every crate. With sccache that is mostly
