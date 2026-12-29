@@ -248,4 +248,44 @@ Describe 'Test-CargoRemoteReadiness end-to-end' {
             $env:CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR = $oldState
         }
     }
+
+    It 'ignores literal (none) in Base directories while flagging missing real paths' {
+        $oldState = $env:CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR
+        $oldPort = $env:SCCACHE_SERVER_PORT
+        try {
+            $env:CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR = Join-Path $TestDrive 'state-basedir'
+            $env:SCCACHE_SERVER_PORT = ''
+            $missingCfg = Join-Path $TestDrive 'absent-remote.json'
+
+            $rNone = InModuleScope CargoTools -Parameters @{ CfgPath = $missingCfg } {
+                param($CfgPath)
+                Mock Test-SccacheEndpointListening { return $true }
+                Mock Invoke-SccacheControl {
+                    return [pscustomobject]@{
+                        ExitCode = 0
+                        Output   = "Cache location  Local disk`nBase directories  (none)`n"
+                    }
+                }
+                Test-CargoRemoteReadiness -ConfigPath $CfgPath -TimeoutMs 500
+            }
+            @($rNone.LocalServer.StaleBaseDirs).Count | Should -Be 0
+
+            $rReal = InModuleScope CargoTools -Parameters @{ CfgPath = $missingCfg } {
+                param($CfgPath)
+                Mock Test-SccacheEndpointListening { return $true }
+                Mock Invoke-SccacheControl {
+                    return [pscustomobject]@{
+                        ExitCode = 0
+                        Output   = "Cache location  Local disk`nBase directories  (none), T:\definitely-missing-dir-pr72\`n"
+                    }
+                }
+                Test-CargoRemoteReadiness -ConfigPath $CfgPath -TimeoutMs 500
+            }
+            @($rReal.LocalServer.StaleBaseDirs) | Should -Contain 'T:\definitely-missing-dir-pr72\'
+            @($rReal.LocalServer.StaleBaseDirs) | Should -Not -Contain '(none)'
+        } finally {
+            $env:SCCACHE_SERVER_PORT = $oldPort
+            $env:CARGOTOOLS_SCCACHE_REMOTE_STATE_DIR = $oldState
+        }
+    }
 }
