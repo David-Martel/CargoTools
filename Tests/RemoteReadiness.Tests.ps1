@@ -299,20 +299,20 @@ Describe 'Native CMake readiness' {
         Mock Get-CargoConfigForcedSccachePort -ModuleName CargoTools { $null }
         Mock Get-SccachePortStateFile -ModuleName CargoTools { Join-Path $TestDrive 'absent-port' }
         Mock Get-CargoConfigKeyAudit -ModuleName CargoTools { [pscustomobject]@{ Findings = @() } }
-        $params = @{ ConfigPath = Join-Path $TestDrive 'missing-native.json'; TimeoutMs = 500 }
+        $script:nativeParams = @{ ConfigPath = Join-Path $TestDrive 'missing-native.json'; TimeoutMs = 500 }
     }
 
     It 'leaves the default report unchanged and makes native findings visible to Strict' {
-        $plain = Test-CargoRemoteReadiness @params -Strict
+        $plain = Test-CargoRemoteReadiness @nativeParams -Strict
         $plain.PSObject.Properties.Name | Should -Not -Contain 'NativeTools'
         Mock Get-CargoNativeSetting -ModuleName CargoTools { 'sccache' }
         Mock Get-CargoNativeSetting -ModuleName CargoTools { $null } -ParameterFilter { $Name -eq 'SCCACHE_SERVER_PORT' }
         Mock Get-CargoNativeTool -ModuleName CargoTools { [pscustomobject]@{ Name = $Name; Status = 'OK' } }
-        $r = Test-CargoRemoteReadiness @params -CheckNative -Json | ConvertFrom-Json
+        $r = Test-CargoRemoteReadiness @nativeParams -CheckNative -Json | ConvertFrom-Json
         $r.NativeTools.Launchers[0].Port | Should -Be 4226
         $r.NativeTools.Launchers[0].CUDA | Should -Be 'sccache'
         $r.ExitCode | Should -Be 1
-        { Test-CargoRemoteReadiness @params -CheckNative -Strict } | Should -Throw '*4226*4810*'
+        { Test-CargoRemoteReadiness @nativeParams -CheckNative -Strict } | Should -Throw '*4226*4810*'
     }
 
     It 'accepts an aligned launcher and never discloses or runs a custom command' {
@@ -320,7 +320,7 @@ Describe 'Native CMake readiness' {
         Mock Get-CargoNativeSetting -ModuleName CargoTools { '4810' } -ParameterFilter { $Name -eq 'SCCACHE_SERVER_PORT' }
         Mock Get-CargoNativeSetting -ModuleName CargoTools { 'custom;secret-flag' } -ParameterFilter { $Name -eq 'CMAKE_C_COMPILER_LAUNCHER' }
         Mock Get-CargoNativeTool -ModuleName CargoTools { [pscustomobject]@{ Name = $Name; Status = 'OK' } }
-        $json = Test-CargoRemoteReadiness @params -CheckNative -Strict -Json
+        $json = Test-CargoRemoteReadiness @nativeParams -CheckNative -Strict -Json
         $json | Should -Not -Match 'secret-flag'
         $r = $json | ConvertFrom-Json
         $r.NativeTools.Launchers[0].C | Should -Be 'Custom'
@@ -334,7 +334,7 @@ Describe 'Native CMake readiness' {
         Mock Get-CargoNativeSetting -ModuleName CargoTools { $null }
         Mock Get-CargoNativeSetting -ModuleName CargoTools { 'sccache' } -ParameterFilter { $Scope -eq 'Persistent' -and $Name -eq 'CMAKE_C_COMPILER_LAUNCHER' }
         Mock Get-CargoNativeTool -ModuleName CargoTools { [pscustomobject]@{ Name = $Name; Status = 'OK' } }
-        $r = Test-CargoRemoteReadiness @params -CheckNative
+        $r = Test-CargoRemoteReadiness @nativeParams -CheckNative
         $r.NativeTools.Launchers[0].C | Should -Be 'Unset'
         $r.NativeTools.Launchers[1].C | Should -Be 'sccache'
         $r.Remediation -join ' ' | Should -Match 'new shell'
@@ -344,7 +344,7 @@ Describe 'Native CMake readiness' {
     It 'does not require sccache for an unconfigured standalone CMake build' {
         Mock Get-CargoNativeSetting -ModuleName CargoTools { $null }
         Mock Get-CargoNativeTool -ModuleName CargoTools { [pscustomobject]@{ Name = $Name; Status = 'OK' } }
-        $r = Test-CargoRemoteReadiness @params -CheckNative -Strict
+        $r = Test-CargoRemoteReadiness @nativeParams -CheckNative -Strict
         $r.NativeTools.Tools.Count | Should -Be 1
         $r.NativeTools.Tools[0].Name | Should -Be 'cmake'
     }
