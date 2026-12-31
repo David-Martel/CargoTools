@@ -1,0 +1,5 @@
+# Runs before a push. The repository is public, so what is pushed cannot be taken back: see tools/check-public.sh.
+pre-push:
+  commands:
+    public:
+      run: sh tools/check-public.sh

@@ -67,6 +67,13 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # check-public.sh reads each commit of the branch
+
+      - name: No private address and no internal name
+        run: |
+          bash Tests/linux/public.test.sh
+          sh tools/check-public.sh origin/main
 
       - name: Test and lint the installer
         run: |

@@ -24,6 +24,7 @@ Invoke-Pester -Path .\Tests\ -TagFilter 'Integration' -Output Detailed
 .\tools\Generate-Help.ps1
 
 # Deploy wrapper scripts
+sh tools/check-public.sh               # This repository is public: no private address, no internal name
 .\tools\Install-Wrappers.ps1          # Deploy to ~/bin and ~/.local/bin
 .\tools\Install-Wrappers.ps1 -DryRun  # Preview only
 ```

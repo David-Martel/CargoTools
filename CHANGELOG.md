@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- **New: `tools/check-public.sh` refuses private addresses and internal names** before a push and in CI, because this repository
+  is public. It reads each commit, not only the result.
 - **Fix: the Linux wrapper passes on every variable.** It ran under dash, which drops names with a hyphen, so a test that uses
   `env!("CARGO_BIN_EXE_my-tool")` did not compile.
 - **New: the shared store as the default on Linux hosts** (`linux/install.sh`). A user service runs the sccache server with disk,
