@@ -572,6 +572,32 @@ Describe 'Resolve-BundledRustLld' {
     }
 }
 
+Describe 'Resolve-BundledRustLld by the name of the toolchain' {
+    # Why: with a short name it found nothing, so the wrapper took an installed LLVM. The linker is part of the compiler
+    # cache's key: such a build found 0 of 6 crates in the shared store, the other hosts 6 of 6 (2026-12-31).
+    BeforeAll {
+        $script:saved = @{}; foreach ($name in 'RUSTUP_HOME', 'RUSTUP_TOOLCHAIN', 'CARGOTOOLS_RUST_TOOLCHAIN', 'CARGO_TOOLCHAIN') {
+            $script:saved[$name] = [Environment]::GetEnvironmentVariable($name) }
+        $env:RUSTUP_HOME = Join-Path $TestDrive 'rustup'
+        $script:lld = Join-Path $env:RUSTUP_HOME 'toolchains\9.8.7-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe'
+        $null = New-Item -ItemType File -Force $script:lld
+    }
+    AfterAll { foreach ($name in $script:saved.Keys) { if ($null -eq $script:saved[$name]) { Remove-Item "Env:$name" -ErrorAction SilentlyContinue }
+            else { Set-Item "Env:$name" $script:saved[$name] } } }
+    BeforeEach {
+        Remove-Item Env:CARGOTOOLS_RUST_TOOLCHAIN, Env:CARGO_TOOLCHAIN -ErrorAction SilentlyContinue
+        Mock Get-RustupPath -ModuleName CargoTools { $env:RUSTUP_HOME }
+    }
+    It 'finds it for <Name>: <Found>' -TestCases @(
+        @{ Name = '9.8.7'; Found = $true }
+        @{ Name = '9.8.7-x86_64-pc-windows-msvc'; Found = $true }
+        @{ Name = '9.8.6'; Found = $false }
+    ) {
+        $env:RUSTUP_TOOLCHAIN = $Name
+        & $script:ResolveBundledRustLld | Should -Be $(if ($Found) { $script:lld } else { $null })
+    }
+}
+
 Describe 'Resolve-LldLinker with bundled fallback' {
     It 'Returns a path when any lld is available' {
         $result = & $script:ResolveLldLinker
