@@ -1,0 +1,38 @@
+#!/bin/bash
+# The sccache server of this user, in the foreground, with the fleet's open build cache behind the local disk.
+# Started by fleet-sccache.service. The settings stay in this process, so no SCCACHE_* or AWS_* variable reaches a shell.
+#
+# sccache reads its levels only when it starts, and a level that does not answer then can fail compiles. So each store is
+# asked first and left out when it does not answer. A store that goes away later costs a compile time, never its result.
+# Guide: docs/remote-sccache.md, "Linux hosts".
+set -u
+sccache=${FLEET_SCCACHE_PROGRAM:-$HOME/.cargo/bin/sccache}
+# Where the stores are says a file of the host, never this repository, which is public: linux/stores.example.
+redis_hosts=${FLEET_SCCACHE_REDIS:-}
+s3=${FLEET_SCCACHE_S3:-}
+unset "${!SCCACHE_REDIS@}" "${!SCCACHE_S3@}" "${!SCCACHE_WEBDAV@}" "${!SCCACHE_GCS@}" "${!SCCACHE_AZURE@}" "${!SCCACHE_GHA@}" "${!AWS_@}"
+unset SCCACHE_BUCKET SCCACHE_REGION SCCACHE_ENDPOINT SCCACHE_CONF SCCACHE_SERVER_UDS
+
+answers() { # HOST:PORT: does a Redis answer there, without a password, within 2 s
+  [ "$(timeout 2 bash -c 'exec 3<>"/dev/tcp/${1%:*}/${1##*:}" && printf "PING\r\n" >&3 && head -c 5 <&3' _ "$1" 2>/dev/null)" = +PONG ]
+}
+levels=disk
+for host in $redis_hosts; do
+  if answers "$host"; then
+    levels=$levels,redis
+    export SCCACHE_REDIS_ENDPOINT=redis://$host SCCACHE_REDIS_KEY_PREFIX=sccache/ SCCACHE_REDIS_IO_TIMEOUT_SECS=1
+    break
+  fi
+done
+# A store refuses the unsigned request with 403, which shows that it serves.
+if [ -n "$s3" ] && [ "$(curl -s -o /dev/null -m 3 -w '%{http_code}' "$s3/" 2>/dev/null)" = 403 ]; then
+  levels=$levels,s3
+  export SCCACHE_ENDPOINT=$s3 SCCACHE_S3_USE_SSL=false SCCACHE_BUCKET=${FLEET_SCCACHE_S3_BUCKET:-sccache} SCCACHE_S3_KEY_PREFIX=sccache/ \
+    SCCACHE_REGION=${FLEET_SCCACHE_S3_REGION:-auto} AWS_ACCESS_KEY_ID=${FLEET_SCCACHE_S3_KEY_ID:-} AWS_SECRET_ACCESS_KEY=${FLEET_SCCACHE_S3_KEY:-}
+fi
+[ "$levels" = disk ] || export SCCACHE_MULTILEVEL_CHAIN=$levels
+export SCCACHE_DIR=${FLEET_SCCACHE_DIR:-$HOME/.cache/sccache} SCCACHE_CACHE_SIZE=${FLEET_SCCACHE_SIZE:-20G}
+export SCCACHE_SERVER_PORT=${FLEET_SCCACHE_PORT:-4226} SCCACHE_IDLE_TIMEOUT=0
+export SCCACHE_BASEDIRS=${CARGO_HOME:-$HOME/.cargo} # the path of a dependency's source is part of its key
+echo "fleet-sccache: port $SCCACHE_SERVER_PORT, levels $levels${SCCACHE_REDIS_ENDPOINT:+, $SCCACHE_REDIS_ENDPOINT}"
+SCCACHE_START_SERVER=1 SCCACHE_NO_DAEMON=1 exec "$sccache"

@@ -1,0 +1,6 @@
+# Compilers of this user get a fifth of the default share when others want the processor, and all of it when nobody does.
+[Unit]
+Description=Compilers of this user, below other work
+
+[Slice]
+CPUWeight=20

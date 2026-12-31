@@ -1,6 +1,10 @@
 # Changelog
 
 ## Unreleased
+- **New: the shared store as the default on Linux hosts** (`linux/install.sh`). A user service runs the sccache server with disk,
+  Redis and S3, and `~/.cargo/config.toml` names a wrapper that compiles without the cache when that fails. Half of the
+  processors are used as jobs, below other work. `--uninstall` puts everything back
+  ([guide](docs/remote-sccache.md#linux-hosts)).
 - **Fix: a host that has an old hand-written cargo config shares compiled crates with the others.** `Initialize-RustDefaults`
   now also removes the exact old `[profile.dev]`, `[profile.test]` and the rustflag `/DEBUG:FULL`, and saves them. Each one alone
   gave every crate a cache key that no other host has: 0 of 6 crates from the store with it, 6 of 6 without

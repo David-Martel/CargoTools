@@ -1,0 +1,71 @@
+#!/bin/bash
+# linux/install.sh [--uninstall]: makes the fleet's open build cache the default for this user's cargo on a Linux host.
+#
+#   1. a user service runs the sccache server on the default port (fleet-sccache.service)
+#   2. ~/.cargo/config.toml names linux/fleet-rustc as rustc's wrapper, which compiles without the cache when that fails, and
+#      half of the processors as the number of jobs
+#
+# A value that is in the config already stays. The first copy of a changed file is kept beside it as *.before-fleet-sccache,
+# and --uninstall puts it back. Needs no root. Exit 0 done, 1 the server did not come up (everything is put back), 2 refused.
+# Tests: Tests/linux/install.test.sh. Guide: docs/remote-sccache.md, "Linux hosts".
+set -u
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+cargo_home=${CARGO_HOME:-$HOME/.cargo}
+config=$cargo_home/config.toml
+lib=$HOME/.local/lib/fleet-sccache
+units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
+port=${FLEET_SCCACHE_PORT:-4226}
+say() { echo "fleet-sccache: $*"; }
+
+in_use() { [ -n "$(ss -Htn state established "( sport = :$port )" 2>/dev/null)" ]; }
+listens() { [ -n "$(ss -Hltn "( sport = :$port )" 2>/dev/null)" ]; }
+
+put_back() {
+  systemctl --user disable --now fleet-sccache.service >/dev/null 2>&1
+  rm -f "$units/fleet-sccache.service" "$units/fleet-build.slice" "$lib/fleet-sccache-server" "$lib/fleet-rustc"
+  rmdir "$lib" 2>/dev/null
+  systemctl --user daemon-reload
+  if [ -e "$config.before-fleet-sccache" ]; then mv -f "$config.before-fleet-sccache" "$config"
+  elif [ -e "$config.made-by-fleet-sccache" ]; then rm -f "$config" "$config.made-by-fleet-sccache"; fi
+}
+
+if [ "${1:-}" = --uninstall ]; then put_back; say "removed; a cargo build now runs as before"; exit 0; fi
+[ $# = 0 ] || { say "refused: unknown argument $1"; exit 2; }
+sccache=${FLEET_SCCACHE_PROGRAM:-$cargo_home/bin/sccache}
+[ -x "$sccache" ] || { say "refused: no sccache at $sccache; run: cargo install --locked sccache"; exit 2; }
+systemctl --user show-environment >/dev/null 2>&1 || { say "refused: this user has no systemd session (WSL: systemd=true in /etc/wsl.conf)"; exit 2; }
+[ ! -e "$cargo_home/config" ] || { say "refused: $cargo_home/config is read before config.toml; join the two first"; exit 2; }
+if listens && ! systemctl --user -q is-active fleet-sccache.service; then
+  # sccache cannot say what it compiles, but each compile keeps a connection open.
+  for _ in 1 2 3 4 5 6 7 8 9 10; do in_use && { say "refused: the server on port $port compiles for somebody; try again later"; exit 2; }; sleep 0.2; done
+  SCCACHE_SERVER_PORT=$port "$sccache" --stop-server >/dev/null 2>&1
+fi
+
+[ -e "$HOME/.config/cargotools/stores.env" ] || say "note: no ~/.config/cargotools/stores.env, so the disk alone serves (linux/stores.example)"
+mkdir -p "$lib" "$units" "$cargo_home"
+install -m 755 "$here/fleet-sccache-server" "$here/fleet-rustc" "$lib/" || exit 1
+install -m 644 "$here/fleet-sccache.service" "$here/fleet-build.slice" "$units/" || exit 1
+if [ -e "$config" ]; then [ -e "$config.before-fleet-sccache" ] || [ -e "$config.made-by-fleet-sccache" ] || cp -p "$config" "$config.before-fleet-sccache"
+else : > "$config"; : > "$config.made-by-fleet-sccache"; fi
+
+add() { # SECTION KEY VALUE: into the section, unless it has the key
+  local head="^[ \t]*\\[$1\\][ \t]*(#.*)?\$"
+  if awk -v head="${head//\\/\\\\}" -v key="$2" '/^[ \t]*\[/ { inside = ($0 ~ head) } inside && $0 ~ "^[ \t]*" key "[ \t]*=" { found = 1 } END { exit !found }' "$config"; then
+    say "$2 is set in $config already and stays"; return
+  fi
+  if grep -qE "$head" "$config"; then sed -i -E "0,/$head/s||&\n$2 = $3|" "$config"
+  else [ ! -s "$config" ] || echo >> "$config"; printf '[%s]\n%s = %s\n' "$1" "$2" "$3" >> "$config"; fi
+}
+add build jobs "$(( $(nproc) > 1 ? $(nproc) / 2 : 1 ))"
+add build rustc-wrapper "\"$lib/fleet-rustc\""
+
+systemctl --user daemon-reload
+systemctl --user enable fleet-sccache.service >/dev/null 2>&1
+systemctl --user restart fleet-sccache.service
+for _ in $(seq 60); do listens && break; sleep 0.5; done
+if ! listens || ! systemctl --user -q is-active fleet-sccache.service; then
+  systemctl --user --no-pager status fleet-sccache.service | tail -n 5
+  put_back; say "FAILED: the server did not come up; everything is as before"; exit 1
+fi
+systemctl --user --no-pager -o cat status fleet-sccache.service | grep -m1 'levels' || say "the server listens on port $port"
+say "done; take it back with: $here/install.sh --uninstall"

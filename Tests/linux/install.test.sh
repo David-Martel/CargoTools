@@ -1,0 +1,80 @@
+#!/bin/bash
+# Tests of linux/install.sh and linux/fleet-sccache-server. Run: bash Tests/linux/install.test.sh
+#
+# Why: a mistake here stops every cargo build of a user, on a host that others share. Each case has a home folder of its own,
+# and stand-ins for systemctl, sccache and ss record what they were asked, so the user's own service and config stay out of it.
+# The cases of the server start the real script with a stand-in sccache that prints its environment.
+set -u
+root=$(cd "$(dirname "$0")/../.." && pwd); failed=0; ran=0
+work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
+
+fresh() { # NAME: a home of its own; the stand-ins read their answers from files in it
+  H=$work/$1; mkdir -p "$H/bin" "$H/.cargo/bin"
+  printf '#!/bin/bash\necho "sccache $*" >> "%s/calls"\nenv | grep -E "^(SCCACHE|AWS)_" | sort > "%s/env"\n' "$H" "$H" > "$H/.cargo/bin/sccache"
+  cat > "$H/bin/systemctl" <<X
+#!/bin/bash
+echo "systemctl \$*" >> "$H/calls"
+case "\$*" in *is-active*) [ -e "$H/active" ];; *restart*) [ -e "$H/broken" ] || touch "$H/active" "$H/listens";; *--now*) rm -f "$H/active" "$H/listens";; esac
+X
+  printf '#!/bin/bash\ncase "$*" in *established*) cat "%s/busy" 2>/dev/null;; *) [ -e "%s/listens" ] && echo LISTEN;; esac\n' "$H" "$H" > "$H/bin/ss"
+  printf '#!/bin/bash\n' > "$H/bin/sleep"; printf '#!/bin/bash\necho 8\n' > "$H/bin/nproc"
+  chmod +x "$H"/bin/* "$H/.cargo/bin/sccache"
+}
+go() { out=$(env -i HOME="$H" PATH="$H/bin:/usr/bin:/bin" bash "$root/linux/install.sh" "$@" 2>&1); rc=$?; }
+check() { ran=$((ran + 1)); if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; echo "     rc=${rc:-} out=${out:-}"; failed=1; fi; }
+C() { cat "$H/.cargo/config.toml" 2>/dev/null; }
+
+fresh new; go
+check "a host without a config gets the values and the service" '[ $rc = 0 ] && [ "$(C)" = "$(printf "[build]\nrustc-wrapper = \"%s\"\njobs = 4" "$H/.local/lib/fleet-sccache/fleet-rustc")" ] && grep -q "enable fleet-sccache.service" "$H/calls"'
+go; check "a second run changes nothing" '[ $rc = 0 ] && [ "$(grep -c rustc-wrapper <<< "$(C)")" = 1 ] && [ "$(grep -c "^jobs" <<< "$(C)")" = 1 ]'
+go --uninstall; check "the way back leaves no file" '[ $rc = 0 ] && [ -z "$(find "$H" -name "*fleet*")" ] && [ ! -e "$H/.cargo/config.toml" ]'
+
+fresh kept; own=$(printf '[net]\nretry = 3\n\n[build] # mine\njobs = 2\n\n[target.x]\nrustc-wrapper = "not this one"\n'); echo "$own" > "$H/.cargo/config.toml"; go
+check "a value of the user stays, the missing one joins its section" '[ $rc = 0 ] && grep -q "jobs is set" <<< "$out" && [ "$(C | sed -n 4,6p)" = "$(printf "[build] # mine\nrustc-wrapper = \"%s\"\njobs = 2" "$H/.local/lib/fleet-sccache/fleet-rustc")" ]'
+go; go --uninstall; check "the way back restores the user's file after two runs" '[ "$(C)" = "$own" ] && [ -z "$(find "$H" -name "*fleet*")" ]'
+
+fresh nobuild; printf '[net]\nretry = 3\n' > "$H/.cargo/config.toml"; go
+check "a config without the section gets one of its own" '[ $rc = 0 ] && [ "$(C | grep -c "^\[build\]$")" = 1 ] && [ "$(C | head -2)" = "$(printf "[net]\nretry = 3")" ]'
+
+fresh busy; touch "$H/listens"; echo ESTAB > "$H/busy"; go
+check "a server that compiles for somebody is not stopped" '[ $rc = 2 ] && ! grep -q "stop-server" "$H/calls" && [ ! -e "$H/.cargo/config.toml" ]'
+fresh idle; touch "$H/listens"; go; check "an idle one is replaced (the control)" '[ $rc = 0 ] && grep -q "stop-server" "$H/calls"'
+
+fresh broken; echo '[net]' > "$H/.cargo/config.toml"; touch "$H/broken"; go
+check "a server that does not come up leaves cargo as it was" '[ $rc = 1 ] && [ "$(C)" = "[net]" ] && [ -z "$(find "$H" -name "*fleet*")" ]'
+fresh none; rm "$H/.cargo/bin/sccache"; go; check "no sccache: refused before anything is written" '[ $rc = 2 ] && [ ! -e "$H/.cargo/config.toml" ]'
+fresh two; : > "$H/.cargo/config"; go; check "a second config file that wins: refused" '[ $rc = 2 ] && [ ! -e "$H/.cargo/config.toml" ]'
+
+wrap() { out=$(env -i HOME="$H" PATH=/usr/bin:/bin sh "$root/linux/fleet-rustc" "$H/rustc" "$@" 2>&1); rc=$?; }
+fresh wrapper; printf '#!/bin/sh\necho "rustc $*"\n' > "$H/rustc"; chmod +x "$H/rustc"
+as() { printf '#!/bin/sh\necho "cached $*"; exit %s\n' "$1" > "$H/.cargo/bin/sccache"; }
+as 0; wrap --crate-name x; check "a compile goes through the cache" '[ $rc = 0 ] && [ "$out" = "cached $H/rustc --crate-name x" ]'
+wrap -vV; check "the first question of cargo does not" '[ $rc = 0 ] && [ "$out" = "rustc -vV" ]'
+as 2; wrap --crate-name "a b"; check "a cache that fails costs the compile nothing but time" '[ $rc = 0 ] && grep -q "^rustc --crate-name a b$" <<< "$out"'
+as 1; wrap --crate-name x; check "an error in the code stays one, and is not compiled twice (the control)" '[ $rc = 1 ] && ! grep -q "^rustc" <<< "$out"'
+rm "$H/.cargo/bin/sccache"; wrap --crate-name x; check "no sccache: rustc alone" '[ $rc = 0 ] && [ "$out" = "rustc --crate-name x" ]'
+
+serve() { # REDIS S3: the server script with a stand-in sccache; what the shell held of other stores must not get through
+  out=$(env -i HOME="$H" PATH=/usr/bin:/bin FLEET_SCCACHE_REDIS="$1" FLEET_SCCACHE_S3="$2" SCCACHE_GHA_ENABLED=true SCCACHE_REDIS_PASSWORD=x AWS_SESSION_TOKEN=x \
+    timeout 20 bash "$root/linux/fleet-sccache-server" 2>&1); rc=$?; }
+free() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
+store() { # PORT ANSWER: answers every request with ANSWER, or never when it is empty
+  python3 - "$1" "$2" <<'P' &
+import socket, sys, time
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(8)
+while True:
+    c, _ = s.accept(); c.recv(999)
+    if sys.argv[2]: c.sendall(sys.argv[2].encode().decode("unicode_escape").encode()); c.close()
+    else: time.sleep(30)
+P
+  stores="${stores:-} $!"; for _ in $(seq 50); do (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && break; sleep 0.1; done; }
+good=$(free); store "$good" '+PONG\r\n'; asks=$(free); store "$asks" '-NOAUTH Authentication required.\r\n'
+s3=$(free); store "$s3" 'HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n'; ill=$(free); store "$ill" 'HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n'; mute=$(free); store "$mute" ''; closed=$(free)
+E() { grep -q "^$1\$" "$H/env"; }
+fresh both; serve "127.0.0.1:$closed 127.0.0.1:$asks 127.0.0.1:$good" "http://127.0.0.1:$s3"
+check "the first Redis that answers without a password is taken, then S3" 'E SCCACHE_MULTILEVEL_CHAIN=disk,redis,s3 && E "SCCACHE_REDIS_ENDPOINT=redis://127.0.0.1:$good"'
+check "settings of other stores do not get through" '! grep -qE "GHA|PASSWORD|SESSION_TOKEN" "$H/env"'
+fresh dead; serve "127.0.0.1:$closed 127.0.0.1:$mute" "http://127.0.0.1:$ill"
+check "stores that are closed, silent or ill are left out, and the disk serves alone" '[ $rc = 0 ] && ! grep -qE "MULTILEVEL|REDIS|AWS|ENDPOINT" "$H/env" && E "SCCACHE_DIR=$H/.cache/sccache"'
+kill $stores 2>/dev/null; wait 2>/dev/null
+echo "$ran cases, $([ $failed = 0 ] && echo all passed || echo FAILED)"; exit $failed
