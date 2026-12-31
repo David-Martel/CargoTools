@@ -84,6 +84,29 @@ Add-Content -LiteralPath '$script:Runs' -Value run
     }
 }
 
+Describe 'The kept environment and Windows PowerShell 5.1' -Skip:(-not $IsWindows) {
+    It 'loads the compiler environment there, in every session' {
+        # Detects: a call that 5.1 does not have, thrown before the Visual Studio script runs. The wrapper then went on with a
+        # warning and without any compiler environment. 5.1 may go the long way each time.
+        $ps5 = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+        if (-not (Test-Path $ps5)) { Set-ItResult -Skipped -Because 'there is no Windows PowerShell'; return }
+        $home5 = Join-Path $TestDrive 'home5'; $null = New-Item -ItemType Directory -Path "$home5\bin" -Force
+        Set-Content -LiteralPath "$home5\bin\msvc-env.ps1" -Value @'
+param($Arch, $HostArch, $VSVersion, [switch]$NoChocoRefresh)
+$env:INCLUDE = 'inc'; $env:LIB = 'lib'; $env:PATH = 'C:\new;' + $env:PATH
+'@
+        $text = @'
+$env:PSModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'Machine')
+'INCLUDE', 'LIB', 'LIBPATH', 'VSCMD_VER', 'CARGOTOOLS_MSVC_ENV_INITIALIZED' | ForEach-Object { Remove-Item "Env:$_" -ErrorAction SilentlyContinue }
+$env:USERPROFILE = $env:LOCALAPPDATA = 'HOME5'
+Import-Module 'MODULE'
+& (Get-Module CargoTools) { Ensure-MsvcEnv }
+"include=$env:INCLUDE lib=$env:LIB"
+'@.Replace('HOME5', $home5).Replace('MODULE', (Join-Path (Split-Path -Parent $PSScriptRoot) 'CargoTools.psd1'))
+        foreach ($session in 1, 2) { "$(& $ps5 -NoProfile -ExecutionPolicy Bypass -EncodedCommand ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($text))) 2>&1)" | Should -Match 'include=inc lib=lib' }
+    }
+}
+
 Describe 'The stamp of the installations' -Skip:(-not $IsWindows) {
     It 'changes when an installation is updated or added, and is empty when there is none' {
         $data = Join-Path $TestDrive 'data'; $one = Join-Path $data 'Microsoft\VisualStudio\Packages\_Instances\aaaa'

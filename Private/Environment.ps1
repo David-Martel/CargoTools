@@ -736,7 +736,8 @@ function Get-VsInstallStamp {
 function Get-MsvcEnvCachePath {
     param([Parameter(Mandatory)][string]$Script, [Parameter(Mandatory)][hashtable]$Arguments)
     $text = [IO.File]::ReadAllText($Script) + "`n" + (@($Arguments.Keys | Sort-Object | ForEach-Object { "$_=$($Arguments[$_])" }) -join ';')
-    $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($text))).Substring(0, 16)
+    $sha = [Security.Cryptography.SHA256]::Create() # HashData and ToHexString are not there in Windows PowerShell 5.1
+    try { $hash = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text))).Replace('-', '').Substring(0, 16) } finally { $sha.Dispose() }
     return Join-Path $env:LOCALAPPDATA "CargoTools\msvc-env-$hash.json"
 }
 
@@ -771,15 +772,15 @@ function Save-MsvcEnv {
         if ($item.Name -in 'PATH', '__VSCMD_PREINIT_PATH' -or $Before[$item.Name] -ceq $item.Value) { continue }
         $variables[$item.Name] = $item.Value
     }
-    $kept = [ordered]@{
-        schema     = 'cargotools-msvc-env/v1'
-        stamp      = $Stamp
-        variables  = $variables
-        pathBefore = @($env:PATH.Substring(0, $at).Split(';', [StringSplitOptions]::RemoveEmptyEntries))
-        pathAfter  = @($env:PATH.Substring($at + $Before['PATH'].Length).Split(';', [StringSplitOptions]::RemoveEmptyEntries))
-    }
     $new = "$Path.$PID.new"
     try {
+        $kept = [ordered]@{
+            schema     = 'cargotools-msvc-env/v1'
+            stamp      = $Stamp
+            variables  = $variables
+            pathBefore = @($env:PATH.Substring(0, $at).Split(';', [StringSplitOptions]::RemoveEmptyEntries))
+            pathAfter  = @($env:PATH.Substring($at + $Before['PATH'].Length).Split(';', [StringSplitOptions]::RemoveEmptyEntries))
+        }
         $null = New-Item -ItemType Directory -Path (Split-Path $Path) -Force
         [IO.File]::WriteAllText($new, ($kept | ConvertTo-Json -Depth 4))
         [IO.File]::Move($new, $Path, $true)
@@ -852,8 +853,10 @@ function Ensure-MsvcEnv {
         # The script takes about 5 s, and each session starts anew. Values that the caller has set for the compiler would
         # end up in the file, so such a session goes the long way.
         $cache = $stamp = $null
-        if (-not ($env:INCLUDE -or $env:LIB -or $env:LIBPATH -or $env:VSCMD_VER)) { $stamp = Get-VsInstallStamp }
-        if ($stamp) { $cache = Get-MsvcEnvCachePath -Script $msvcEnv -Arguments $msvcArgs }
+        try {
+            if (-not ($env:INCLUDE -or $env:LIB -or $env:LIBPATH -or $env:VSCMD_VER)) { $stamp = Get-VsInstallStamp }
+            if ($stamp) { $cache = Get-MsvcEnvCachePath -Script $msvcEnv -Arguments $msvcArgs }
+        } catch { Write-Verbose "[msvc] nothing is kept: $_"; $cache = $null }
         if (-not $cache -or $forceMsvcBootstrap -or -not (Restore-MsvcEnv -Path $cache -Stamp $stamp)) {
             $before = @{}; foreach ($item in Get-ChildItem Env:) { $before[$item.Name] = $item.Value }
             & $msvcEnv @msvcArgs | Out-Null
