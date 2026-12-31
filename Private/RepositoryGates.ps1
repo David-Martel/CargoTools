@@ -64,7 +64,7 @@ function Get-EnforcedStatement {
         $statements = @($lines[$i] -split ';' -match '\S')
         for ($j = 0; $j -lt $statements.Count; $j++) {
             foreach ($part in $statements[$j] -split '&&|\|\|') {
-                if ($part -match '^\s*(\.|source|exec|eval|alias|if|then|else|fi|for|foreach|do|while|until|case|switch|function|try|trap|cd|chdir|pushd|popd|sl|Set-Location|exit|return|break|kill|set\s+(\+|-\w*o\s+\w*no)|\$\w*(ErrorAction|LASTEXITCODE)\w*)(\s|$)') { return }
+                if ($part -match '^\s*(\.|source|exec|eval|alias|if|then|else|fi|for|foreach|do|while|until|case|switch|function|try|trap|cd|chdir|pushd|popd|sl|Set-Location|exit|return|break|kill|set\s+\+\S*|\$\w*(ErrorAction|LASTEXITCODE)\w*)(\s|$)') { return }
             }
             $last = $i -eq $lines.Count - 1 -and $j -eq $statements.Count - 1
             [string[]]$parts = $statements[$j] -split '&&'
