@@ -201,7 +201,7 @@ Describe 'Get-ActiveWorkflow' {
         function Set-Gh([string[]]$Lines, [string]$Actions = 'true') {
             # Each request is written down; the first one asks whether the repository has Actions at all.
             [IO.File]::WriteAllLines((Join-Path $script:bin 'gh.cmd'), [string[]](@('@echo off', "echo %* >> `"$script:bin\calls.txt`"",
-                        "if `"%2`"==`"repos/someone/thing/actions/permissions`" (echo $Actions& exit /b 0)") + $Lines))
+                        "if `"%~2`"==`"repos/someone/thing/actions/permissions`" (echo $Actions& exit /b 0)") + $Lines))
         }
         function Request-State { & $script:module { param($r) Get-ActiveWorkflow $r } $script:repo }
         function Get-Request { @(Get-Content "$script:bin\calls.txt" -ErrorAction SilentlyContinue) }

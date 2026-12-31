@@ -180,14 +180,15 @@ function Get-ActiveWorkflow {
     "api `"repos/$repository/actions/workflows?per_page=100`" --jq `".workflows[]|select(.state==\`"active\`")|.path`""
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
     try {
-        $answers = foreach ($question in $questions) {
+        $answers = New-Object System.Collections.Generic.List[string]
+        foreach ($question in $questions) {
             $start = New-Object System.Diagnostics.ProcessStartInfo $gh.Source, $question
             $start.UseShellExecute = $false; $start.CreateNoWindow = $true; $start.RedirectStandardOutput = $true; $start.RedirectStandardError = $true
             $process = [System.Diagnostics.Process]::Start($start)
             $answer = $process.StandardOutput.ReadToEndAsync(); $null = $process.StandardError.ReadToEndAsync()
             if (-not $process.WaitForExit([Math]::Max(1, 5000 - $clock.ElapsedMilliseconds))) { $process.Kill(); return $null }
             if ($process.ExitCode -ne 0 -or -not $answer.Wait(1000)) { return $null }
-            $answer.Result.Trim()
+            $answers.Add($answer.Result.Trim())
         }
         $active = if ($answers[0] -ceq 'true') { [string[]]@($answers[1] -split '\r?\n' -ne '') } else { [string[]]@() }
         $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($file))
