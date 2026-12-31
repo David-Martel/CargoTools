@@ -52,6 +52,14 @@ Describe 'Priority of a build' -Skip:(-not $IsWindows) {
         $script:Me.Refresh(); $script:Me.PriorityClass | Should -Be 'Idle'
     }
 
+    It 'changes nothing at all when asked for Normal, also for a process above it' {
+        # Detects: the switch that turns this off lowering a session or a server that somebody has raised.
+        $env:CARGOTOOLS_BUILD_PRIORITY = 'Normal'
+        $script:Me.PriorityClass = 'AboveNormal'
+        & $script:CargoModule { param($me) Set-BuildPriority $me } $script:Me | Should -BeNullOrEmpty
+        $script:Me.Refresh(); $script:Me.PriorityClass | Should -Be 'AboveNormal'
+    }
+
     It 'says so when the wanted priority is a word it does not know' {
         $env:CARGOTOOLS_BUILD_PRIORITY = 'low'
         $said = & $script:CargoModule { Get-BuildPriorityClass } 3>&1

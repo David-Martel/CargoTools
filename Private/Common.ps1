@@ -444,7 +444,7 @@ function Set-BuildPriority {
     try {
         $had = "$($Process.PriorityClass)"
         $wanted = Get-BuildPriorityClass
-        if ($order.IndexOf($had) -le $order.IndexOf($wanted)) { return }
+        if ($wanted -eq 'Normal' -or $order.IndexOf($had) -le $order.IndexOf($wanted)) { return }
         $Process.PriorityClass = $wanted
         $had
     } catch { Write-Verbose "[priority] process $($Process.Id) stays as it is: $($_.Exception.Message)" }
