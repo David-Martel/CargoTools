@@ -62,7 +62,7 @@ add() { # KEY VALUE: into [build], unless it has the key
   if awk -v head="${head//\\/\\\\}" -v key="$1" '/^[[:space:]]*\[/ { inside = ($0 ~ head) } inside && $0 ~ "^[[:space:]]*" key "[[:space:]]*=" { found = 1 } END { exit !found }' "$config"; then
     say "$1 is set in $config already and stays"; return
   fi
-  if grep -qE "$head" "$config"; then sed -i --follow-symlinks -E "0,/$head/s||&\n$1 = $2 $mark|" "$config"
+  if grep -qE "$head" "$config"; then sed -i --follow-symlinks -E "0,/$head/s||&\n$1 = $(sed 's/[&|\\]/\\&/g' <<< "$2") $mark|" "$config"
   else [ ! -s "$config" ] || echo >> "$config"; printf '[build]\n%s = %s %s\n' "$1" "$2" "$mark" >> "$config"; fi
 }
 add jobs "$(( $(nproc) > 1 ? $(nproc) / 2 : 1 ))"
@@ -76,6 +76,8 @@ systemctl --user restart fleet-sccache.service
 for _ in $(seq 60); do listens && break; sleep 0.5; done
 if ! listens || ! systemctl --user -q is-active fleet-sccache.service; then
   systemctl --user --no-pager status fleet-sccache.service | tail -n 5
+  # Installed before: its wrapper stays, because the config names it. It compiles without a server, too.
+  [ -z "$installed" ] || { say "FAILED: the server did not come up; builds go on without the cache"; exit 1; }
   put_back; [ -z "$had" ] || printf %s "${had%x}" > "$config"
   say "FAILED: the server did not come up; everything is as before"; exit 1
 fi

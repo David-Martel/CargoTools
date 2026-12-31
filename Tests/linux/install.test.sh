@@ -83,6 +83,10 @@ check "our own service is not restarted either while it compiles" '[ $rc = 2 ] &
 
 fresh broken; echo '[net]' > "$H/.cargo/config.toml"; touch "$H/broken"; go
 check "a server that does not come up leaves cargo as it was" '[ $rc = 1 ] && [ "$(C)" = "[net]" ] && [ -z "$(find "$H" -name "*fleet*")" ]'
+fresh again2; go; rm "$H/active" "$H/listens"; touch "$H/broken"; before=$(C); go
+check "a second run that fails keeps the wrapper that the config names" '[ $rc = 1 ] && [ "$(C)" = "$before" ] && [ -x "$H/.local/lib/fleet-sccache/fleet-rustc" ]'
+fresh 'a&b|c'; echo '[build]' > "$H/.cargo/config.toml"; go
+check "a home with characters that sed reads as its own" '[ $rc = 0 ] && grep -qF "rustc-wrapper = \"$H/.local/lib/fleet-sccache/fleet-rustc\"" <<< "$(C)"'
 fresh none; rm "$H/.cargo/bin/sccache"; go; check "no sccache: refused before anything is written" '[ $rc = 2 ] && [ ! -e "$H/.cargo/config.toml" ]'
 fresh two; : > "$H/.cargo/config"; go; check "a second config file that wins: refused" '[ $rc = 2 ] && [ ! -e "$H/.cargo/config.toml" ]'
 
