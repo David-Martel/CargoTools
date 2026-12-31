@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+- **Fix: a short toolchain name no longer changes the linker.** With `RUSTUP_TOOLCHAIN=1.101.0` or `stable` the wrapper did not
+  find that toolchain's `rust-lld` and took an installed LLVM instead. The linker is part of the cache key, so such a build
+  shared no crate with other hosts.
 - **Changed: a session loads the Visual Studio environment from a file.** The Visual Studio script takes about 5 s, and every
   new session ran it. What it changes is kept now, until an installation of Visual Studio or a Windows SDK changes
   ([guide](docs/wrappers.md#the-kept-visual-studio-environment)).
