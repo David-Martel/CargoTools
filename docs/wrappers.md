@@ -467,6 +467,21 @@ Consolidated table. For wrapper-specific defaults, see the per-wrapper sections 
 | `CARGO_AUTO_COPY_EXAMPLES` | `1` | Also stage the project's own `examples/` outputs. |
 | `CARGO_AUTO_COPY_EXTRA` | wildcard file names, `;` or `,` separated | Runtime files to stage that no cargo target produces, for example `onnxruntime*.dll` dropped into the profile folder by a build script. See [Auto-copy](#auto-copy). |
 
+### Build priority
+
+`CARGOTOOLS_BUILD_PRIORITY` is `BelowNormal` (default), `Idle` or `Normal`. Windows gives a new process the class of its parent
+when that is one of the two lower ones, so the wrapper lowers itself for the moment in which it starts cargo or the sccache
+server, and takes its own class back afterwards. It never raises a process.
+
+- **The compilers are children of the sccache server**, not of cargo. A server that somebody started at normal priority is
+  therefore lowered when a wrapper build finds it on its port; compilers that already run keep their class.
+- **`cargo run` and `cargo bench`** start the caller's program or a measurement, so cargo keeps the caller's class there.
+  `cargo test` runs the tests at the lower one. Set `Normal` for a test that measures time.
+- **`--raw`** starts cargo as it is and changes no priority.
+- It does not make a build smaller. On a host with nothing else to do, a build takes as long and uses as much as before.
+
+Tests: [BuildPriority.Tests.ps1](../Tests/BuildPriority.Tests.ps1).
+
 ### Verbosity & output
 
 | Variable | Values | Purpose |

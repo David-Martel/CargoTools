@@ -1428,7 +1428,11 @@ function Invoke-SccacheControl {
     $process.StartInfo = $startInfo
     $deadline = [System.Diagnostics.Stopwatch]::StartNew()
     try {
-        if (-not $process.Start()) { throw 'Unable to launch sccache control client.' }
+        # The server is a child of this client, and every compiler a child of the server.
+        $self = [System.Diagnostics.Process]::GetCurrentProcess()
+        $hadPriority = if ($Command -eq '--start-server') { Set-BuildPriority $self }
+        try { $launched = $process.Start() } finally { if ($hadPriority) { $self.PriorityClass = $hadPriority } }
+        if (-not $launched) { throw 'Unable to launch sccache control client.' }
         $stdout = $process.StandardOutput.ReadToEndAsync()
         $stderr = $process.StandardError.ReadToEndAsync()
         $remaining = [int][math]::Max(0, $TimeoutMilliseconds - $deadline.ElapsedMilliseconds)
@@ -1445,6 +1449,19 @@ function Invoke-SccacheControl {
         return [pscustomobject]@{ ExitCode = $process.ExitCode; Output = $stdout.Result; Error = $stderr.Result }
     } finally {
         $process.Dispose()
+    }
+}
+
+function Set-SccacheServerPriority {
+    # A server that was started without the wrapper runs at normal priority, and so do its compilers. netstat needs
+    # 0.07 s where Get-NetTCPConnection needs 3.7 s, and its column of the remote address does not depend on the language.
+    param([Parameter(Mandatory)][int]$Port)
+    if (-not (Test-IsWindows)) { return }
+    $line = @(& "$env:SystemRoot\System32\netstat.exe" -ano -p TCP 2>$null) -match "^\s*TCP\s+(127\.0\.0\.1|0\.0\.0\.0):$Port\s+0\.0\.0\.0:0\s"
+    if ("$($line | Select-Object -First 1)" -notmatch '(\d+)\s*$') { return }
+    $server = Get-Process -Id ([int]$Matches[1]) -ErrorAction SilentlyContinue
+    if ($server -and $server.ProcessName -eq 'sccache' -and (Set-BuildPriority $server)) {
+        Write-Verbose "[priority] the sccache server on port $Port now runs at $(Get-BuildPriorityClass)"
     }
 }
 
@@ -1534,6 +1551,7 @@ function Start-SccacheServer {
         }
         $health = Test-SccacheHealth -Port $port
         if ($health.Healthy) {
+            Set-SccacheServerPriority -Port $port
             # A healthy server can still be the wrong one for the remote store's current state (a store that
             # went away makes every local miss wait for its IO timeout; one started while the store was down
             # never uses it). Other builds may be compiling through it, and sccache cannot say so, so by default

@@ -1,6 +1,10 @@
 # Changelog
 
 ## Unreleased
+- **Changed: builds leave the processor to the host's other work.** The wrapper starts cargo, and the sccache server that
+  starts the compilers, at BelowNormal priority. A server that already runs at normal priority on the build's port is lowered
+  too. `cargo run` and `cargo bench` keep the caller's priority. `CARGOTOOLS_BUILD_PRIORITY=Normal` turns it off, `Idle` goes
+  lower ([guide](docs/wrappers.md#build-priority)). A host that is set up anew builds with at most half of its processors.
 - **New: `tools/Measure-SharedCache.ps1`** measures what wrapper builds get from the compiler cache in a second folder and
   on a second host: hits of the disk and of the store, misses, crates that cargo compiled again, and the linker. It uses a
   server, a disk cache and a store prefix of its own and leaves the host as it was
