@@ -537,7 +537,7 @@ that applies decides:
 gates run. It counts a `cargo clippy ... -- -D warnings` and a `cargo test` or `cargo nextest run` that
 
 - run in the folder of this workspace and judge all of it: a filter, `-p` or `--no-run` does not count, nor does an option that the
-  wrapper does not know;
+  wrapper does not know, a variable, or a nextest with a `default-filter`;
 - run on `pull_request` without `paths` or `types`, with `main`, `master` or a wildcard if there is a list of branches;
 - stand in a job and a step without a condition and without `continue-on-error`. Only the condition that keeps out forks,
   `always()` and `!cancelled()` are taken. The jobs that it needs must meet the same;
@@ -546,7 +546,7 @@ gates run. It counts a `cargo clippy ... -- -D warnings` and a `cargo test` or `
 - can fail the step: as its last command, or in a shell that stops at the first error, which is `bash`, `sh` or the default on
   Linux. PowerShell goes on after a failed program, so there only the last command counts. A shell of its own
   (`bash {0}`) counts never;
-- belong to a workflow that is switched on. A checkout does not show that, so the wrapper asks GitHub through `gh`, at most once a day
+- belong to a workflow that is switched on, in a repository with Actions switched on. A checkout does not show that, so the wrapper asks GitHub through `gh`, at most once a day
   for a repository and for at most five seconds. Without an answer the gates run.
 
 **The repository's own word.** Where a script or a hook runs clippy and the tests, the look finds nothing. Say so in the

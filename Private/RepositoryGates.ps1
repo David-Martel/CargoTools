@@ -7,6 +7,8 @@ function Read-WorkflowBlock {
     <#
     .SYNOPSIS
     The keys at the top of a block of YAML lines, in order: Key, Value (behind the colon) and Lines (what is indented below).
+    .DESCRIPTION
+    A line in a key's place that is not understood ends the reading of the file: it could be a condition.
     #>
     param([string[]]$Lines)
     $found = New-Object System.Collections.Generic.List[object]
@@ -21,7 +23,7 @@ function Read-WorkflowBlock {
             if ($line -match '^ *(["'']?)([\w.-]+)\1:(?: +(.*?))? *$') {
                 $entry = [pscustomobject]@{ Key = $Matches[2]; Value = [string]$Matches[3]; Lines = New-Object System.Collections.Generic.List[string] }
                 $found.Add($entry)
-            }
+            } elseif ($line -notmatch '^(---|\.\.\.) *$') { throw "not understood: $line" }
         } elseif ($entry) { $entry.Lines.Add($line) }
     }
     return $found.ToArray()
@@ -32,14 +34,15 @@ function Get-GateCommandKind {
     .SYNOPSIS
     'clippy' or 'tests' for a cargo command that judges the whole workspace, else nothing.
     .DESCRIPTION
-    Every word must be known here. A filter, one package, one target or --no-run would leave something out.
+    Every word must be known here, and plain: a variable could hold any option. A filter, one package, one target or --no-run
+    would leave something out, and a variable set in front of cargo could allow the warnings again.
     #>
     param([string]$Command)
-    if ($Command -notmatch '^\s*(\w+=[\w.,/:-]*\s+)*cargo(\.exe)?\s+(\+\S+\s+)?(clippy|test|nextest\s+run)(\s.*)?$') { return }
-    $kind = if ($Matches[4] -eq 'clippy') { 'clippy' } else { 'tests' }
-    $own, $behind = "$($Matches[5]) " -split '\s--\s', 2
+    if ($Command -notmatch '^\s*cargo(\.exe)?\s+(\+[\w.-]+\s+)?(clippy|test|nextest\s+run)(\s.*)?$') { return }
+    $kind = if ($Matches[3] -eq 'clippy') { 'clippy' } else { 'tests' }
+    $own, $behind = "$($Matches[4]) " -split '\s--\s', 2
     $known = '--(workspace|all|locked|frozen|offline|all-targets|all-features|tests|no-fail-fast|keep-going|no-deps|release|quiet|verbose)|-q|-v+' +
-        '|(--(features|manifest-path|profile|jobs|test-threads|color|message-format)|-F|-j)(=|\s+)[^\s-]\S*'
+        '|(--(features|manifest-path|profile|jobs|test-threads|color|message-format)|-F|-j)(=|\s+)[\w./][\w.,/:+-]*'
     if ($own -notmatch "^(\s+($known))*\s*$") { return }
     if ($kind -eq 'clippy' -and $behind -match '(-[WA]|--(warn|allow))\s*(warnings|clippy::all)\b') { return }
     if ($kind -eq 'clippy') { if ($behind -notmatch '^\s*((-[DWA]|--(deny|warn|allow))\s*[\w:-]+\s+)*(-D|--deny)\s*warnings(\s+(-[DWA]|--(deny|warn|allow))\s*[\w:-]+)*\s*$') { return } }
@@ -88,7 +91,7 @@ function Get-WorkflowGateStep {
     #>
     param([string]$Path)
     $text = [IO.File]::ReadAllLines($Path)
-    if (@($text -match "`t").Count) { return }
+    if (@($text -match "`t").Count -or @($text -match 'FLAGS.*(cap-lints|-A|--allow)').Count) { return }
     $workflow = @(Read-WorkflowBlock (@($text) -replace '(^|\s)#.*$', ''))
     $on = @($workflow | Where-Object { $_.Key -ceq 'on' }); $jobs = @($workflow | Where-Object { $_.Key -ceq 'jobs' })
     if ($on.Count -ne 1 -or $jobs.Count -ne 1) { return }
@@ -110,7 +113,7 @@ function Get-WorkflowGateStep {
         $keys = @(Read-WorkflowBlock $job.Lines)
         $when = [string]($keys | Where-Object { $_.Key -ceq 'if' } | ForEach-Object { "$($_.Value)$($_.Lines -join ' ')" -replace '^\$\{\{|\}\}$|\s', '' })
         $always = $when -cin 'always()', '!cancelled()'
-        $sure[$job.Key] = ($always -or -not $when -or $when -ceq $ownPullRequest) -and -not @($keys | Where-Object { $_.Key -cin 'continue-on-error', 'uses' }).Count
+        $sure[$job.Key] = ($always -or -not $when -or $when -ceq $ownPullRequest) -and -not @($keys | Where-Object { $_.Key -cin 'continue-on-error', 'uses', 'environment' }).Count
         $needs[$job.Key] = @($keys | Where-Object { $_.Key -ceq 'needs' -and -not $always } | ForEach-Object { "$($_.Value) $($_.Lines -join ' ')" -split '[^\w-]+' -ne '' -ne '-' })
         $steps[$job.Key] = @($keys | Where-Object { $_.Key -ceq 'steps' } | ForEach-Object { $_.Lines })
         $own = @($keys | Where-Object { $_.Key -ceq 'defaults' } | ForEach-Object { $_.Lines })
@@ -159,8 +162,8 @@ function Get-ActiveWorkflow {
     .SYNOPSIS
     What GitHub says of a repository's workflows: @{ Active = paths }, or nothing without an answer.
     .DESCRIPTION
-    A workflow that is switched off on GitHub looks the same in a checkout. The answer is kept for a day, so at most one
-    build a day waits for it, and never longer than five seconds.
+    A workflow that is switched off on GitHub looks the same in a checkout, and so does a repository without Actions. The answer
+    is kept for a day, so at most one build a day waits for it, and never longer than five seconds.
     #>
     param([string]$Root)
     $git = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -173,15 +176,20 @@ function Get-ActiveWorkflow {
     if ([IO.File]::Exists($file) -and [IO.File]::GetLastWriteTimeUtc($file) -gt [datetime]::UtcNow.AddDays(-1)) {
         return @{ Active = [string[]][IO.File]::ReadAllLines($file) }
     }
-    $start = New-Object System.Diagnostics.ProcessStartInfo $gh.Source
-    $start.Arguments = "api `"repos/$repository/actions/workflows?per_page=100`" --jq `".workflows[]|select(.state==\`"active\`")|.path`""
-    $start.UseShellExecute = $false; $start.CreateNoWindow = $true; $start.RedirectStandardOutput = $true; $start.RedirectStandardError = $true
+    $questions = "api repos/$repository/actions/permissions --jq .enabled",
+    "api `"repos/$repository/actions/workflows?per_page=100`" --jq `".workflows[]|select(.state==\`"active\`")|.path`""
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
     try {
-        $process = [System.Diagnostics.Process]::Start($start)
-        $answer = $process.StandardOutput.ReadToEndAsync(); $null = $process.StandardError.ReadToEndAsync()
-        if (-not $process.WaitForExit(5000)) { $process.Kill(); return $null }
-        if ($process.ExitCode -ne 0 -or -not $answer.Wait(1000)) { return $null }
-        $active = [string[]]@($answer.Result -split '\r?\n' -ne '')
+        $answers = foreach ($question in $questions) {
+            $start = New-Object System.Diagnostics.ProcessStartInfo $gh.Source, $question
+            $start.UseShellExecute = $false; $start.CreateNoWindow = $true; $start.RedirectStandardOutput = $true; $start.RedirectStandardError = $true
+            $process = [System.Diagnostics.Process]::Start($start)
+            $answer = $process.StandardOutput.ReadToEndAsync(); $null = $process.StandardError.ReadToEndAsync()
+            if (-not $process.WaitForExit([Math]::Max(1, 5000 - $clock.ElapsedMilliseconds))) { $process.Kill(); return $null }
+            if ($process.ExitCode -ne 0 -or -not $answer.Wait(1000)) { return $null }
+            $answer.Result.Trim()
+        }
+        $active = if ($answers[0] -ceq 'true') { [string[]]@($answers[1] -split '\r?\n' -ne '') } else { [string[]]@() }
         $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($file))
         [IO.File]::WriteAllLines($file, $active)
         return @{ Active = $active }
@@ -202,6 +210,8 @@ function Find-RepositoryGate {
     $manifest = [IO.File]::ReadAllText([IO.Path]::Combine($Workspace, 'Cargo.toml'))
     # At a workspace with a package of its own, cargo takes only that package unless it is told otherwise.
     $all = $manifest -match '(?m)^\s*\[workspace\]' -and $manifest -match '(?m)^\s*(\[package\]|default-members\s*=)'
+    $nextest = [IO.Path]::Combine($Workspace, '.config', 'nextest.toml')
+    $filtered = [IO.File]::Exists($nextest) -and [IO.File]::ReadAllText($nextest) -match '(?m)^\s*default-filter\s*='
     $clippy = @(); $tests = @()
     foreach ($file in [IO.Directory]::GetFiles($folder)) {
         if ($file -notmatch '\.ya?ml$') { continue }
@@ -210,6 +220,7 @@ function Find-RepositoryGate {
             $in = [IO.Path]::Combine($Root, $step.Folder)
             if ($step.Command -match '\s--manifest-path[= ](\S+)') { $in = [IO.Path]::GetDirectoryName([IO.Path]::Combine($in, $Matches[1].Trim('"', "'"))) }
             if ([IO.Path]::GetFullPath($in).TrimEnd('\', '/') -ne $Workspace -or ($all -and $step.Command -notmatch '\s--(workspace|all)(\s|$)')) { continue }
+            if ($step.Command -match '\snextest\s' -and $filtered) { continue }
             $name = '.github/workflows/' + [IO.Path]::GetFileName($file)
             if ($step.Kind -eq 'clippy') { $clippy += $name } else { $tests += $name }
         }

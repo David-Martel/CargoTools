@@ -123,6 +123,13 @@ Describe 'Find-RepositoryGate' {
         @{ Case = 'tests that are only compiled'; Old = 'cargo test --workspace'; New = 'cargo test --no-run --workspace' }
         @{ Case = 'an option that nobody here knows'; Old = 'cargo test --workspace'; New = 'cargo test --workspace --help' }
         @{ Case = 'a value of the run'; Old = 'cargo test --workspace'; New = 'cargo test --workspace ${{ matrix.args }}' }
+        @{ Case = 'a variable as the value of an option'; Old = 'cargo test --workspace'; New = 'cargo test --workspace --features $FEATURES' }
+        @{ Case = 'a variable as the toolchain'; Old = 'cargo test --workspace'; New = 'cargo +$TOOLCHAIN test --workspace' }
+        @{ Case = 'flags set in front of the command'; Old = 'run: cargo clippy'; New = 'run: RUSTFLAGS=-Awarnings cargo clippy' }
+        @{ Case = 'flags of the workflow that cap the warnings'; Old = "jobs:`n"; New = "env:`n  RUSTFLAGS: --cap-lints warn`njobs:`n" }
+        @{ Case = 'an environment that may ask for a person'; Old = "  test:`n"; New = "  test:`n    environment: bench`n" }
+        @{ Case = 'a condition written in another way'; Old = "  test:`n"; New = "  test:`n    if : false`n" }
+        @{ Case = 'a condition behind a merged block'; Old = "  test:`n"; New = "  test:`n    <<: *common`n" }
         @{ Case = 'a tab, which YAML forbids'; Old = "jobs:`n"; New = "jobs:`n`t`n" }
         @{ Case = 'no clippy'; Old = 'cargo clippy --workspace'; New = 'cargo check --workspace' }
     ) {
@@ -144,6 +151,14 @@ Describe 'Find-RepositoryGate' {
         (Find-Gate (New-Repository $script:good $manifest)).Files.Count | Should -Be 1
         (Find-Gate (New-Repository $short $manifest)).Files.Count | Should -Be 0
         (Find-Gate (New-Repository $short "[package]`nname = `"p`"`n")).Files.Count | Should -Be 1
+    }
+
+    It 'a nextest that leaves tests out by its own file' {
+        $root = New-Repository $script:good.Replace('cargo test', 'cargo nextest run')
+        (Find-Gate $root).Files.Count | Should -Be 1
+        $null = New-Item -ItemType Directory "$root/.config"
+        [IO.File]::WriteAllText("$root/.config/nextest.toml", "[profile.default]`ndefault-filter = 'not test(slow)'`n")
+        (Find-Gate $root).Files.Count | Should -Be 0
     }
 
     It 'a workspace in a folder counts by that folder' {
@@ -183,8 +198,10 @@ Describe 'Get-ActiveWorkflow' {
         $env:PATH = "$script:bin;$env:PATH"
         $script:repo = Join-Path $TestDrive 'repo'
         & git init -q $script:repo; & git -C $script:repo config remote.origin.url 'git@github.com:someone/thing.git'
-        function Set-Gh([string[]]$Lines) {
-            [IO.File]::WriteAllLines((Join-Path $script:bin 'gh.cmd'), [string[]](@('@echo off', "echo %* >> `"$script:bin\calls.txt`"") + $Lines))
+        function Set-Gh([string[]]$Lines, [string]$Actions = 'true') {
+            # Each request is written down; the first one asks whether the repository has Actions at all.
+            [IO.File]::WriteAllLines((Join-Path $script:bin 'gh.cmd'), [string[]](@('@echo off', "echo %* >> `"$script:bin\calls.txt`"",
+                        "if `"%2`"==`"repos/someone/thing/actions/permissions`" (echo $Actions& exit /b 0)") + $Lines))
         }
         function Request-State { & $script:module { param($r) Get-ActiveWorkflow $r } $script:repo }
         function Get-Request { @(Get-Content "$script:bin\calls.txt" -ErrorAction SilentlyContinue) }
@@ -199,8 +216,8 @@ Describe 'Get-ActiveWorkflow' {
         Set-Gh 'echo .github/workflows/ci.yml'
         (Request-State).Active | Should -Be '.github/workflows/ci.yml'
         (Request-State).Active | Should -Be '.github/workflows/ci.yml'
-        @(Get-Request).Count | Should -Be 1
-        @(Get-Request)[0] | Should -BeLike '*repos/someone/thing/actions/workflows*active*'
+        @(Get-Request).Count | Should -Be 2
+        @(Get-Request)[1] | Should -BeLike '*repos/someone/thing/actions/workflows*active*'
         $kept = Get-ChildItem $env:LOCALAPPDATA -Recurse -File; $kept.LastWriteTimeUtc = [datetime]::UtcNow.AddHours(-25)
         Set-Gh 'echo .github/workflows/new.yml'
         (Request-State).Active | Should -Be '.github/workflows/new.yml'
@@ -210,7 +227,12 @@ Describe 'Get-ActiveWorkflow' {
         Set-Gh 'echo .github/workflows/ci.yml', 'exit /b 1'
         Request-State | Should -BeNullOrEmpty
         Request-State | Should -BeNullOrEmpty
-        @(Get-Request).Count | Should -Be 2
+        @(Get-Request).Count | Should -Be 4
+    }
+
+    It 'a repository with Actions switched off has no active workflow' {
+        Set-Gh 'echo .github/workflows/ci.yml' -Actions 'false'
+        @((Request-State).Active).Count | Should -Be 0
     }
 
     It 'a gh that hangs gives no answer after five seconds' {
