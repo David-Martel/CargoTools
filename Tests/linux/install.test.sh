@@ -63,6 +63,12 @@ check "the wrapper uses that sccache without CARGO_HOME" 'grep -qx "sccache rust
 env -i HOME="$H" PATH=/usr/bin:/bin bash -c 'set -a; . "$HOME/.local/lib/fleet-sccache/host.env"; exec "$HOME/.local/lib/fleet-sccache/fleet-sccache-server"' > /dev/null
 check "the server too, and it leaves that home out of the keys" 'grep -qxF "SCCACHE_BASEDIRS=$H/other home" "$H/env"'
 
+go; check "a second cargo home at the same time: refused" '[ $rc = 2 ] && [ ! -e "$H/.cargo/config.toml" ] && [ -e "$H/.local/lib/fleet-sccache/fleet-rustc" ]'
+go --uninstall; check "the way back finds the other home without CARGO_HOME" '[ $rc = 0 ] && [ -z "$(find "$H" -name "*fleet*")" ] && [ ! -e "$H/other home/config.toml" ]'
+
+fresh edited; go; printf '[net]\nretry = 5\n' >> "$H/.cargo/config.toml"; now=$(C); go --uninstall
+check "what the user wrote after the installation is kept beside the config, and named" '[ $rc = 0 ] && [ "$(cat "$H/.cargo/config.toml.edited")" = "$now" ] && grep -q "config.toml.edited" <<< "$out"'
+
 fresh nobuild; printf '[net]\nretry = 3\n' > "$H/.cargo/config.toml"; go
 check "a config without the section gets one of its own" '[ $rc = 0 ] && [ "$(C | grep -c "^\[build\]$")" = 1 ] && [ "$(C | head -2)" = "$(printf "[net]\nretry = 3")" ]'
 

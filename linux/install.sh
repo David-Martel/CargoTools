@@ -10,9 +10,10 @@
 # Tests: Tests/linux/install.test.sh. Guide: docs/remote-sccache.md, "Linux hosts".
 set -u
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-cargo_home=${CARGO_HOME:-$HOME/.cargo}
-config=$cargo_home/config.toml
 lib=$HOME/.local/lib/fleet-sccache
+cargo_home=${CARGO_HOME:-$HOME/.cargo} installed=$(sed -n 's/^FLEET_CARGO_HOME="\(.*\)"$/\1/p' "$lib/host.env" 2>/dev/null)
+[ "${1:-}" != --uninstall ] || cargo_home=${installed:-$cargo_home} # the home that was changed, whatever this shell has
+config=$cargo_home/config.toml
 units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
 port=4226 # sccache's default: a client that is told nothing asks here
 say() { echo "fleet-sccache: $*"; }
@@ -21,6 +22,10 @@ in_use() { [ -n "$(ss -Htn state established "( sport = :$port )" 2>/dev/null)" 
 listens() { [ -n "$(ss -Hltn "( sport = :$port )" 2>/dev/null)" ]; }
 
 put_back() {
+  local sum; sum=$(sed -n 's/^FLEET_CONFIG_SUM=//p' "$lib/host.env" 2>/dev/null)
+  if [ -n "$sum" ] && [ -e "$config" ] && [ "$sum" != "$(cksum < "$config" | tr -d ' ')" ]; then
+    cp -p "$config" "$config.edited" && say "$config was changed after the installation; that version is $config.edited"
+  fi
   systemctl --user disable --now fleet-sccache.service >/dev/null 2>&1
   rm -f "$units/fleet-sccache.service" "$units/fleet-build.slice" "$lib/fleet-sccache-server" "$lib/fleet-rustc" "$lib/host.env"
   rmdir "$lib" 2>/dev/null
@@ -31,6 +36,7 @@ put_back() {
 
 if [ "${1:-}" = --uninstall ]; then put_back; say "removed; a cargo build now runs as before"; exit 0; fi
 [ $# = 0 ] || { say "refused: unknown argument $1"; exit 2; }
+[ "${installed:-$cargo_home}" = "$cargo_home" ] || { say "refused: installed for $installed already; run --uninstall first"; exit 2; }
 sccache=${FLEET_SCCACHE_PROGRAM:-$cargo_home/bin/sccache}
 [ -x "$sccache" ] || { say "refused: no sccache at $sccache; run: cargo install --locked sccache"; exit 2; }
 systemctl --user show-environment >/dev/null 2>&1 || { say "refused: this user has no systemd session (WSL: systemd=true in /etc/wsl.conf)"; exit 2; }
@@ -75,5 +81,6 @@ if ! listens || ! systemctl --user -q is-active fleet-sccache.service; then
   systemctl --user --no-pager status fleet-sccache.service | tail -n 5
   put_back; say "FAILED: the server did not come up; everything is as before"; exit 1
 fi
+echo "FLEET_CONFIG_SUM=$(cksum < "$config" | tr -d ' ')" >> "$lib/host.env"
 systemctl --user --no-pager -o cat status fleet-sccache.service | grep -m1 'levels' || say "the server listens on port $port"
 say "done; take it back with: $here/install.sh --uninstall"

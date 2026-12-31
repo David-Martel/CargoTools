@@ -446,7 +446,7 @@ run with an empty disk cache and four jobs, on a busy host:
 - A build with a wrapper or a server port of its own, such as a CI runner's or a push relay's, is not touched.
 - The key prefix is `sccache/`. For the reason to use one prefix everywhere see [One prefix](#one-prefix).
 
-Tests: [Tests/linux/install.test.sh](../Tests/linux/install.test.sh), 33 cases with home folders and programs of their own.
+Tests: [Tests/linux/install.test.sh](../Tests/linux/install.test.sh), 36 cases with home folders and programs of their own.
 
 ## One prefix
 
