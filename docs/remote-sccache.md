@@ -158,6 +158,8 @@ PS C:\> .\tools\Measure-SharedCache.ps1 -Name try1 -LockFile C:\path\to\try1.loc
 - **`store_hits` of `first-folder` on the second host** is the answer: compiles of the first host that this one could use.
   0 means that the keys differ or that the store was not reached; the script refuses (exit 2) when the server runs
   without the store that the host config names.
+- **`processor_seconds`** is what the build cost the processor: the time of everything it started, the compilers under the
+  sccache server included. Compare hosts and settings with it, because the seconds on the clock depend on the host's other work.
 - **It refuses (exit 2) before the first build** when a cargo config forces another `SCCACHE_SERVER_PORT` on every build
   (`force = true` under `[env]`, in `CARGO_HOME` or in a folder above `-Root`): the builds would use that server, and the
   counts would come from another one. Take the entry out for the measurement.
