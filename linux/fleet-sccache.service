@@ -1,0 +1,24 @@
+# The compiler cache server of this user: the port that a plain `cargo` or `sccache` uses, with the fleet's store behind the
+# disk. Installed by linux/install.sh of CargoTools. Guide: docs/remote-sccache.md, "Linux hosts".
+[Unit]
+Description=Compiler cache of this user (sccache: disk, Redis, S3)
+# A server that cannot start must end as `failed`, not in a restart loop. Builds go on without it.
+StartLimitIntervalSec=3600
+StartLimitBurst=20
+
+[Service]
+# Which sccache and cargo home, written by install.sh: a service does not see the CARGO_HOME of a shell.
+EnvironmentFile=-%h/.local/lib/fleet-sccache/host.env
+# Where the stores are. Without the file the server has the disk alone.
+EnvironmentFile=-%h/.config/cargotools/stores.env
+ExecStart=%h/.local/lib/fleet-sccache/fleet-sccache-server
+Restart=on-failure
+# A build that finds no server starts one of its own on this port, with the disk alone, and that one ends after ten idle
+# minutes. So this one asks for the port again for a while.
+RestartSec=60
+# The compilers are children of this server, so what is set here holds for them: they give way to the host's other work.
+Slice=fleetbuild.slice
+Nice=10
+
+[Install]
+WantedBy=default.target

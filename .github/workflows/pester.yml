@@ -61,6 +61,18 @@ jobs:
           path: pester-windows-pwsh.xml
           if-no-files-found: warn
 
+  linux-cache:
+    name: Linux cache installer
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test and lint the installer
+        run: |
+          bash Tests/linux/install.test.sh
+          shellcheck -S warning linux/install.sh linux/fleet-sccache-server linux/fleet-rustc
+
   # NOTE: A Linux Pester job was tried and surfaced 221 cross-platform bugs in
   # the module (USERPROFILE assumptions, MSVC path resolution, hardcoded \
   # separators). CargoTools is Windows + WSL + Docker by design — fixing all of

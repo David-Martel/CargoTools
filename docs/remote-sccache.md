@@ -409,8 +409,50 @@ Exit codes: `0` (`Ready`), `1` (`Degraded`), `2` (`NotReady`).
    level, restart it when nothing is compiling (`Start-SccacheServer -Force`, with `SCCACHE_SERVER_PORT` set to
    the port the warning names) and check again.
 
-Linux hosts and WSL runners have no CargoTools preflight. Give them a static sccache config only if their
-link to the store is reliable, with `io_timeout_secs = 1`, and accept the penalty above while it is down.
+## Linux hosts
+
+`bash linux/install.sh` makes the same store the default for this user's `cargo` on a Linux host, or in a WSL distribution with
+systemd. It needs no root. `bash linux/install.sh --uninstall` takes away exactly what it added. First copy
+[`linux/stores.example`](../linux/stores.example) to `~/.config/cargotools/stores.env` and name your stores there: this repository
+is public, so real addresses stay on the host.
+
+| Part | What it does |
+|---|---|
+| [`fleet-sccache.service`](../linux/fleet-sccache.service) | runs the user's sccache server on the default port 4226: disk, then Redis, then S3 |
+| [`fleet-sccache-server`](../linux/fleet-sccache-server) | asks each store before the start and leaves out one that does not answer. All settings stay in this process, so no `AWS_*` or `SCCACHE_*` variable reaches a shell |
+| [`fleet-rustc`](../linux/fleet-rustc) | cargo's `rustc-wrapper`: compiles through the cache, and without it when that fails |
+| [`fleetbuild.slice`](../linux/fleetbuild.slice) | gives the compilers a fifth of the default processor share while the user's other services want it. They are children of the server. It does not weigh them against a login session, which systemd keeps elsewhere |
+| `~/.cargo/config.toml` | gets `rustc-wrapper`, `jobs` with half of the processors, and `incremental = false`. A value that is there already stays |
+
+Measured on one Linux host on 2026-12-31 with sccache 0.22.0 and rustc 1.101.0, a small crate with 13 crates to store, each
+run with an empty disk cache and four jobs, on a busy host:
+
+| Case | Result |
+|---|---|
+| first folder | 13 compiled, 13.8 s |
+| second folder | 13 of 13 from Redis, 2.7 s |
+| no store reachable | builds, disk alone |
+| the server is killed while crates compile, six times | builds each time |
+| something that is no sccache holds the port | builds; with sccache itself as the wrapper every build failed |
+
+- **On the host of the store** the LAN addresses do not answer from the host itself, only loopback and the tailnet name do. The
+  file should name loopback first.
+- **No incremental compilation**, because sccache stores no crate that is compiled so. A build after a small edit compiles the whole
+  crate again. Whoever edits one large crate all day sets `incremental = true` in `~/.cargo/config.toml`; dependencies still come
+  from the store.
+- **Not covered:** a server that takes the connection and never answers. The build then waits. `systemctl --user restart
+  fleet-sccache` ends that.
+- **A store that comes back** is used after the next start of the service, not before.
+- A build with a wrapper or a server port of its own, such as a CI runner's or a push relay's, is not touched.
+- The key prefix is `sccache/`. For the reason to use one prefix everywhere see [One prefix](#one-prefix).
+
+Tests: [Tests/linux/install.test.sh](../Tests/linux/install.test.sh), 41 cases with home folders and programs of their own.
+
+## One prefix
+
+A store keeps each result under a prefix, and two prefixes never share one. Some Windows hosts used `cargotools`, other
+builds and the Linux hosts `sccache`. Use `"keyPrefix": "sccache"` in `~/.config/cargotools/sccache-remote.json` on every
+host. The change makes each host's first build ask the store anew; the old entries age out.
 
 ## Store service
 
