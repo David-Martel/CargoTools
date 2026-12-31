@@ -723,6 +723,72 @@ function Resolve-UserScript {
     return $null
 }
 
+function Get-VsInstallStamp {
+    # What the Visual Studio script depends on: which installations there are and when each changed, and which Windows SDKs.
+    # $null when nobody can say; then nothing is kept.
+    $instances = Join-Path $env:ProgramData 'Microsoft\VisualStudio\Packages\_Instances'
+    $states = @(Get-ChildItem -Path "$instances\*\state.json" -File -ErrorAction SilentlyContinue | Sort-Object FullName)
+    if ($states.Count -eq 0) { return $null }
+    $kits = @(Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\Include" -Directory -ErrorAction SilentlyContinue | Sort-Object Name)
+    return (@($states | ForEach-Object { "$($_.Directory.Name)@$($_.LastWriteTimeUtc.Ticks)" }) + @($kits | ForEach-Object Name)) -join '|'
+}
+
+function Get-MsvcEnvCachePath {
+    param([Parameter(Mandatory)][string]$Script, [Parameter(Mandatory)][hashtable]$Arguments)
+    $text = [IO.File]::ReadAllText($Script) + "`n" + (@($Arguments.Keys | Sort-Object | ForEach-Object { "$_=$($Arguments[$_])" }) -join ';')
+    $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($text))).Substring(0, 16)
+    return Join-Path $env:LOCALAPPDATA "CargoTools\msvc-env-$hash.json"
+}
+
+function Restore-MsvcEnv {
+    # Sets what the Visual Studio script set last time. $false when that is unknown, out of date or no longer there.
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Stamp)
+    try {
+        if (-not (Test-Path -LiteralPath $Path)) { return $false }
+        $kept = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json -AsHashtable
+        if ($kept.schema -cne 'cargotools-msvc-env/v1' -or $kept.stamp -cne $Stamp) { return $false }
+        foreach ($folder in $kept.variables.VCToolsInstallDir, @($kept.pathBefore)[0]) {
+            if (-not $folder -or -not (Test-Path -LiteralPath $folder)) { return $false }
+        }
+        $old = $env:PATH
+        foreach ($name in $kept.variables.Keys) { Set-Item -Path "Env:$name" -Value $kept.variables[$name] }
+        $env:__VSCMD_PREINIT_PATH = $old
+        $env:PATH = (@($kept.pathBefore) + $old + @($kept.pathAfter)) -join ';'
+        return $true
+    } catch {
+        Write-Verbose "[msvc] $Path is of no use: $_"
+        return $false
+    }
+}
+
+function Save-MsvcEnv {
+    # Keeps what the script changed, and only that: PATH as the entries that it put before and after the old one.
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Stamp, [Parameter(Mandatory)][hashtable]$Before)
+    $at = $env:PATH.IndexOf($Before['PATH'], [StringComparison]::Ordinal)
+    if ($at -lt 1) { return }
+    $variables = [ordered]@{}
+    foreach ($item in Get-ChildItem Env: | Sort-Object Name) {
+        if ($item.Name -in 'PATH', '__VSCMD_PREINIT_PATH' -or $Before[$item.Name] -ceq $item.Value) { continue }
+        $variables[$item.Name] = $item.Value
+    }
+    $kept = [ordered]@{
+        schema     = 'cargotools-msvc-env/v1'
+        stamp      = $Stamp
+        variables  = $variables
+        pathBefore = @($env:PATH.Substring(0, $at).Split(';', [StringSplitOptions]::RemoveEmptyEntries))
+        pathAfter  = @($env:PATH.Substring($at + $Before['PATH'].Length).Split(';', [StringSplitOptions]::RemoveEmptyEntries))
+    }
+    $new = "$Path.$PID.new"
+    try {
+        $null = New-Item -ItemType Directory -Path (Split-Path $Path) -Force
+        [IO.File]::WriteAllText($new, ($kept | ConvertTo-Json -Depth 4))
+        [IO.File]::Move($new, $Path, $true)
+    } catch {
+        Write-Verbose "[msvc] could not keep the environment in ${Path}: $_"
+        Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Ensure-MsvcEnv {
     if (-not (Test-IsWindows)) { return }
 
@@ -783,7 +849,16 @@ function Ensure-MsvcEnv {
             }
         }
 
-        & $msvcEnv @msvcArgs | Out-Null
+        # The script takes about 5 s, and each session starts anew. Values that the caller has set for the compiler would
+        # end up in the file, so such a session goes the long way.
+        $cache = $stamp = $null
+        if (-not ($env:INCLUDE -or $env:LIB -or $env:LIBPATH -or $env:VSCMD_VER)) { $stamp = Get-VsInstallStamp }
+        if ($stamp) { $cache = Get-MsvcEnvCachePath -Script $msvcEnv -Arguments $msvcArgs }
+        if (-not $cache -or $forceMsvcBootstrap -or -not (Restore-MsvcEnv -Path $cache -Stamp $stamp)) {
+            $before = @{}; foreach ($item in Get-ChildItem Env:) { $before[$item.Name] = $item.Value }
+            & $msvcEnv @msvcArgs | Out-Null
+            if ($cache -and $env:INCLUDE -and $env:LIB) { Save-MsvcEnv -Path $cache -Stamp $stamp -Before $before }
+        }
         $env:CARGOTOOLS_MSVC_ENV_INITIALIZED = '1'
     } catch {
         Write-Warning "Unable to load MSVC environment via ${msvcEnv}: $_"

@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+- **Changed: a session loads the Visual Studio environment from a file.** The Visual Studio script takes about 5 s, and every
+  new session ran it. What it changes is kept now, until an installation of Visual Studio or a Windows SDK changes
+  ([guide](docs/wrappers.md#the-kept-visual-studio-environment)).
 - **Fix: the Linux wrapper passes on every variable.** It ran under dash, which drops names with a hyphen, so a test that uses
   `env!("CARGO_BIN_EXE_my-tool")` did not compile.
 - **New: the shared store as the default on Linux hosts** (`linux/install.sh`). A user service runs the sccache server with disk,

@@ -467,6 +467,22 @@ Consolidated table. For wrapper-specific defaults, see the per-wrapper sections 
 | `CARGO_AUTO_COPY_EXAMPLES` | `1` | Also stage the project's own `examples/` outputs. |
 | `CARGO_AUTO_COPY_EXTRA` | wildcard file names, `;` or `,` separated | Runtime files to stage that no cargo target produces, for example `onnxruntime*.dll` dropped into the profile folder by a build script. See [Auto-copy](#auto-copy). |
 
+### The kept Visual Studio environment
+
+The first wrapper build of a user runs the Visual Studio script and writes what it changed to
+`%LOCALAPPDATA%\CargoTools\msvc-env-<hash>.json`. A later session sets the same values without the script. The file holds only
+what the script changed: no `PATH` of the session, only the entries that go before and after it, and no other variable.
+
+The script runs again, and the file is written anew, when
+
+- an installation of Visual Studio was added, removed or updated, or there is another Windows SDK,
+- the compiler of the file is gone, the file is damaged, or `msvc-env.ps1` has changed,
+- `CARGOTOOLS_FORCE_MSVC_ENV=1` is set.
+
+A session that has `INCLUDE`, `LIB` or `LIBPATH` of its own neither reads nor writes the file.
+
+Tests: [MsvcEnvCache.Tests.ps1](../Tests/MsvcEnvCache.Tests.ps1).
+
 ### Build priority
 
 `CARGOTOOLS_BUILD_PRIORITY` is `BelowNormal` (default), `Idle` or `Normal`. Windows gives a new process the class of its parent
