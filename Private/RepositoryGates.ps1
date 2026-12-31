@@ -190,7 +190,7 @@ function Get-ActiveWorkflow {
             if ($process.ExitCode -ne 0 -or -not $answer.Wait(1000)) { return $null }
             $answers.Add($answer.Result.Trim())
         }
-        $active = if ($answers[0] -ceq 'true') { [string[]]@($answers[1] -split '\r?\n' -ne '') } else { [string[]]@() }
+        [string[]]$active = @(if ($answers[0] -ceq 'true') { $answers[1] -split '\r?\n' -ne '' })
         $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($file))
         [IO.File]::WriteAllLines($file, $active)
         return @{ Active = $active }
