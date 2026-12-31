@@ -520,28 +520,44 @@ Tests: [BuildPriority.Tests.ps1](../Tests/BuildPriority.Tests.ps1).
 #### When the gates run
 
 The gates are `check`, `clippy -D warnings` and `fmt --check` before a build, and nextest and the doctests after it. A plain
-`cargo build` only builds. The first line that applies decides:
+`cargo build` leaves them out only where a workflow is known to run clippy and the tests on every pull request. The first line
+that applies decides:
 
 | Case | Gates |
 |---|---|
 | `cargo build --gates` | yes |
 | `CARGOTOOLS_ENFORCE_QUALITY` is set | as it says |
 | `--release`, `-r`, or a `--profile` other than `dev`, `test` and `*-dev` | yes |
-| the repository asks for them | yes |
-| `cargo build`, `cargo b` | no |
+| a `Cargo.toml` of the repository says `gates = true` or `false` | as it says |
+| an active workflow runs clippy and the tests on every pull request | no |
+| any other `cargo build` or `cargo b` | yes |
 | `check`, `bench` | check, clippy and fmt first, as before |
 
-A repository asks for them in the `Cargo.toml` of its workspace or package. Do that where neither CI nor a pre-push hook runs
-clippy and the tests:
+**The look at the workflows.** The wrapper reads `.github/workflows` and counts only a command that it is sure of. In doubt the
+gates run. It counts a `cargo clippy ... -- -D warnings` and a `cargo test` or `cargo nextest run` that
+
+- run in the folder of this workspace and judge all of it: a filter, `-p` or `--no-run` does not count, nor does an option that the
+  wrapper does not know;
+- run on `pull_request` without `paths` or `types`, with `main`, `master` or a wildcard if there is a list of branches;
+- stand in a job and a step without a condition and without `continue-on-error`. Only the condition that keeps out forks,
+  `always()` and `!cancelled()` are taken. The jobs that it needs must meet the same;
+- stand in the workflow itself. The wrapper does not follow a script, an action or a called workflow, and it leaves out a
+  step with an `if`, a loop or a `cd`, a pipe, `||` or a variable;
+- belong to a workflow that is switched on. A checkout does not show that, so the wrapper asks GitHub through `gh`, at most once a day
+  for a repository and for at most five seconds. Without an answer the gates run.
+
+**The repository's own word.** Where a script or a hook runs clippy and the tests, the look finds nothing. Say so in the
+`Cargo.toml` of the workspace or package; `gates = true` keeps the gates on in any case:
 
 ```toml
 [workspace.metadata.cargotools]   # or [package.metadata.cargotools]
-gates = true
+gates = false                     # just qa runs them, and CI runs just qa
 ```
 
-A build that skipped something names it in one line (on stderr with `--quiet`), and `--llm-output` has the fields `checked`
-and `tested`. Before a push, run `cargo build --gates`, or clippy and the tests by themselves. `cargo-docker` and `cargo-wsl`
-keep their own default: their preflight runs unless `--no-preflight` is given.
+Every build says in one line whether the gates ran and why, with the file that this rests on (on stderr with `--quiet`).
+`--llm-output` has the fields `checked`, `tested`, `gate_reason` and `gate_files`. Before a push, run `cargo build --gates`, or clippy
+and the tests by themselves. `cargo-docker` and `cargo-wsl` keep their own default: their preflight runs unless
+`--no-preflight` is given.
 
 ### rust-analyzer
 

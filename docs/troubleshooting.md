@@ -394,8 +394,9 @@ Causes:
 
 **Symptom:** `cargo build` also runs clippy, `cargo fmt --check` and the tests.
 
-**Cause:** It is a release build, the repository asks for the gates in its `Cargo.toml`, or `CARGOTOOLS_ENFORCE_QUALITY=1` is
-set ([when the gates run](wrappers.md#when-the-gates-run)). They never change a file; only `--fix` and `CARGOTOOLS_AUTO_FIX=1`
+**Cause:** The build says it in its last line. Mostly no workflow of the repository is known to run them on every pull request;
+`gates = false` in the `Cargo.toml` says that something else does ([when the gates run](wrappers.md#when-the-gates-run)). They
+never change a file; only `--fix` and `CARGOTOOLS_AUTO_FIX=1`
 do.
 
 **Turn them off for one session:**
@@ -405,9 +406,9 @@ PS C:\> $env:CARGOTOOLS_ENFORCE_QUALITY = '0'
 PS C:\> cargo build --release
 ```
 
-**Symptom:** "Only built: clippy and fmt and the tests did not run."
+**Symptom:** "Only built: clippy and fmt and the tests did not run (...)."
 
-**Cause:** A plain build only builds. Run `cargo build --gates` before you push.
+**Cause:** The reason stands in the brackets, mostly a workflow that runs them on every pull request. Run `cargo build --gates` before you push.
 
 ## Filing a Bug Report
 

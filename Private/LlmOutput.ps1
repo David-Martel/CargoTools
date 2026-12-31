@@ -431,6 +431,10 @@ function Format-LlmBuildSummary {
     For a build: whether check, clippy and fmt ran and passed. Left out of the JSON when not given.
     .PARAMETER Tested
     For a build: whether the tests ran and passed. Left out of the JSON when not given.
+    .PARAMETER GateReason
+    For a build: why the gates ran or did not run, in words.
+    .PARAMETER GateFiles
+    For a build: the files that the reason rests on, a workflow or a Cargo.toml.
     #>
     [CmdletBinding()]
     param(
@@ -445,7 +449,11 @@ function Format-LlmBuildSummary {
 
         [Nullable[bool]]$Checked,
 
-        [Nullable[bool]]$Tested
+        [Nullable[bool]]$Tested,
+
+        [string]$GateReason,
+
+        [string[]]$GateFiles = @()
     )
 
     $status = if ($ExitCode -eq 0) { 'success' } else { 'failure' }
@@ -459,6 +467,7 @@ function Format-LlmBuildSummary {
     }
     if ($null -ne $Checked) { $summary['checked'] = [bool]$Checked }
     if ($null -ne $Tested) { $summary['tested'] = [bool]$Tested }
+    if ($GateReason) { $summary['gate_reason'] = $GateReason; $summary['gate_files'] = @($GateFiles) }
 
     $json = $summary | ConvertTo-Json -Compress
     Write-Host "CARGO_LLM_STATUS: $json"

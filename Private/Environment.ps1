@@ -1801,9 +1801,10 @@ function Resolve-BundledRustLld {
     try {
         $toolchain = Resolve-CargoToolchain -RustupPath $rustupPath
         if ($toolchain) {
-            $bundledPath = Join-Path $rustupHome "toolchains\$toolchain\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe"
-            if (Test-Path $bundledPath) {
-                return $bundledPath
+            # RUSTUP_TOOLCHAIN may hold the short name (1.101.0, stable); the folder always has the host in its name.
+            foreach ($name in $toolchain, "$toolchain-x86_64-pc-windows-msvc") {
+                $bundledPath = Join-Path $rustupHome "toolchains\$name\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe"
+                if (Test-Path $bundledPath) { return $bundledPath }
             }
         }
     } catch {

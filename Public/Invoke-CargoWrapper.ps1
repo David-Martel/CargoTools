@@ -114,7 +114,7 @@ PowerShell resolves '-p' as an ambiguous prefix of common parameters (-PipelineV
         Write-Host '  - project-local target/ output by default' -ForegroundColor Gray
         Write-Host '  - queued top-level cargo execution to prevent contention storms' -ForegroundColor Gray
         Write-Host '  - sccache port: dynamically selected outside Windows excluded ranges' -ForegroundColor Gray
-        Write-Host '  - build only builds; --release also runs the gates (check + clippy + fmt --check, then nextest + doctests)' -ForegroundColor Gray
+        Write-Host '  - build runs the gates (check + clippy + fmt --check, then nextest + doctests) unless a workflow does on every pull request' -ForegroundColor Gray
         Write-Host '  - bench and check run the gates (check + clippy + fmt --check) first; fixes are opt-in' -ForegroundColor Gray
         Write-Host ''
         Write-Host 'Passthrough mode:' -ForegroundColor Yellow
@@ -158,7 +158,7 @@ PowerShell resolves '-p' as an ambiguous prefix of common parameters (-PipelineV
         Write-Host '  CARGO_RELEASE_LTO=1             Enable thin LTO for release builds' -ForegroundColor Gray
         Write-Host '  CARGO_VERBOSITY=llm             Enable JSON output for LLM agents' -ForegroundColor Gray
         Write-Host '  CARGOTOOLS_RUST_TOOLCHAIN=<toolchain>  Pin wrapper rustup toolchain' -ForegroundColor Gray
-        Write-Host '  CARGOTOOLS_ENFORCE_QUALITY=1|0  The gates for every command, or for none (default: not for a plain build; never mutates source)' -ForegroundColor Gray
+        Write-Host '  CARGOTOOLS_ENFORCE_QUALITY=1|0  The gates for every command, or for none (default: not for a plain build that a workflow checks; never mutates source)' -ForegroundColor Gray
         Write-Host '  CARGOTOOLS_AUTO_FIX=1|0         Opt in to automatic clippy --fix + fmt (mutates source; default: 0)' -ForegroundColor Gray
         Write-Host '  CARGOTOOLS_RUN_TESTS_AFTER_BUILD=1|0  nextest after a build (default: with the gates)' -ForegroundColor Gray
         Write-Host '  CARGOTOOLS_RUN_DOCTESTS_AFTER_BUILD=1|0 doctests after a build (default: with the gates)' -ForegroundColor Gray
@@ -454,7 +454,8 @@ PowerShell resolves '-p' as an ambiguous prefix of common parameters (-PipelineV
         $passThrough[$passThrough.IndexOf('b')] = 'build'
     }
     $isBuild = $primaryCmd -eq 'build'
-    $enforceQuality = Test-QualityGate -ArgsList $passThrough.ToArray() -Requested $gatesRequested
+    $gate = Resolve-QualityGate -ArgsList $passThrough.ToArray() -Requested $gatesRequested
+    $enforceQuality = $gate.Run
     $runPostBuildNextest = if ($env:CARGOTOOLS_RUN_TESTS_AFTER_BUILD) {
         Test-Truthy $env:CARGOTOOLS_RUN_TESTS_AFTER_BUILD
     } else {
@@ -911,16 +912,17 @@ PowerShell resolves '-p' as an ambiguous prefix of common parameters (-PipelineV
                     Write-CargoBuildPhase -Phase 'PostBuild' -Complete
                 }
 
-                # A build says what it did not look at, also with --quiet: then on stderr, where cargo writes its own lines.
+                # A build says whether the gates ran and why, also with --quiet: then on stderr, where cargo writes its own lines.
                 $judged = @{}
                 if ($isBuild) {
                     $judged = @{ Checked = [bool]$checked; Tested = [bool]($primaryCmd -eq 'build' -and $runPostBuildNextest) }
                     $missing = @(if (-not $judged.Checked) { 'clippy and fmt' }; if (-not $judged.Tested) { 'the tests' })
-                    if ($missing.Count) {
-                        $notice = "Only built: $($missing -join ' and ') did not run. Before a push: cargo build --gates"
-                        if ((Get-CargoVerbosity) -ge 1) { Write-CargoStatus -Phase 'Build' -Message $notice -Type 'Warning' }
-                        else { [Console]::Error.WriteLine($notice) }
-                    }
+                    $why = if ($gate.Run -and $missing.Count) { 'switched off by an option or a variable' } else { $gate.Why }
+                    $judged.GateReason = $why; $judged.GateFiles = $gate.Files
+                    $notice = if ($missing.Count) { "Only built: $($missing -join ' and ') did not run ($why). To run them here: cargo build --gates" }
+                    else { "Built, and clippy, fmt and the tests ran ($why)." }
+                    if ((Get-CargoVerbosity) -ge 1) { Write-CargoStatus -Phase 'Build' -Message $notice -Type $(if ($missing.Count) { 'Warning' } else { 'Info' }) }
+                    else { [Console]::Error.WriteLine($notice) }
                 }
 
                 # LLM build summary
