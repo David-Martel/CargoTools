@@ -101,6 +101,8 @@ as 2; wrap --crate-name "a b"; check "a cache that fails costs the compile nothi
 as 1; wrap --crate-name x; check "an error in the code stays one, and is not compiled twice (the control)" '[ $rc = 1 ] && ! grep -q "^rustc" <<< "$out"'
 rm "$H/.cargo/bin/sccache"; wrap --crate-name x; check "no sccache: rustc alone" '[ $rc = 0 ] && [ "$out" = "rustc --crate-name x" ]'
 
+check "the slice of the compilers has no parent of its own, and the service names it" '[ -e "$root/linux/fleetbuild.slice" ] && grep -qx "Slice=fleetbuild.slice" "$root/linux/fleet-sccache.service"'
+
 serve() { # REDIS S3: the server script with a stand-in sccache; what the shell held of other stores must not get through
   out=$(env -i HOME="$H" PATH=/usr/bin:/bin FLEET_SCCACHE_REDIS="$1" FLEET_SCCACHE_S3="$2" SCCACHE_GHA_ENABLED=true SCCACHE_REDIS_PASSWORD=x AWS_SESSION_TOKEN=x \
     timeout 20 bash "$root/linux/fleet-sccache-server" 2>&1); rc=$?; }

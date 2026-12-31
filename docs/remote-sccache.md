@@ -421,7 +421,7 @@ is public, so real addresses stay on the host.
 | [`fleet-sccache.service`](../linux/fleet-sccache.service) | runs the user's sccache server on the default port 4226: disk, then Redis, then S3 |
 | [`fleet-sccache-server`](../linux/fleet-sccache-server) | asks each store before the start and leaves out one that does not answer. All settings stay in this process, so no `AWS_*` or `SCCACHE_*` variable reaches a shell |
 | [`fleet-rustc`](../linux/fleet-rustc) | cargo's `rustc-wrapper`: compiles through the cache, and without it when that fails |
-| [`fleet-build.slice`](../linux/fleet-build.slice) | gives the compilers a fifth of the default processor share while others want it. They are children of the server |
+| [`fleetbuild.slice`](../linux/fleetbuild.slice) | gives the compilers a fifth of the default processor share while the user's other services want it. They are children of the server. It does not weigh them against a login session, which systemd keeps elsewhere |
 | `~/.cargo/config.toml` | gets `rustc-wrapper`, `jobs` with half of the processors, and `incremental = false`. A value that is there already stays |
 
 Measured on one Linux host on 2026-12-31 with sccache 0.22.0 and rustc 1.101.0, a small crate with 13 crates to store, each
@@ -446,7 +446,7 @@ run with an empty disk cache and four jobs, on a busy host:
 - A build with a wrapper or a server port of its own, such as a CI runner's or a push relay's, is not touched.
 - The key prefix is `sccache/`. For the reason to use one prefix everywhere see [One prefix](#one-prefix).
 
-Tests: [Tests/linux/install.test.sh](../Tests/linux/install.test.sh), 40 cases with home folders and programs of their own.
+Tests: [Tests/linux/install.test.sh](../Tests/linux/install.test.sh), 41 cases with home folders and programs of their own.
 
 ## One prefix
 

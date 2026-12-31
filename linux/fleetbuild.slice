@@ -1,0 +1,7 @@
+# Compilers of this user get a fifth of the default share when other user services want the processor, and all of it when
+# nobody does. No hyphen in the name: `a-b.slice` lies below `a.slice`, and a weight counts only among neighbours.
+[Unit]
+Description=Compilers of this user, below other work
+
+[Slice]
+CPUWeight=20

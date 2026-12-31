@@ -26,7 +26,7 @@ put_back() {
   systemctl --user disable --now fleet-sccache.service >/dev/null 2>&1
   [ ! -e "$config" ] || sed -i --follow-symlinks "/$mark\$/d" "$config" # our lines only: the user may have edited the file since
   [ -n "$(sed -E '/^(\[build\])?$/d' "$config" 2>/dev/null)" ] || rm -f "$config" # nothing but our empty section is left
-  rm -f "$units/fleet-sccache.service" "$units/fleet-build.slice" "$lib/fleet-sccache-server" "$lib/fleet-rustc" "$lib/host.env"
+  rm -f "$units/fleet-sccache.service" "$units/fleetbuild.slice" "$lib/fleet-sccache-server" "$lib/fleet-rustc" "$lib/host.env"
   rmdir "$lib" 2>/dev/null
   systemctl --user daemon-reload
 }
@@ -54,7 +54,7 @@ fi
 mkdir -p "$lib" "$units" "$cargo_home"
 install -m 755 "$here/fleet-sccache-server" "$here/fleet-rustc" "$lib/" || exit 1
 printf 'FLEET_SCCACHE_PROGRAM="%s"\nFLEET_CARGO_HOME="%s"\n' "$sccache" "$cargo_home" > "$lib/host.env" || exit 1
-install -m 644 "$here/fleet-sccache.service" "$here/fleet-build.slice" "$units/" || exit 1
+install -m 644 "$here/fleet-sccache.service" "$here/fleetbuild.slice" "$units/" || exit 1
 had=; [ ! -e "$config" ] || had=$(cat "$config"; echo x) # as it is now, for an installation that fails
 touch "$config" || exit 1
 
