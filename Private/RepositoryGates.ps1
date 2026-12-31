@@ -67,6 +67,8 @@ function Get-EnforcedStatement {
                 if ($part -match '^\s*(\.|source|exec|eval|alias|if|then|else|fi|for|foreach|do|while|until|case|switch|function|try|trap|cd|chdir|pushd|popd|sl|Set-Location|exit|return|break|kill|set\s+\+\S*|\$\w*(ErrorAction|LASTEXITCODE)\w*)(\s|$)') { return }
             }
             $last = $i -eq $lines.Count - 1 -and $j -eq $statements.Count - 1
+            # Behind || a failure is forgiven, and behind a single & it is never seen.
+            if ($statements[$j] -match '\|\||(?<!&)&(?!&)') { continue }
             [string[]]$parts = $statements[$j] -split '&&'
             if ($last -or ($StopsAtError -and $parts.Count -eq 1)) { $sure.AddRange($parts) }
         }

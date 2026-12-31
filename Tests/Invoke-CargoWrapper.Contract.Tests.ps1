@@ -657,7 +657,7 @@ Describe 'A build only builds' {
             if (-not $Unchecked) {
                 $null = New-Item -ItemType Directory -Force -Path (Join-Path $root '.github/workflows')
                 Set-Content -LiteralPath (Join-Path $root '.github/workflows/ci.yml') -Value @(
-                    'on: pull_request', 'jobs:', '  rust:', '    steps:', '      - run: |',
+                    'on: pull_request', 'jobs:', '  rust:', '    runs-on: ubuntu-latest', '    steps:', '      - run: |',
                     '          cargo clippy --workspace -- -D warnings', '          cargo test --workspace')
             }
             $root

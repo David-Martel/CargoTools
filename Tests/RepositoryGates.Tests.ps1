@@ -91,6 +91,8 @@ Describe 'Find-RepositoryGate' {
         @{ Case = 'the command only in a name'; Old = 'run: cargo clippy --workspace --all-targets -- -D warnings'; New = "run: 'true'`n      - name: cargo clippy --workspace -- -D warnings" }
         @{ Case = 'the command only printed'; Old = 'cargo test --workspace'; New = 'echo cargo test --workspace' }
         @{ Case = 'a failure that is swallowed'; Old = 'cargo test --workspace --locked'; New = 'cargo test --workspace --locked || true' }
+        @{ Case = 'a failure that is swallowed behind a chain'; Old = 'cargo test --workspace --locked'; New = 'cargo test --workspace && echo passed || true' }
+        @{ Case = 'a chain in the background'; Old = 'cargo test --workspace --locked'; New = 'cargo test --workspace && echo passed &' }
         @{ Case = 'a pipe'; Old = 'cargo test --workspace --locked'; New = 'cargo test --workspace --locked | tee log' }
         @{ Case = 'an early end of the script'; Old = 'cargo fmt --check'; New = 'exit 0' }
         @{ Case = 'an if in the script'; Old = 'cargo fmt --check'; New = 'if [ -z "$X" ]; then' }
