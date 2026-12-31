@@ -168,6 +168,41 @@ PS C:\> .\tools\Measure-SharedCache.ps1 -Name try1 -LockFile C:\path\to\try1.loc
 - **What it does not show.** The crate has no cargo config of its own, so flags or a linker that a real project sets stay
   unseen. It measures wrapper builds only: a direct `cargo` call also passes the host's own `CARGO_*` variables to rustc.
 
+### What still split the keys (measured 2026-12-31)
+
+The test was `Measure-SharedCache.ps1` through the installed wrapper 0.9.2 with sccache 0.22.0 and an empty disk cache on each
+host; 6 crates can be stored. The first host of each comparison compiled, the second one asked the store:
+
+| First host | Second host | rustc | Settings of the second host | From the store |
+|---|---|---|---|---:|
+| dtm-super-nuc | dtm-work | 1.100.1 on both | its own | 6 of 6 |
+| dtm-super-nuc | dtm-p1gen7 | 1.100.1 and 1.101.0 | its own | 0 of 6 |
+| dtm-work | dtm-p1gen7 | 1.101.0 on both | its own | 0 of 6 |
+| dtm-work | dtm-p1gen7 | 1.101.0 on both | without the three below | 6 of 6 |
+| dtm-work | dtm-p1gen7 | 1.101.0 on both | only the rustflag `/DEBUG:FULL` | 0 of 6 |
+| dtm-work | dtm-p1gen7 | 1.101.0 on both | only its `[profile.dev]`, `[profile.test]` and `[profile.dev.package]` sections | 0 of 6 |
+| dtm-work | dtm-p1gen7 | 1.101.0 on both | only `CARGO_USE_LLD=0` | 0 of 6 |
+
+So one difference is enough, and a host shares nothing until all of them are gone. Other jobs, forced `SCCACHE_*` entries and
+another `CARGO_HOME` did not matter. What follows from it:
+
+- **One Rust version.** `stable` moves on each host at another time. Until all have moved, the hosts share nothing.
+- **`Initialize-RustDefaults -Scope Cargo` removes the two profiles and the rustflag** from `$CARGO_HOME/config.toml` when they are
+  exactly the old hand-written ones, like the [legacy overrides](#legacy-dev-profile-overrides), and saves them in the same file.
+  rustc asks the MSVC linker for debug information by itself. A `[profile.release]` stays: it decides what a released program is.
+- **`CARGO_USE_LLD=0` is a user variable**, which the function does not touch. Remove it on the host. Then wrapper builds take
+  `rust-lld`.
+- **`Test-CargoRemoteReadiness` names all of these**, except another Rust version, as reasons why a host shares nothing.
+
+These numbers say that the keys agree. They do not say how much a real project gets: nobody else may have compiled its crates.
+
+### One key for a direct cargo call
+
+sccache puts nearly every `CARGO_*` variable into the key. The wrapper hides its own switches (`CARGO_PREFLIGHT_*`, `CARGO_USE_*`,
+`CARGO_ROUTE_*` and others) from cargo. A direct `cargo` call does not, so a host that has set them for good gets keys of its own.
+The managed `[env]` therefore gives rustc one fixed value for each. cargo and the wrapper still read the host's own values. A
+switch that is missing from `Get-ManagedCargoEnvDefaults` splits the key again. Each host's cache starts cold once after the change.
+
 ### What the fleet shares today (measured 2026-12-11)
 
 The test was `sentinel-utils/rust/sentinel_merge_train` (25 Rust units) at one commit, built with sccache 0.21.0 and

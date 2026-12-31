@@ -159,6 +159,15 @@ function Get-CargoConfigKeyAudit {
                 $findings.Add("Absolute linker path '$val' in $full breaks cross-host sccache key sharing (prefer 'rust-lld')")
             }
         }
+        foreach ($m in [regex]::Matches($text, '(?m)^\s*\[(?<s>profile\.(dev|test|release|bench)(\.[^\]]+)?)\]')) {
+            $findings.Add("[$($m.Groups['s'].Value)] in $full outranks every project's own profile and splits this host's sccache keys from the others")
+        }
+        if ($text -match '(?ms)^\s*\[(build|target\.x86_64-pc-windows-msvc)\][^\[]*?^\s*rustflags\s*=') {
+            $findings.Add("rustflags in [$($Matches[1])] of $full are part of every sccache key; a host without them shares nothing with this one")
+        }
+    }
+    if ($env:CARGO_USE_LLD -and -not (Test-Truthy $env:CARGO_USE_LLD)) {
+        $findings.Add("CARGO_USE_LLD=$env:CARGO_USE_LLD is set; wrapper builds then name this host's own link.exe by its path, so no other host shares their crates")
     }
     if ($seen.Count -gt 1) {
         $findings.Add("Multiple Cargo config files active: $(@($seen) -join ', ') (risk of duplicated rustflags or conflicting ports)")

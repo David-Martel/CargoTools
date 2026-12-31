@@ -9,15 +9,16 @@ Clippy defaults omit msrv so each package can set rust-version in Cargo.toml. Ea
 added a global msrv of 1.75.0. Review that line in ~/.clippy.toml and remove it if unintended.
 An existing msrv is preserved because the file can contain deliberate user settings.
 Use -Force to overwrite all values. Two exceptions: a linker that an earlier CargoTools wrote becomes `rust-lld`
-(see docs/remote-sccache.md), and the legacy dev-profile dependency overrides are removed
-from the cargo config when they hold exactly their old values (see -KeepLegacyDevProfile).
+(see docs/remote-sccache.md), and the legacy dev-profile dependency overrides, dev and test profiles and the rustflag
+/DEBUG:FULL are removed from the cargo config when they hold exactly their old values (see -KeepLegacyDevProfile).
 .PARAMETER Scope
 Which configs to generate: All, Cargo, Rustfmt, or Clippy.
 .PARAMETER Force
 Overwrite existing values instead of merging (only adds missing keys by default).
 .PARAMETER KeepLegacyDevProfile
 Keep the legacy dev-profile dependency overrides (`[profile.dev.package."*"] opt-level = 2, debug = false` and
-`opt-level = 3` for syn, quote and proc-macro2). By default they are removed, and the removed sections are
+`opt-level = 3` for syn, quote and proc-macro2), the `[profile.dev]` and `[profile.test]` of the same configs and their
+rustflag /DEBUG:FULL. By default they are removed, and the removed sections are
 saved once to `config.toml.legacy-dev-profile.toml` next to the config so they can be pasted back.
 .PARAMETER PassThru
 Return generated config objects instead of just writing files.
@@ -73,7 +74,7 @@ Initialize-RustDefaults -PassThru
                 # Keep what was removed, once: a later run must not replace the first copy with an empty one.
                 $restoreTarget = "$cargoConfigPath.legacy-dev-profile.toml"
                 if (-not (Test-Path -LiteralPath $restoreTarget)) {
-                    $restoreHeader = "Removed by CargoTools Initialize-RustDefaults from $cargoConfigPath.`nTo restore, paste these sections back into that file, then run Initialize-RustDefaults with -KeepLegacyDevProfile."
+                    $restoreHeader = "Removed by CargoTools Initialize-RustDefaults from $cargoConfigPath.`nTo restore, paste these sections back into that file (rustflags into the [target] section that is there), then run Initialize-RustDefaults with -KeepLegacyDevProfile."
                     # Any failure here must stop the run before config.toml is rewritten, or the removed sections
                     # would exist nowhere but config.toml.bak. Rethrowing from catch ends the whole function.
                     try {

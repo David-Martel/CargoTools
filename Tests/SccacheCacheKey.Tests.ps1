@@ -126,6 +126,45 @@ Describe 'Add-CargoTargetDirArg' {
     }
 }
 
+Describe 'One key for a direct cargo call' {
+    # Protects: a `cargo` call without the wrapper on a host that has CargoTools' switches in its user environment.
+    # Detects: a switch that reaches rustc with the host's own value: dtm-p1gen7 has 13 of them set for good and
+    # dtm-super-nuc none, so no compile of one was found by the other. CARGO_NOBODY_LISTED is the control: it gets through.
+    It 'gives rustc the same switches whatever the host has set' {
+        $cargo = Get-Command cargo.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $cargo) { Set-ItResult -Skipped -Because 'cargo is not installed'; return }
+        $managed = & $script:CargoModule { Get-ManagedCargoEnvDefaults }
+        $switches = @($managed.Keys | Where-Object { $_ -match $script:PrivateEnvPattern })
+        $switches.Count | Should -BeGreaterThan 10
+        $crate = Join-Path $TestDrive 'probe'
+        $null = New-Item -ItemType Directory -Force (Join-Path $crate 'src'), (Join-Path $crate '.cargo')
+        $lines = @('[env]') + @($switches | ForEach-Object { "$_ = $(& $script:CargoModule { param($v) New-CargoEnvInlineTable -Value $v } $managed[$_])" })
+        [IO.File]::WriteAllLines((Join-Path $crate '.cargo/config.toml'), $lines)
+        [IO.File]::WriteAllText((Join-Path $crate 'Cargo.toml'), "[package]`nname = `"probe`"`nversion = `"0.1.0`"`nedition = `"2021`"`n[workspace]`n")
+        $asks = @($switches + 'CARGO_NOBODY_LISTED' | ForEach-Object { "const _: Option<&str> = option_env!(`"$_`");" })
+        [IO.File]::WriteAllLines((Join-Path $crate 'src/lib.rs'), $asks)
+        # A stand-in for rustc's wrapper writes down what rustc is given, then runs it.
+        $seen = Join-Path $TestDrive 'seen.txt'
+        [IO.File]::WriteAllText((Join-Path $crate 'wrap.cmd'), "@echo off`r`nset CARGO_ >> `"$seen`"`r`n%*`r`n")
+        $read = {
+            param([string]$Value, [string]$Case)
+            foreach ($name in $switches + 'CARGO_NOBODY_LISTED') { Set-TestEnvVariable -Name $name -Value $Value }
+            Set-TestEnvVariable -Name 'RUSTC_WRAPPER' -Value (Join-Path $crate 'wrap.cmd')
+            if (Test-Path $seen) { Remove-Item $seen }
+            Push-Location $crate
+            try { $said = & $cargo.Source check --offline --target-dir (Join-Path $TestDrive $Case) 2>&1 | Out-String } finally { Pop-Location }
+            $LASTEXITCODE | Should -Be 0 -Because $said
+            $all = @(Get-Content $seen | Select-String '^(CARGO_[A-Z_0-9]+)=(.*)$' | ForEach-Object { $_.Matches[0].Groups[0].Value } | Sort-Object -Unique)
+            @{ Switches = @($all | Where-Object { ($_ -split '=')[0] -in $switches }); Control = @($all | Where-Object { $_ -like 'CARGO_NOBODY_LISTED=*' }) }
+        }
+        $bare = & $read $null 'bare'
+        $busy = & $read 'of this host' 'busy'
+        $busy.Switches | Should -Be $bare.Switches
+        $bare.Control.Count | Should -Be 0
+        $busy.Control | Should -Be @('CARGO_NOBODY_LISTED=of this host')
+    }
+}
+
 Describe 'Invoke-RustupCargo' {
     BeforeEach {
         # A stand-in for `rustup run <toolchain> cargo ...`: it records what cargo would be given.
