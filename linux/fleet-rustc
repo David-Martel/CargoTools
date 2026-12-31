@@ -1,4 +1,5 @@
-#!/bin/sh
+#!/bin/bash
+# bash, not sh: dash drops variables whose names it cannot use, such as cargo's CARGO_BIN_EXE_my-tool.
 # cargo's rustc-wrapper: `fleet-rustc RUSTC ARGUMENTS...` compiles through the cache, and without it when that fails.
 # Named directly as the wrapper, sccache fails every build as soon as its port is held by something that is no sccache
 # (measured on 2026-12-31): cargo's first question, `rustc -vV`, goes through the wrapper too.

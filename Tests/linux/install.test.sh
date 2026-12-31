@@ -58,7 +58,7 @@ check "a user who wants incremental compilation keeps it" '[ $rc = 0 ] && [ "$(C
 fresh elsewhere; mkdir -p "$H/other home/bin"; mv "$H/.cargo/bin/sccache" "$H/other home/bin/"; rm -r "$H/.cargo"
 out=$(env -i HOME="$H" CARGO_HOME="$H/other home" PATH="$H/bin:/usr/bin:/bin" bash "$root/linux/install.sh" 2>&1); rc=$?
 check "another cargo home: installed, and recorded for the service" '[ $rc = 0 ] && grep -qxF "FLEET_SCCACHE_PROGRAM=\"$H/other home/bin/sccache\"" "$H/.local/lib/fleet-sccache/host.env"'
-rm "$H/calls"; env -i HOME="$H" PATH=/usr/bin:/bin sh "$H/.local/lib/fleet-sccache/fleet-rustc" rustc --crate-name x
+rm "$H/calls"; env -i HOME="$H" PATH=/usr/bin:/bin "$H/.local/lib/fleet-sccache/fleet-rustc" rustc --crate-name x
 check "the wrapper uses that sccache without CARGO_HOME" 'grep -qx "sccache rustc --crate-name x" "$H/calls"'
 env -i HOME="$H" PATH=/usr/bin:/bin bash -c 'set -a; . "$HOME/.local/lib/fleet-sccache/host.env"; exec "$HOME/.local/lib/fleet-sccache/fleet-sccache-server"' > /dev/null
 check "the server too, and it leaves that home out of the keys" 'grep -qxF "SCCACHE_BASEDIRS=$H/other home" "$H/env"'
@@ -92,13 +92,18 @@ check "no way to see who uses the port: refused before anything is written" '[ $
 fresh none; rm "$H/.cargo/bin/sccache"; go; check "no sccache: refused before anything is written" '[ $rc = 2 ] && [ ! -e "$H/.cargo/config.toml" ]'
 fresh two; : > "$H/.cargo/config"; go; check "a second config file that wins: refused" '[ $rc = 2 ] && [ ! -e "$H/.cargo/config.toml" ]'
 
-wrap() { out=$(env -i HOME="$H" PATH=/usr/bin:/bin sh "$root/linux/fleet-rustc" "$H/rustc" "$@" 2>&1); rc=$?; }
+wrap() { out=$(env -i HOME="$H" PATH=/usr/bin:/bin "$root/linux/fleet-rustc" "$H/rustc" "$@" 2>&1); rc=$?; }
 fresh wrapper; printf '#!/bin/sh\necho "rustc $*"\n' > "$H/rustc"; chmod +x "$H/rustc"
 as() { printf '#!/bin/sh\necho "cached $*"; exit %s\n' "$1" > "$H/.cargo/bin/sccache"; }
 as 0; wrap --crate-name x; check "a compile goes through the cache" '[ $rc = 0 ] && [ "$out" = "cached $H/rustc --crate-name x" ]'
 wrap -vV; check "the first question of cargo does not" '[ $rc = 0 ] && [ "$out" = "rustc -vV" ]'
 as 2; wrap --crate-name "a b"; check "a cache that fails costs the compile nothing but time" '[ $rc = 0 ] && grep -q "^rustc --crate-name a b$" <<< "$out"'
 as 1; wrap --crate-name x; check "an error in the code stays one, and is not compiled twice (the control)" '[ $rc = 1 ] && ! grep -q "^rustc" <<< "$out"'
+# Detects: a wrapper that runs under dash, which drops each variable whose name is no shell name. cargo hands a test the path of
+# its program as CARGO_BIN_EXE_<name>, often with hyphens, and that test did not compile any more (2026-12-31).
+printf '#!/bin/bash\nenv > "%s/env"; exit 2\n' "$H" > "$H/.cargo/bin/sccache"; cp "$H/.cargo/bin/sccache" "$H/rustc2"; sed -i "s|/env\"; exit 2|/env2\"|" "$H/rustc2"
+env -i HOME="$H" PATH=/usr/bin:/bin 'CARGO_BIN_EXE_my-tool.x=/p' "$root/linux/fleet-rustc" "$H/rustc2" --crate-name x 2> /dev/null
+check "a variable with a hyphen in its name reaches the cache and rustc" 'grep -qxF "CARGO_BIN_EXE_my-tool.x=/p" "$H/env" && grep -qxF "CARGO_BIN_EXE_my-tool.x=/p" "$H/env2"'
 rm "$H/.cargo/bin/sccache"; wrap --crate-name x; check "no sccache: rustc alone" '[ $rc = 0 ] && [ "$out" = "rustc --crate-name x" ]'
 
 check "the slice of the compilers has no parent of its own, and the service names it" '[ -e "$root/linux/fleetbuild.slice" ] && grep -qx "Slice=fleetbuild.slice" "$root/linux/fleet-sccache.service"'

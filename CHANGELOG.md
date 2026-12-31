@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- **Fix: the Linux wrapper passes on every variable.** It ran under dash, which drops names with a hyphen, so a test that uses
+  `env!("CARGO_BIN_EXE_my-tool")` did not compile.
 - **New: the shared store as the default on Linux hosts** (`linux/install.sh`). A user service runs the sccache server with disk,
   Redis and S3, and `~/.cargo/config.toml` names a wrapper that compiles without the cache when that fails. Half of the
   processors are used as jobs, below other work. `--uninstall` removes exactly what it added
