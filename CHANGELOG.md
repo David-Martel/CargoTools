@@ -11,7 +11,8 @@
 - **New: `tools/Measure-SharedCache.ps1`** measures what wrapper builds get from the compiler cache in a second folder and
   on a second host: hits of the disk and of the store, misses, crates that cargo compiled again, and the linker. It uses a
   server, a disk cache and a store prefix of its own and leaves the host as it was
-  ([guide](docs/remote-sccache.md#measure-what-two-hosts-share)).
+  ([guide](docs/remote-sccache.md#measure-what-two-hosts-share)). It also reports the processor seconds of each build,
+  which say what a hit saves also on a busy host.
 - **Changed: one linker name on every Windows host.** The managed cargo config and the wrapper now name `rust-lld`, the
   linker of the Rust toolchain itself, instead of `lld-link` or a full path. The linker is part of sccache's key, so
   hosts with different names never shared a compiled crate. `Initialize-RustDefaults` replaces a linker that an earlier

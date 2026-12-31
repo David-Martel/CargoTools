@@ -14,7 +14,9 @@ settings. This script builds one small generated crate with a few dependencies t
                   a change of the module or of a setting.
 
 For each build it reports the exit code, the hits of the disk level and of the store, the misses, how many crates cargo
-compiled or found fresh, and the linker that rustc was given.
+compiled or found fresh, the linker that rustc was given, and the processor seconds. Those are the user and kernel time of
+everything that the build started, the compilers under the sccache server included, so they say what a hit saves also on a
+busy host. On Windows only; elsewhere the column is empty.
 
 It leaves the host as it was. The module is loaded by its path. The sccache server, its port, its disk cache and its
 settings belong to the run, and the server is stopped at the end. Entries in the store carry the prefix
@@ -24,7 +26,7 @@ config may name is read by the module as in every build; the settings generated 
 To compare two versions of the module: two runs with one -Name and another -Module and -Label.
 To compare two hosts: run it on the first host, copy <Root>\<Name>.lock to the second one, and run it there with the
 same -Name and -Label and with -LockFile. Hits of the store in first-folder are then compiles of the first host.
-Times are printed but prove little on a busy host.
+The seconds on the clock are printed too, but prove little on a busy host.
 
 .PARAMETER Module
 Folder of the CargoTools checkout to measure. Default: the checkout that holds this script.
@@ -96,6 +98,36 @@ function Get-ForcedServerPort([string]$Folder) {
     }
 }
 
+function Start-ProcessorCount {
+    # A job object adds up the time of all its processes, ended ones included. This session joins it, so everything that it
+    # starts from here on belongs to it: rustc is a child of the sccache server, not of cargo.
+    if (-not $IsWindows) { return }
+    if (-not ('CargoTools.MeasureJob' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System; using System.ComponentModel; using System.Runtime.InteropServices;
+namespace CargoTools { public static class MeasureJob {
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateJobObjectW(IntPtr security, string name);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern bool QueryInformationJobObject(IntPtr job, int what, long[] into, int size, IntPtr returned);
+  [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+  static IntPtr job;
+  public static void Join() {
+    if (job != IntPtr.Zero) return;
+    IntPtr made = CreateJobObjectW(IntPtr.Zero, null);
+    if (made == IntPtr.Zero || !AssignProcessToJobObject(made, GetCurrentProcess())) throw new Win32Exception();
+    job = made; }
+  public static double Seconds() {
+    // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION: user and kernel time of all processes in 100 ns come first, 48 bytes in all.
+    long[] accounting = new long[6];
+    if (!QueryInformationJobObject(job, 1, accounting, 48, IntPtr.Zero)) throw new Win32Exception();
+    return (accounting[0] + accounting[1]) / 1e7; } } }
+'@
+    }
+    [CargoTools.MeasureJob]::Join()
+}
+
+function Get-ProcessorSeconds { if ($IsWindows) { [CargoTools.MeasureJob]::Seconds() } }
+
 function Get-CacheCount {
     $report = & sccache --show-stats --stats-format json | ConvertFrom-Json
     $sum = { param($Counter) [int]($Counter.counts.PSObject.Properties.Value | Measure-Object -Sum).Sum }
@@ -113,10 +145,12 @@ function Invoke-MeasuredBuild([string]$Build, [string]$Folder, [string]$Output) 
     $command = "`$ErrorActionPreference = 'Stop'; Import-Module '$($manifest.Replace("'", "''"))' -Force; " +
         "'measured module: ' + (Get-Command Invoke-CargoWrapper).Module.ModuleBase; `$ErrorActionPreference = 'Continue'; " +
         "Invoke-CargoWrapper $wrapperArguments; exit `$LASTEXITCODE"
+    $processor = Get-ProcessorSeconds
     $clock = [Diagnostics.Stopwatch]::StartNew()
     Push-Location -LiteralPath $Folder
     try { & pwsh -NoLogo -NoProfile -Command $command *> $log; $exit = $LASTEXITCODE } finally { Pop-Location }
     $seconds = [math]::Round($clock.Elapsed.TotalSeconds, 1)
+    $processor = if ($null -ne $processor) { [math]::Round((Get-ProcessorSeconds) - $processor, 1) }
     $text = [IO.File]::ReadAllText($log)
     if (-not $text.Contains("measured module: $(Split-Path -Parent $manifest)")) { throw "$Build did not run the module in $Module, see $log" }
     $now = Get-CacheCount
@@ -125,7 +159,7 @@ function Invoke-MeasuredBuild([string]$Build, [string]$Folder, [string]$Output) 
     # cargo quotes a path with a space for the shell it was started from: "..." or '...'.
     $linkers = [regex]::Matches($text, '-C (?:(["''])linker=(.+?)\1|linker=(\S+))') | ForEach-Object { $_.Groups[2].Value + $_.Groups[3].Value } | Sort-Object -Unique
     [pscustomobject][ordered]@{
-        build = $Build; exit = $exit; seconds = $seconds
+        build = $Build; exit = $exit; seconds = $seconds; processor_seconds = $processor
         store_hits = $now.Store - $script:counted.Store; disk_hits = $now.Disk - $script:counted.Disk; misses = $now.Misses - $script:counted.Misses
         compiled = [regex]::Matches($text, '(?m)^\s*Running `').Count; fresh = [regex]::Matches($text, '(?m)^\s*Fresh ').Count
         linker = $linkers -join ' | '
@@ -171,6 +205,7 @@ try {
     $env:CARGOTOOLS_DISABLE_GLOBAL_RUSTFMT_SYNC = '1'
     $env:CARGO_TERM_VERBOSE = 'true' # The rustc command lines; the wrapper keeps -v for itself.
     $process.PriorityClass = 'BelowNormal'
+    Start-ProcessorCount
 
     $forced = Get-ForcedServerPort $run
     if ($forced) {
