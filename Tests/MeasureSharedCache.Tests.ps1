@@ -16,7 +16,8 @@ BeforeAll {
 
     function New-StandInModule([string]$Folder, [string]$Linker) {
         Set-Content8 (Join-Path $Folder 'CargoTools.psd1') "@{ ModuleVersion = '1.0'; RootModule = 'CargoTools.psm1'; FunctionsToExport = '*' }"
-        # Each build takes the next line of plan.txt: disk hits, store hits, misses, exit code. '-' starts the counts anew.
+        # Each build takes the next line of plan.txt: disk hits, store hits, misses, exit code, and the processor seconds that
+        # a process of its own uses up, if any. '-' starts the counts anew.
         Set-Content8 (Join-Path $Folder 'CargoTools.psm1') (@'
 function Initialize-CargoEnv {
     if (-not $env:CARGO_HOME) { $env:CARGO_HOME = Join-Path $env:HOME 'cargo-home' }
@@ -25,7 +26,11 @@ function Initialize-CargoEnv {
 function Invoke-CargoWrapper {
     $state = $env:MEASURE_TEST_STATE
     $plan = [Collections.Generic.List[string]](Get-Content (Join-Path $state 'plan.txt'))
-    $restart, $disk, $store, $miss, $exit = $plan[0] -split ' '
+    $restart, $disk, $store, $miss, $exit, $work = $plan[0] -split ' '
+    if ($work) {
+        $busy = "`$me = [Diagnostics.Process]::GetCurrentProcess(); while (`$me.TotalProcessorTime.TotalSeconds -lt $work) { `$me.Refresh() }"
+        Start-Process pwsh -ArgumentList '-NoLogo', '-NoProfile', '-Command', $busy -Wait -WindowStyle Hidden
+    }
     $plan.RemoveAt(0); Set-Content (Join-Path $state 'plan.txt') $plan
     $file = Join-Path $state 'counts.json'
     $c = if ($restart -eq '-' -or -not (Test-Path $file)) { @{ disk = 0; store = 0; miss = 0 } } else { Get-Content $file -Raw | ConvertFrom-Json -AsHashtable }
@@ -131,6 +136,17 @@ Describe 'Measure-SharedCache' {
         $run.Result.builds.compiled | Should -Be @(1, 1, 1)
         $run.Result.builds.fresh | Should -Be @(1, 1, 1)
         $run.Result.builds[0].linker | Should -Be 'C:\Program Files\x\lld-link.exe'
+    }
+
+    It 'counts the processor time of what a build starts, also when that has ended' -Skip:(-not $IsWindows) {
+        # Detects: the time of the wrapper's own process alone, or only of processes that still run: the compilers are
+        # children of the cache server and end with each crate. The first build is the control: it starts nothing.
+        $run = Invoke-Measure (New-Bench -Plan '+ 0 0 6 0', '+ 6 0 0 0 6', '+ 6 0 0 0')
+        $run.Text | Should -Match 'exit code 0' -Because $run.Text
+        $quiet, $busy, $after = $run.Result.builds.processor_seconds
+        $quiet | Should -BeGreaterThan 0
+        $busy - $quiet | Should -BeGreaterThan 4
+        $busy - $after | Should -BeGreaterThan 4 -Because 'the time of one build must not count for the next'
     }
 
     It 'refuses a module that brings no wrapper, although another CargoTools is installed' {
