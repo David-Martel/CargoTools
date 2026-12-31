@@ -59,6 +59,7 @@ Describe 'Find-RepositoryGate' {
         @{ Case = 'branches in lines'; Old = "  pull_request:`n    branches: [main]"; New = "  pull_request:`n    branches:`n      - main" }
         @{ Case = 'the condition that keeps out forks'; Old = "  lint:`n"; New = "  lint:`n    if: `${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}`n" }
         @{ Case = 'a toolchain and nextest'; Old = 'cargo test --workspace --locked'; New = 'cargo +1.101.0 nextest run --workspace --profile ci' }
+        @{ Case = 'single lints allowed'; Old = '-- -D warnings'; New = '-- -D warnings -A clippy::unwrap_used' }
         @{ Case = 'a comment behind the command'; Old = '-- -D warnings'; New = '-- -D warnings # as before a build' }
         @{ Case = 'a command in two lines'; Old = 'cargo test --workspace'; New = "cargo test \`n            --workspace" }
         @{ Case = 'its own folder named'; Old = 'cargo test --workspace'; New = 'cargo test --manifest-path ./Cargo.toml --workspace' }
@@ -94,7 +95,9 @@ Describe 'Find-RepositoryGate' {
         @{ Case = 'another folder of the workflow'; Old = "jobs:`n"; New = "defaults:`n  run:`n    working-directory: tools`njobs:`n" }
         @{ Case = 'another manifest'; Old = 'cargo test --workspace'; New = 'cargo test --workspace --manifest-path tools/Cargo.toml' }
         @{ Case = 'warnings that pass'; Old = '-- -D warnings'; New = '-- -W warnings' }
-        @{ Case = 'warnings that are allowed again'; Old = '-- -D warnings'; New = '-- -D warnings --cap-lints warn' }
+        @{ Case = 'warnings that are capped'; Old = '-- -D warnings'; New = '-- -D warnings --cap-lints warn' }
+        @{ Case = 'warnings that are allowed again'; Old = '-- -D warnings'; New = '-- -D warnings -A warnings' }
+        @{ Case = 'all of clippy allowed'; Old = '-- -D warnings'; New = '-- -D warnings --allow clippy::all' }
         @{ Case = 'one package'; Old = 'cargo test --workspace'; New = 'cargo test -p a' }
         @{ Case = 'a filter'; Old = 'cargo test --workspace'; New = 'cargo test --workspace parser' }
         @{ Case = 'a choice behind the dashes'; Old = 'cargo test --workspace --locked'; New = 'cargo test --workspace -- --ignored' }
@@ -177,8 +180,8 @@ Describe 'Get-ActiveWorkflow' {
         Set-Gh 'echo .github/workflows/ci.yml'
         (Request-State).Active | Should -Be '.github/workflows/ci.yml'
         (Request-State).Active | Should -Be '.github/workflows/ci.yml'
-        (Get-Request).Count | Should -Be 1
-        (Get-Request)[0] | Should -BeLike '*repos/someone/thing/actions/workflows*active*'
+        @(Get-Request).Count | Should -Be 1
+        @(Get-Request)[0] | Should -BeLike '*repos/someone/thing/actions/workflows*active*'
         $kept = Get-ChildItem $env:LOCALAPPDATA -Recurse -File; $kept.LastWriteTimeUtc = [datetime]::UtcNow.AddHours(-25)
         Set-Gh 'echo .github/workflows/new.yml'
         (Request-State).Active | Should -Be '.github/workflows/new.yml'
@@ -188,7 +191,7 @@ Describe 'Get-ActiveWorkflow' {
         Set-Gh 'echo .github/workflows/ci.yml', 'exit /b 1'
         Request-State | Should -BeNullOrEmpty
         Request-State | Should -BeNullOrEmpty
-        (Get-Request).Count | Should -Be 2
+        @(Get-Request).Count | Should -Be 2
     }
 
     It 'a gh that hangs gives no answer after five seconds' {
@@ -202,7 +205,7 @@ Describe 'Get-ActiveWorkflow' {
         Set-Gh 'echo .github/workflows/ci.yml'
         & git -C $script:repo config remote.origin.url 'https://example.com/someone/thing.git'
         try { Request-State | Should -BeNullOrEmpty } finally { & git -C $script:repo config remote.origin.url 'git@github.com:someone/thing.git' }
-        (Get-Request).Count | Should -Be 0
+        @(Get-Request).Count | Should -Be 0
     }
 }
 

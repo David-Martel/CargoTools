@@ -41,6 +41,7 @@ function Get-GateCommandKind {
     $known = '--(workspace|all|locked|frozen|offline|all-targets|all-features|tests|no-fail-fast|keep-going|no-deps|release|quiet|verbose)|-q|-v+' +
         '|(--(features|manifest-path|profile|jobs|test-threads|color|message-format)|-F|-j)(=|\s+)[^\s-]\S*'
     if ($own -notmatch "^(\s+($known))*\s*$") { return }
+    if ($kind -eq 'clippy' -and $behind -match '(-[WA]|--(warn|allow))\s*(warnings|clippy::all)\b') { return }
     if ($kind -eq 'clippy') { if ($behind -notmatch '^\s*((-[DWA]|--(deny|warn|allow))\s*[\w:-]+\s+)*(-D|--deny)\s*warnings(\s+(-[DWA]|--(deny|warn|allow))\s*[\w:-]+)*\s*$') { return } }
     elseif ("$behind" -notmatch '^\s*((--nocapture|--test-threads(=|\s+)\d+)\s*)*$') { return }
     return $kind
