@@ -1,6 +1,10 @@
 # Changelog
 
 ## Unreleased
+- **Changed: builds leave the processor to the host's other work.** The wrapper starts cargo, and the sccache server that
+  starts the compilers, at BelowNormal priority. A server that already runs at normal priority on the build's port is lowered
+  too. `cargo run` and `cargo bench` keep the caller's priority. `CARGOTOOLS_BUILD_PRIORITY=Normal` turns it off, `Idle` goes
+  lower ([guide](docs/wrappers.md#build-priority)). A host that is set up anew builds with at most half of its processors.
 - **Fix: a host that has an old hand-written cargo config shares compiled crates with the others.** `Initialize-RustDefaults`
   now also removes the exact old `[profile.dev]`, `[profile.test]` and the rustflag `/DEBUG:FULL`, and saves them. Each one alone
   gave every crate a cache key that no other host has: 0 of 6 crates from the store with it, 6 of 6 without

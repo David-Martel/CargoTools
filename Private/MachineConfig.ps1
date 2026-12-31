@@ -154,7 +154,8 @@ function Get-DefaultMachineConfig {
 
         # Each rustc instance uses ~1-2GB, so limit based on RAM
         $ramJobs = [math]::Max(2, [math]::Floor($freeGB / 2))
-        $config['BuildJobs'] = [math]::Min([math]::Min($cpuCount, $ramJobs), 16)
+        # Half of the processors at most: a host that builds has other work too.
+        $config['BuildJobs'] = [math]::Min([math]::Min([math]::Max(1, [math]::Floor($cpuCount / 2)), $ramJobs), 16)
     } catch {
         $config['BuildJobs'] = 4
     }

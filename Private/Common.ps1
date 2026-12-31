@@ -422,6 +422,34 @@ function Add-CargoTargetDirArg {
     return $out.ToArray()
 }
 
+function Get-BuildPriorityClass {
+    # CARGOTOOLS_BUILD_PRIORITY: BelowNormal (also when it is not set), Idle, or Normal, which changes nothing.
+    $asked = "$env:CARGOTOOLS_BUILD_PRIORITY".Trim()
+    foreach ($class in 'Normal', 'BelowNormal', 'Idle') { if ($asked -eq $class) { return $class } } # one spelling for the comparison of the order
+    if ($asked) { Write-Warning "CARGOTOOLS_BUILD_PRIORITY=$asked is not Normal, BelowNormal or Idle; builds run at BelowNormal." }
+    'BelowNormal'
+}
+
+function Set-BuildPriority {
+    <#
+    .SYNOPSIS
+    Lowers a process to the priority of a build and returns what it had, or nothing when it stays as it is.
+    .DESCRIPTION
+    Windows gives a new process the class of its parent when that is BelowNormal or Idle. So it is enough to lower the
+    process that starts cargo or the sccache server for the moment of the start. A process is never raised.
+    #>
+    param([System.Diagnostics.Process]$Process)
+    if (-not (Test-IsWindows)) { return }
+    $order = 'Idle', 'BelowNormal', 'Normal', 'AboveNormal', 'High', 'RealTime'
+    try {
+        $had = "$($Process.PriorityClass)"
+        $wanted = Get-BuildPriorityClass
+        if ($wanted -eq 'Normal' -or $order.IndexOf($had) -le $order.IndexOf($wanted)) { return }
+        $Process.PriorityClass = $wanted
+        $had
+    } catch { Write-Verbose "[priority] process $($Process.Id) stays as it is: $($_.Exception.Message)" }
+}
+
 function Invoke-RustupCargo {
     <#
     .SYNOPSIS
@@ -449,9 +477,14 @@ function Invoke-RustupCargo {
         $savedToggles[$entry.Name] = $entry.Value
         Remove-Item "Env:$($entry.Name)" -ErrorAction SilentlyContinue
     }
+    # `run` and `bench` start the caller's own program, which keeps the caller's priority. Their compilers are lower all
+    # the same, because the sccache server starts them.
+    $self = [System.Diagnostics.Process]::GetCurrentProcess()
+    $hadPriority = if ((Get-PrimaryCommand $CargoArgs) -notin 'run', 'r', 'bench') { Set-BuildPriority $self }
     try {
         & $RustupPath run $Toolchain cargo @finalArgs
     } finally {
+        if ($hadPriority) { $self.PriorityClass = $hadPriority }
         if ($savedTargetDir) { $env:CARGO_TARGET_DIR = $savedTargetDir }
         foreach ($name in $savedToggles.Keys) { Set-Item "Env:$name" $savedToggles[$name] }
     }
