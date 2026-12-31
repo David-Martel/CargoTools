@@ -3,7 +3,7 @@
 ## Unreleased
 - **New: the shared store as the default on Linux hosts** (`linux/install.sh`). A user service runs the sccache server with disk,
   Redis and S3, and `~/.cargo/config.toml` names a wrapper that compiles without the cache when that fails. Half of the
-  processors are used as jobs, below other work. `--uninstall` puts everything back
+  processors are used as jobs, below other work. `--uninstall` removes exactly what it added
   ([guide](docs/remote-sccache.md#linux-hosts)).
 - **Changed: builds leave the processor to the host's other work.** The wrapper starts cargo, and the sccache server that
   starts the compilers, at BelowNormal priority. A server that already runs at normal priority on the build's port is lowered

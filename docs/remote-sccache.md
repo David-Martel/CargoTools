@@ -412,7 +412,7 @@ Exit codes: `0` (`Ready`), `1` (`Degraded`), `2` (`NotReady`).
 ## Linux hosts
 
 `bash linux/install.sh` makes the same store the default for this user's `cargo` on a Linux host, or in a WSL distribution with
-systemd. It needs no root. `bash linux/install.sh --uninstall` puts everything back. First copy
+systemd. It needs no root. `bash linux/install.sh --uninstall` takes away exactly what it added. First copy
 [`linux/stores.example`](../linux/stores.example) to `~/.config/cargotools/stores.env` and name your stores there: this repository
 is public, so real addresses stay on the host.
 
@@ -446,7 +446,7 @@ run with an empty disk cache and four jobs, on a busy host:
 - A build with a wrapper or a server port of its own, such as a CI runner's or a push relay's, is not touched.
 - The key prefix is `sccache/`. For the reason to use one prefix everywhere see [One prefix](#one-prefix).
 
-Tests: [Tests/linux/install.test.sh](../Tests/linux/install.test.sh), 36 cases with home folders and programs of their own.
+Tests: [Tests/linux/install.test.sh](../Tests/linux/install.test.sh), 37 cases with home folders and programs of their own.
 
 ## One prefix
 

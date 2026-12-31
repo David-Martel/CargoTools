@@ -5,8 +5,8 @@
 #   2. ~/.cargo/config.toml names linux/fleet-rustc as rustc's wrapper, which compiles without the cache when that fails,
 #      half of the processors as the number of jobs, and no incremental compilation, which the cache cannot store
 #
-# A value that is in the config already stays. The first copy of a changed file is kept beside it as *.before-fleet-sccache,
-# and --uninstall puts it back. Needs no root. Exit 0 done, 1 the server did not come up (everything is put back), 2 refused.
+# A value that is in the config already stays. Each line written there ends with "# fleet-sccache", and --uninstall removes
+# exactly those. Needs no root. Exit 0 done, 1 the server did not come up (everything is put back), 2 refused.
 # Tests: Tests/linux/install.test.sh. Guide: docs/remote-sccache.md, "Linux hosts".
 set -u
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -15,6 +15,7 @@ cargo_home=${CARGO_HOME:-$HOME/.cargo} installed=$(sed -n 's/^FLEET_CARGO_HOME="
 [ "${1:-}" != --uninstall ] || cargo_home=${installed:-$cargo_home} # the home that was changed, whatever this shell has
 config=$cargo_home/config.toml
 units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
+mark='# fleet-sccache' # ends each line that this script writes into the config
 port=4226 # sccache's default: a client that is told nothing asks here
 say() { echo "fleet-sccache: $*"; }
 
@@ -22,16 +23,12 @@ in_use() { [ -n "$(ss -Htn state established "( sport = :$port )" 2>/dev/null)" 
 listens() { [ -n "$(ss -Hltn "( sport = :$port )" 2>/dev/null)" ]; }
 
 put_back() {
-  local sum; sum=$(sed -n 's/^FLEET_CONFIG_SUM=//p' "$lib/host.env" 2>/dev/null)
-  if [ -n "$sum" ] && [ -e "$config" ] && [ "$sum" != "$(cksum < "$config" | tr -d ' ')" ]; then
-    cp -p "$config" "$config.edited" && say "$config was changed after the installation; that version is $config.edited"
-  fi
   systemctl --user disable --now fleet-sccache.service >/dev/null 2>&1
+  [ ! -e "$config" ] || sed -i --follow-symlinks "/$mark\$/d" "$config" # our lines only: the user may have edited the file since
+  [ -n "$(sed -E '/^(\[build\])?$/d' "$config" 2>/dev/null)" ] || rm -f "$config" # nothing but our empty section is left
   rm -f "$units/fleet-sccache.service" "$units/fleet-build.slice" "$lib/fleet-sccache-server" "$lib/fleet-rustc" "$lib/host.env"
   rmdir "$lib" 2>/dev/null
   systemctl --user daemon-reload
-  if [ -e "$config.before-fleet-sccache" ]; then mv -f "$config.before-fleet-sccache" "$config"
-  elif [ -e "$config.made-by-fleet-sccache" ]; then rm -f "$config" "$config.made-by-fleet-sccache"; fi
 }
 
 if [ "${1:-}" = --uninstall ]; then put_back; say "removed; a cargo build now runs as before"; exit 0; fi
@@ -57,21 +54,21 @@ mkdir -p "$lib" "$units" "$cargo_home"
 install -m 755 "$here/fleet-sccache-server" "$here/fleet-rustc" "$lib/" || exit 1
 printf 'FLEET_SCCACHE_PROGRAM="%s"\nFLEET_CARGO_HOME="%s"\n' "$sccache" "$cargo_home" > "$lib/host.env" || exit 1
 install -m 644 "$here/fleet-sccache.service" "$here/fleet-build.slice" "$units/" || exit 1
-if [ -e "$config" ]; then [ -e "$config.before-fleet-sccache" ] || [ -e "$config.made-by-fleet-sccache" ] || cp -p "$config" "$config.before-fleet-sccache"
-else : > "$config"; : > "$config.made-by-fleet-sccache"; fi
+had=; [ ! -e "$config" ] || had=$(cat "$config"; echo x) # as it is now, for an installation that fails
+touch "$config" || exit 1
 
-add() { # SECTION KEY VALUE: into the section, unless it has the key
-  local head="^[[:space:]]*\\[$1\\][[:space:]]*(#.*)?\$"
-  if awk -v head="${head//\\/\\\\}" -v key="$2" '/^[[:space:]]*\[/ { inside = ($0 ~ head) } inside && $0 ~ "^[[:space:]]*" key "[[:space:]]*=" { found = 1 } END { exit !found }' "$config"; then
-    say "$2 is set in $config already and stays"; return
+add() { # KEY VALUE: into [build], unless it has the key
+  local head='^[[:space:]]*\[build\][[:space:]]*(#.*)?$'
+  if awk -v head="${head//\\/\\\\}" -v key="$1" '/^[[:space:]]*\[/ { inside = ($0 ~ head) } inside && $0 ~ "^[[:space:]]*" key "[[:space:]]*=" { found = 1 } END { exit !found }' "$config"; then
+    say "$1 is set in $config already and stays"; return
   fi
-  if grep -qE "$head" "$config"; then sed -i -E "0,/$head/s||&\n$2 = $3|" "$config"
-  else [ ! -s "$config" ] || echo >> "$config"; printf '[%s]\n%s = %s\n' "$1" "$2" "$3" >> "$config"; fi
+  if grep -qE "$head" "$config"; then sed -i --follow-symlinks -E "0,/$head/s||&\n$1 = $2 $mark|" "$config"
+  else [ ! -s "$config" ] || echo >> "$config"; printf '[build]\n%s = %s %s\n' "$1" "$2" "$mark" >> "$config"; fi
 }
-add build jobs "$(( $(nproc) > 1 ? $(nproc) / 2 : 1 ))"
+add jobs "$(( $(nproc) > 1 ? $(nproc) / 2 : 1 ))"
 # sccache stores no crate that is compiled incrementally. CargoTools sets the same on Windows.
-add build incremental false
-add build rustc-wrapper "\"$lib/fleet-rustc\""
+add incremental false
+add rustc-wrapper "\"$lib/fleet-rustc\""
 
 systemctl --user daemon-reload
 systemctl --user enable fleet-sccache.service >/dev/null 2>&1
@@ -79,8 +76,8 @@ systemctl --user restart fleet-sccache.service
 for _ in $(seq 60); do listens && break; sleep 0.5; done
 if ! listens || ! systemctl --user -q is-active fleet-sccache.service; then
   systemctl --user --no-pager status fleet-sccache.service | tail -n 5
-  put_back; say "FAILED: the server did not come up; everything is as before"; exit 1
+  put_back; [ -z "$had" ] || printf %s "${had%x}" > "$config"
+  say "FAILED: the server did not come up; everything is as before"; exit 1
 fi
-echo "FLEET_CONFIG_SUM=$(cksum < "$config" | tr -d ' ')" >> "$lib/host.env"
 systemctl --user --no-pager -o cat status fleet-sccache.service | grep -m1 'levels' || say "the server listens on port $port"
 say "done; take it back with: $here/install.sh --uninstall"
