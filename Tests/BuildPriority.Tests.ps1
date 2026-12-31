@@ -29,7 +29,6 @@ Describe 'Priority of a build' -Skip:(-not $IsWindows) {
         # measurement, that is slowed down with it.
         @{ Command = 'build'; Asked = ''; Expected = 'BelowNormal' }
         @{ Command = 'build'; Asked = 'Idle'; Expected = 'Idle' }
-        @{ Command = 'build'; Asked = 'idle'; Expected = 'Idle' }
         @{ Command = 'build'; Asked = 'Normal'; Expected = 'Normal' }
         @{ Command = 'run'; Asked = ''; Expected = 'Normal' }
         @{ Command = 'bench'; Asked = ''; Expected = 'Normal' }
@@ -41,7 +40,12 @@ Describe 'Priority of a build' -Skip:(-not $IsWindows) {
         $script:Me.Refresh(); $script:Me.PriorityClass | Should -Be 'Normal'
     }
 
-    It 'never raises a session that is lower already' {
+    It 'never raises a session that is lower already, asked for <Asked>' -TestCases @(
+        # Detects: the asked word compared with its case: `belownormal` was in no place of the order, so Idle counted as higher.
+        @{ Asked = 'BelowNormal' }, @{ Asked = 'belownormal' }, @{ Asked = 'Normal' }
+    ) {
+        param($Asked)
+        $env:CARGOTOOLS_BUILD_PRIORITY = $Asked
         $script:Me.PriorityClass = 'Idle'
         & $script:CargoModule { param($stub) Invoke-RustupCargo -RustupPath $stub -Toolchain stable -CargoArgs @('build') } $script:Stub
         Get-Content $script:Seen | Should -Be 'Idle'
