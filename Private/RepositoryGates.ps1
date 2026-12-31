@@ -47,14 +47,41 @@ function Get-GateCommandKind {
     return $kind
 }
 
+function Get-EnforcedStatement {
+    <#
+    .SYNOPSIS
+    The commands of a step's script that run in any case and whose failure fails the step. Nothing when that is not sure.
+    .DESCRIPTION
+    The last statement counts in every shell, with each part of an && chain: its exit code is the step's. One before it counts
+    only in a shell that stops at the first error, and not as a part of a chain: there a failure on the left of && goes unseen.
+    #>
+    param([string]$Script, [bool]$StopsAtError)
+    $lines = @($Script -split "`n" -match '\S')
+    $sure = New-Object System.Collections.Generic.List[string]
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        # Text over several lines, a document in the script, a function, a block.
+        if (@($lines[$i] -split '"').Count % 2 -eq 0 -or @($lines[$i] -split "'").Count % 2 -eq 0 -or $lines[$i] -match '<<|@["'']|[{}()]') { return }
+        $statements = @($lines[$i] -split ';' -match '\S')
+        for ($j = 0; $j -lt $statements.Count; $j++) {
+            foreach ($part in $statements[$j] -split '&&|\|\|') {
+                if ($part -match '^\s*(\.|source|exec|eval|alias|if|then|else|fi|for|foreach|do|while|until|case|switch|function|try|trap|cd|chdir|pushd|popd|sl|Set-Location|exit|return|break|kill|set\s+(\+|-\w*o\s+\w*no)|\$\w*(ErrorAction|LASTEXITCODE)\w*)(\s|$)') { return }
+            }
+            $last = $i -eq $lines.Count - 1 -and $j -eq $statements.Count - 1
+            [string[]]$parts = $statements[$j] -split '&&'
+            if ($last -or ($StopsAtError -and $parts.Count -eq 1)) { $sure.AddRange($parts) }
+        }
+    }
+    return $sure.ToArray()
+}
+
 function Get-WorkflowGateStep {
     <#
     .SYNOPSIS
     The clippy and test runs of a workflow file on every pull request to the main branch: Kind, Command, Folder in the repository.
     .DESCRIPTION
     Left out is everything that may not run or may not fail: a trigger with paths or types, a job or step with a condition or
-    with continue-on-error, a job that needs such a job, a called workflow, and a command in a script with control flow, in a
-    pipe, behind ||, or with a value that only the run knows. Two conditions of a job are known to be harmless: one that keeps
+    with continue-on-error, a job that needs such a job, a called workflow, a shell of its own, and a command in a script with
+    control flow, in a pipe, behind ||, or with a value that only the run knows. Two conditions of a job are known to be harmless: one that keeps
     out pull requests from forks, and one that lets it run after a failed job.
     #>
     param([string]$Path)
@@ -76,7 +103,7 @@ function Get-WorkflowGateStep {
 
     $defaults = @($workflow | Where-Object { $_.Key -ceq 'defaults' } | ForEach-Object { $_.Lines })
     $ownPullRequest = "github.event_name!='pull_request'||github.event.pull_request.head.repo.full_name==github.repository"
-    $sure = @{}; $needs = @{}; $steps = @{}; $folders = @{}
+    $sure = @{}; $needs = @{}; $steps = @{}; $folders = @{}; $shells = @{}; $linux = @{}
     foreach ($job in Read-WorkflowBlock $jobs[0].Lines) {
         $keys = @(Read-WorkflowBlock $job.Lines)
         $when = [string]($keys | Where-Object { $_.Key -ceq 'if' } | ForEach-Object { "$($_.Value)$($_.Lines -join ' ')" -replace '^\$\{\{|\}\}$|\s', '' })
@@ -86,6 +113,12 @@ function Get-WorkflowGateStep {
         $steps[$job.Key] = @($keys | Where-Object { $_.Key -ceq 'steps' } | ForEach-Object { $_.Lines })
         $own = @($keys | Where-Object { $_.Key -ceq 'defaults' } | ForEach-Object { $_.Lines })
         $set = @(@($own) + @($defaults) -match '^ *working-directory: ')
+        $set = @(@($own) + @($defaults) -match '^ *shell: ') + $set
+        $shells[$job.Key] = if ($set.Count -and $set[0] -match '^ *shell: *(.*)$') { $Matches[1] } else { '' }
+        $set = @($set -match '^ *working-directory: ')
+        # GitHub takes bash -e where nothing else is said, but PowerShell on Windows, which goes on after a failed program.
+        $on = [string]($keys | Where-Object { $_.Key -ceq 'runs-on' } | ForEach-Object { "$($_.Value) $($_.Lines -join ' ')" })
+        $linux[$job.Key] = $on -match '\b(ubuntu|linux)\b' -and $on -notmatch '\$|windows'
         $folders[$job.Key] = if ($set.Count) { $set[0] -replace '^ *working-directory: *', '' } else { '.' }
     }
     do {
@@ -109,8 +142,9 @@ function Get-WorkflowGateStep {
             $folder = (@($in) + $folders[$name])[0].Trim('"', "'")
             $script = if ($run[0].Value -match '^\|') { ($run[0].Lines -join "`n") -replace '[\\`]\n', ' ' }
             elseif ($run[0].Value -match '^>') { $run[0].Lines -join ' ' } else { $run[0].Value.Trim('"', "'") }
-            if ($script -match '(?m)^\s*(if|for|foreach|while|until|case|switch|function|try|trap|cd|pushd|Set-Location|exit|return|set \+)\b' -or $script -match '<<|\(\)\s*\{') { continue }
-            foreach ($command in $script -split "`n" -split '&&' -split ';') {
+            $shell = (@($keys | Where-Object { $_.Key -ceq 'shell' } | ForEach-Object { $_.Value }) + $shells[$name])[0].Trim('"', "'")
+            if ($shell -cnotin '', 'bash', 'sh', 'pwsh', 'powershell') { continue }
+            foreach ($command in Get-EnforcedStatement $script ($shell -cin 'bash', 'sh' -or (-not $shell -and $linux[$name]))) {
                 $kind = Get-GateCommandKind $command
                 if ($kind) { [pscustomobject]@{ Kind = $kind; Command = $command.Trim(); Folder = $folder } }
             }

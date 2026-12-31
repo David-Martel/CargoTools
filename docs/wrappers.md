@@ -543,6 +543,9 @@ gates run. It counts a `cargo clippy ... -- -D warnings` and a `cargo test` or `
   `always()` and `!cancelled()` are taken. The jobs that it needs must meet the same;
 - stand in the workflow itself. The wrapper does not follow a script, an action or a called workflow, and it leaves out a
   step with an `if`, a loop or a `cd`, a pipe, `||` or a variable;
+- can fail the step: as its last command, or in a shell that stops at the first error, which is `bash`, `sh` or the default on
+  Linux. PowerShell goes on after a failed program, so there only the last command counts. A shell of its own
+  (`bash {0}`) counts never;
 - belong to a workflow that is switched on. A checkout does not show that, so the wrapper asks GitHub through `gh`, at most once a day
   for a repository and for at most five seconds. Without an answer the gates run.
 

@@ -20,6 +20,7 @@ jobs:
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
   test:
+    runs-on: [self-hosted, Linux, X64]
     needs: [lint]
     steps:
       - run: |
@@ -62,10 +63,15 @@ Describe 'Find-RepositoryGate' {
         @{ Case = 'single lints allowed'; Old = '-- -D warnings'; New = '-- -D warnings -A clippy::unwrap_used' }
         @{ Case = 'a comment behind the command'; Old = '-- -D warnings'; New = '-- -D warnings # as before a build' }
         @{ Case = 'a command in two lines'; Old = 'cargo test --workspace'; New = "cargo test \`n            --workspace" }
+        @{ Case = 'a chain as the last command'; Old = "          cargo fmt --check`n          cargo test"; New = '          test -d tests && cargo test' }
+        @{ Case = 'bash named, on any machine'; Old = "      - run: |`n"; New = "      - shell: bash`n        run: |`n          cargo test --workspace`n"; Also = 'cargo test --workspace --locked' }
+        @{ Case = 'PowerShell, as the last command'; Old = "      - run: |`n"; New = "      - shell: pwsh`n        run: |`n" }
         @{ Case = 'its own folder named'; Old = 'cargo test --workspace'; New = 'cargo test --manifest-path ./Cargo.toml --workspace' }
     ) {
         $script:good.Contains($Old) | Should -BeTrue
-        (Find-Gate (New-Repository $script:good.Replace($Old, $New))).Files | Should -Be '.github/workflows/ci.yml'
+        $text = $script:good.Replace($Old, $New)
+        if ($Also) { $text = $text.Replace($Also, 'echo done').Replace('[self-hosted, Linux, X64]', '${{ matrix.os }}') }
+        (Find-Gate (New-Repository $text)).Files | Should -Be '.github/workflows/ci.yml'
     }
 
     It 'does not take it with <Case>' -ForEach @(
@@ -89,6 +95,17 @@ Describe 'Find-RepositoryGate' {
         @{ Case = 'an early end of the script'; Old = 'cargo fmt --check'; New = 'exit 0' }
         @{ Case = 'an if in the script'; Old = 'cargo fmt --check'; New = 'if [ -z "$X" ]; then' }
         @{ Case = 'errors that do not end the script'; Old = 'cargo fmt --check'; New = 'set +e' }
+        @{ Case = 'a chain that something follows'; Old = "          cargo fmt --check`n          cargo test --workspace --locked"; New = '          test -d tests && cargo test --workspace; echo done' }
+        @{ Case = 'the left of a chain that something follows'; Old = 'cargo test --workspace --locked'; New = "cargo test --workspace && echo well`n          echo done" }
+        @{ Case = 'a shell of its own'; Old = "      - run: |`n"; New = "      - shell: bash {0}`n        run: |`n" }
+        @{ Case = 'a shell of its own for the job'; Old = "  test:`n"; New = "  test:`n    defaults:`n      run:`n        shell: bash {0}`n" }
+        @{ Case = 'a shell of its own for the workflow'; Old = "jobs:`n"; New = "defaults:`n  run:`n    shell: bash {0}`njobs:`n" }
+        @{ Case = 'PowerShell, with something after it'; Old = "      - run: |`n          cargo fmt --check`n          cargo test --workspace --locked"; New = "      - shell: pwsh`n        run: |`n          cargo test --workspace`n          cargo fmt --check" }
+        @{ Case = 'a Windows machine, with something after it'; Old = "    runs-on: [self-hosted, Linux, X64]`n    needs: [lint]`n    steps:`n      - run: |`n          cargo fmt --check`n          cargo test --workspace --locked"; New = "    runs-on: windows-latest`n    steps:`n      - run: |`n          cargo test --workspace`n          cargo fmt --check" }
+        @{ Case = 'a machine that only the run knows, with something after it'; Old = "    runs-on: [self-hosted, Linux, X64]`n    needs: [lint]`n    steps:`n      - run: |`n          cargo fmt --check`n          cargo test --workspace --locked"; New = "    runs-on: `${{ matrix.os }}`n    steps:`n      - run: |`n          cargo test --workspace`n          cargo fmt --check" }
+        @{ Case = 'the command inside a text'; Old = "          cargo fmt --check`n          cargo test --workspace --locked"; New = "          echo `"`n          cargo test --workspace`n          `"" }
+        @{ Case = 'an exit in the middle of a line'; Old = 'cargo fmt --check'; New = 'cargo fmt --check; exit 0' }
+        @{ Case = 'a script read into this one'; Old = 'cargo fmt --check'; New = 'source ./env.sh' }
         @{ Case = 'another folder in the script'; Old = 'cargo fmt --check'; New = 'cd tools' }
         @{ Case = 'another folder of the step'; Old = "      - name: clippy`n"; New = "      - name: clippy`n        working-directory: tools`n" }
         @{ Case = 'another folder of the job'; Old = "  lint:`n"; New = "  lint:`n    defaults:`n      run:`n        working-directory: tools`n" }
