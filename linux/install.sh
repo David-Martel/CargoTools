@@ -2,8 +2,8 @@
 # linux/install.sh [--uninstall]: makes the fleet's open build cache the default for this user's cargo on a Linux host.
 #
 #   1. a user service runs the sccache server on the default port (fleet-sccache.service)
-#   2. ~/.cargo/config.toml names linux/fleet-rustc as rustc's wrapper, which compiles without the cache when that fails, and
-#      half of the processors as the number of jobs
+#   2. ~/.cargo/config.toml names linux/fleet-rustc as rustc's wrapper, which compiles without the cache when that fails,
+#      half of the processors as the number of jobs, and no incremental compilation, which the cache cannot store
 #
 # A value that is in the config already stays. The first copy of a changed file is kept beside it as *.before-fleet-sccache,
 # and --uninstall puts it back. Needs no root. Exit 0 done, 1 the server did not come up (everything is put back), 2 refused.
@@ -14,7 +14,7 @@ cargo_home=${CARGO_HOME:-$HOME/.cargo}
 config=$cargo_home/config.toml
 lib=$HOME/.local/lib/fleet-sccache
 units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
-port=${FLEET_SCCACHE_PORT:-4226}
+port=4226 # sccache's default: a client that is told nothing asks here
 say() { echo "fleet-sccache: $*"; }
 
 in_use() { [ -n "$(ss -Htn state established "( sport = :$port )" 2>/dev/null)" ]; }
@@ -22,7 +22,7 @@ listens() { [ -n "$(ss -Hltn "( sport = :$port )" 2>/dev/null)" ]; }
 
 put_back() {
   systemctl --user disable --now fleet-sccache.service >/dev/null 2>&1
-  rm -f "$units/fleet-sccache.service" "$units/fleet-build.slice" "$lib/fleet-sccache-server" "$lib/fleet-rustc"
+  rm -f "$units/fleet-sccache.service" "$units/fleet-build.slice" "$lib/fleet-sccache-server" "$lib/fleet-rustc" "$lib/host.env"
   rmdir "$lib" 2>/dev/null
   systemctl --user daemon-reload
   if [ -e "$config.before-fleet-sccache" ]; then mv -f "$config.before-fleet-sccache" "$config"
@@ -44,6 +44,7 @@ fi
 [ -e "$HOME/.config/cargotools/stores.env" ] || say "note: no ~/.config/cargotools/stores.env, so the disk alone serves (linux/stores.example)"
 mkdir -p "$lib" "$units" "$cargo_home"
 install -m 755 "$here/fleet-sccache-server" "$here/fleet-rustc" "$lib/" || exit 1
+printf 'FLEET_SCCACHE_PROGRAM="%s"\nFLEET_CARGO_HOME="%s"\n' "$sccache" "$cargo_home" > "$lib/host.env" || exit 1
 install -m 644 "$here/fleet-sccache.service" "$here/fleet-build.slice" "$units/" || exit 1
 if [ -e "$config" ]; then [ -e "$config.before-fleet-sccache" ] || [ -e "$config.made-by-fleet-sccache" ] || cp -p "$config" "$config.before-fleet-sccache"
 else : > "$config"; : > "$config.made-by-fleet-sccache"; fi
@@ -57,6 +58,8 @@ add() { # SECTION KEY VALUE: into the section, unless it has the key
   else [ ! -s "$config" ] || echo >> "$config"; printf '[%s]\n%s = %s\n' "$1" "$2" "$3" >> "$config"; fi
 }
 add build jobs "$(( $(nproc) > 1 ? $(nproc) / 2 : 1 ))"
+# sccache stores no crate that is compiled incrementally. CargoTools sets the same on Windows.
+add build incremental false
 add build rustc-wrapper "\"$lib/fleet-rustc\""
 
 systemctl --user daemon-reload

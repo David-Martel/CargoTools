@@ -7,6 +7,8 @@ StartLimitIntervalSec=3600
 StartLimitBurst=20
 
 [Service]
+# Which sccache and cargo home, written by install.sh: a service does not see the CARGO_HOME of a shell.
+EnvironmentFile=-%h/.local/lib/fleet-sccache/host.env
 # Where the stores are. Without the file the server has the disk alone.
 EnvironmentFile=-%h/.config/cargotools/stores.env
 ExecStart=%h/.local/lib/fleet-sccache/fleet-sccache-server

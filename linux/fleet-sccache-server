@@ -33,6 +33,6 @@ fi
 [ "$levels" = disk ] || export SCCACHE_MULTILEVEL_CHAIN=$levels
 export SCCACHE_DIR=${FLEET_SCCACHE_DIR:-$HOME/.cache/sccache} SCCACHE_CACHE_SIZE=${FLEET_SCCACHE_SIZE:-20G}
 export SCCACHE_SERVER_PORT=${FLEET_SCCACHE_PORT:-4226} SCCACHE_IDLE_TIMEOUT=0
-export SCCACHE_BASEDIRS=${CARGO_HOME:-$HOME/.cargo} # the path of a dependency's source is part of its key
+export SCCACHE_BASEDIRS=${FLEET_CARGO_HOME:-$HOME/.cargo} # the path of a dependency's source is part of its key
 echo "fleet-sccache: port $SCCACHE_SERVER_PORT, levels $levels${SCCACHE_REDIS_ENDPOINT:+, $SCCACHE_REDIS_ENDPOINT}"
 SCCACHE_START_SERVER=1 SCCACHE_NO_DAEMON=1 exec "$sccache"

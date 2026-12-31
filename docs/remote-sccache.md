@@ -422,7 +422,7 @@ is public, so real addresses stay on the host.
 | [`fleet-sccache-server`](../linux/fleet-sccache-server) | asks each store before the start and leaves out one that does not answer. All settings stay in this process, so no `AWS_*` or `SCCACHE_*` variable reaches a shell |
 | [`fleet-rustc`](../linux/fleet-rustc) | cargo's `rustc-wrapper`: compiles through the cache, and without it when that fails |
 | [`fleet-build.slice`](../linux/fleet-build.slice) | gives the compilers a fifth of the default processor share while others want it. They are children of the server |
-| `~/.cargo/config.toml` | gets `rustc-wrapper`, and `jobs` with half of the processors. A value that is there already stays |
+| `~/.cargo/config.toml` | gets `rustc-wrapper`, `jobs` with half of the processors, and `incremental = false`. A value that is there already stays |
 
 Measured on one Linux host on 2026-12-31 with sccache 0.22.0 and rustc 1.101.0, a small crate with 13 crates to store, each
 run with an empty disk cache and four jobs, on a busy host:
@@ -437,13 +437,16 @@ run with an empty disk cache and four jobs, on a busy host:
 
 - **On the host of the store** the LAN addresses do not answer from the host itself, only loopback and the tailnet name do. The
   file should name loopback first.
+- **No incremental compilation**, because sccache stores no crate that is compiled so. A build after a small edit compiles the whole
+  crate again. Whoever edits one large crate all day sets `incremental = true` in `~/.cargo/config.toml`; dependencies still come
+  from the store.
 - **Not covered:** a server that takes the connection and never answers. The build then waits. `systemctl --user restart
   fleet-sccache` ends that.
 - **A store that comes back** is used after the next start of the service, not before.
 - A build with a wrapper or a server port of its own, such as a CI runner's or a push relay's, is not touched.
 - The key prefix is `sccache/`. For the reason to use one prefix everywhere see [One prefix](#one-prefix).
 
-Tests: [Tests/linux/install.test.sh](../Tests/linux/install.test.sh), 19 cases with home folders and programs of their own.
+Tests: [Tests/linux/install.test.sh](../Tests/linux/install.test.sh), 23 cases with home folders and programs of their own.
 
 ## One prefix
 

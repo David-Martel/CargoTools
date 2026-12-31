@@ -25,13 +25,25 @@ check() { ran=$((ran + 1)); if eval "$2"; then echo "ok   $1"; else echo "FAIL $
 C() { cat "$H/.cargo/config.toml" 2>/dev/null; }
 
 fresh new; go
-check "a host without a config gets the values and the service" '[ $rc = 0 ] && [ "$(C)" = "$(printf "[build]\nrustc-wrapper = \"%s\"\njobs = 4" "$H/.local/lib/fleet-sccache/fleet-rustc")" ] && grep -q "enable fleet-sccache.service" "$H/calls"'
+check "a host without a config gets the values and the service" '[ $rc = 0 ] && [ "$(C)" = "$(printf "[build]\nrustc-wrapper = \"%s\"\nincremental = false\njobs = 4" "$H/.local/lib/fleet-sccache/fleet-rustc")" ] && grep -q "enable fleet-sccache.service" "$H/calls"'
 go; check "a second run changes nothing" '[ $rc = 0 ] && [ "$(grep -c rustc-wrapper <<< "$(C)")" = 1 ] && [ "$(grep -c "^jobs" <<< "$(C)")" = 1 ]'
 go --uninstall; check "the way back leaves no file" '[ $rc = 0 ] && [ -z "$(find "$H" -name "*fleet*")" ] && [ ! -e "$H/.cargo/config.toml" ]'
 
 fresh kept; own=$(printf '[net]\nretry = 3\n\n[build] # mine\njobs = 2\n\n[target.x]\nrustc-wrapper = "not this one"\n'); echo "$own" > "$H/.cargo/config.toml"; go
-check "a value of the user stays, the missing one joins its section" '[ $rc = 0 ] && grep -q "jobs is set" <<< "$out" && [ "$(C | sed -n 4,6p)" = "$(printf "[build] # mine\nrustc-wrapper = \"%s\"\njobs = 2" "$H/.local/lib/fleet-sccache/fleet-rustc")" ]'
+check "a value of the user stays, the missing one joins its section" '[ $rc = 0 ] && grep -q "jobs is set" <<< "$out" && [ "$(C | sed -n 4,7p)" = "$(printf "[build] # mine\nrustc-wrapper = \"%s\"\nincremental = false\njobs = 2" "$H/.local/lib/fleet-sccache/fleet-rustc")" ]'
 go; go --uninstall; check "the way back restores the user's file after two runs" '[ "$(C)" = "$own" ] && [ -z "$(find "$H" -name "*fleet*")" ]'
+
+fresh inc; printf '[build]\nincremental = true\n' > "$H/.cargo/config.toml"; go
+check "a user who wants incremental compilation keeps it" '[ $rc = 0 ] && [ "$(C | grep -c "^incremental")" = 1 ] && grep -q "^incremental = true$" <<< "$(C)"'
+
+# Detects: an installer that checks the sccache of another cargo home, and a service and a wrapper that start ~/.cargo's.
+fresh elsewhere; mkdir -p "$H/other home/bin"; mv "$H/.cargo/bin/sccache" "$H/other home/bin/"; rm -r "$H/.cargo"
+out=$(env -i HOME="$H" CARGO_HOME="$H/other home" PATH="$H/bin:/usr/bin:/bin" bash "$root/linux/install.sh" 2>&1); rc=$?
+check "another cargo home: installed, and recorded for the service" '[ $rc = 0 ] && grep -qxF "FLEET_SCCACHE_PROGRAM=\"$H/other home/bin/sccache\"" "$H/.local/lib/fleet-sccache/host.env"'
+rm "$H/calls"; env -i HOME="$H" PATH=/usr/bin:/bin sh "$H/.local/lib/fleet-sccache/fleet-rustc" rustc --crate-name x
+check "the wrapper uses that sccache without CARGO_HOME" 'grep -qx "sccache rustc --crate-name x" "$H/calls"'
+env -i HOME="$H" PATH=/usr/bin:/bin bash -c 'set -a; . "$HOME/.local/lib/fleet-sccache/host.env"; exec "$HOME/.local/lib/fleet-sccache/fleet-sccache-server"' > /dev/null
+check "the server too, and it leaves that home out of the keys" 'grep -qxF "SCCACHE_BASEDIRS=$H/other home" "$H/env"'
 
 fresh nobuild; printf '[net]\nretry = 3\n' > "$H/.cargo/config.toml"; go
 check "a config without the section gets one of its own" '[ $rc = 0 ] && [ "$(C | grep -c "^\[build\]$")" = 1 ] && [ "$(C | head -2)" = "$(printf "[net]\nretry = 3")" ]'
