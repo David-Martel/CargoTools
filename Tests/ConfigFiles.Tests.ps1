@@ -798,6 +798,102 @@ opt-level = 3
         }
     }
 
+    # Protects: one cache key on every host. dtm-p1gen7 carried these three and took 0 of 6 crates from the store; without
+    # them it took 6 of 6. Each one alone was enough (2026-12-31, docs/remote-sccache.md, "What still split the keys").
+    Context 'Legacy parts that split the cache key' {
+        BeforeEach {
+            $script:ConfigPath = Join-Path $script:FakeCargo 'config.toml'
+            Remove-Item "$script:ConfigPath.legacy-dev-profile.toml" -ErrorAction SilentlyContinue
+            $script:Splitting = @'
+[profile.dev]
+opt-level = 0
+debug = 1
+incremental = false
+lto = false
+codegen-units = 256
+overflow-checks = true
+panic = "unwind"
+split-debuginfo = "packed"
+rpath = false
+
+[profile.test]
+opt-level = 1
+debug = 1
+codegen-units = 256
+incremental = false
+
+[profile.release]
+lto = "fat"
+
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
+rustflags = ["-C", "link-arg=/DEBUG:FULL"]
+runner = "mine"
+
+[target.thumbv7em-none-eabihf]
+rustflags = ["-C", "link-arg=-Tlink.x"]
+'@
+        }
+
+        It 'Removes the exact dev and test profile and /DEBUG:FULL, saves them, and keeps everything else' {
+            Set-Content -Path $script:ConfigPath -Value $script:Splitting
+            Initialize-RustDefaults -Scope Cargo 6>$null
+            $now = & $script:ReadToml -Path $script:ConfigPath
+            $now.Keys | Should -Not -Contain 'profile.dev'
+            $now.Keys | Should -Not -Contain 'profile.test'
+            $now['target.x86_64-pc-windows-msvc'].Keys | Should -Be @('linker', 'runner')
+            $now['profile.release']['lto'] | Should -Be 'fat' -Because 'it decides what a released program is, so it is not ours to remove'
+            $now['target.thumbv7em-none-eabihf']['rustflags'] | Should -Match 'Tlink'
+            $saved = & $script:ReadToml -Path "$script:ConfigPath.legacy-dev-profile.toml"
+            $saved.Keys | Should -Be @('profile.dev', 'profile.test', 'target.x86_64-pc-windows-msvc')
+            $saved['profile.dev']['split-debuginfo'] | Should -Be 'packed'
+            $saved['target.x86_64-pc-windows-msvc'].Keys | Should -Be @('rustflags')
+        }
+
+        It 'Keeps a part that is not exactly the old one (<From> -> <To>)' -TestCases @(
+            @{ From = 'split-debuginfo = "packed"'; To = 'split-debuginfo = "Packed"'; Kept = 'profile.dev' }
+            @{ From = 'rpath = false'; To = "rpath = false`nstrip = true"; Kept = 'profile.dev' }
+            @{ From = 'opt-level = 1'; To = 'opt-level = 2'; Kept = 'profile.test' }
+            @{ From = '"link-arg=/DEBUG:FULL"]'; To = '"link-arg=/DEBUG:FULL", "-C", "target-cpu=native"]'; Kept = 'rustflags' }
+        ) {
+            param($From, $To, $Kept)
+            $text = $script:Splitting.Replace($From, $To)
+            $text | Should -Not -BeExactly $script:Splitting
+            Set-Content -Path $script:ConfigPath -Value $text
+            Initialize-RustDefaults -Scope Cargo 6>$null
+            $now = & $script:ReadToml -Path $script:ConfigPath
+            $names = @($now.Keys | Where-Object { $_ -in 'profile.dev', 'profile.test' }) + @($now['target.x86_64-pc-windows-msvc'].Keys | Where-Object { $_ -eq 'rustflags' })
+            $names | Should -Be @($Kept) -Because 'the other two are the old ones and go'
+        }
+
+        It 'Saves what an older restore file does not hold in a file of its own, and leaves the older one' {
+            # Detects: a host that an earlier version cleaned (it removed only the dependency overrides) losing these parts
+            # for good: they were removed, not saved, and config.toml.bak holds them only until the next run.
+            $first = "$script:ConfigPath.legacy-dev-profile.toml"; $second = "$script:ConfigPath.legacy-dev-profile.2.toml"
+            Remove-Item $second -ErrorAction SilentlyContinue
+            Set-Content -Path $first -Value "[profile.dev.package.syn]`nopt-level = 3`n"
+            $before = Get-Content $first -Raw
+            Set-Content -Path $script:ConfigPath -Value ($script:Splitting + "`n[profile.dev.package.syn]`nopt-level = 3`n")
+            $r = Initialize-RustDefaults -Scope Cargo -PassThru 6>$null
+            $r.CargoConfig.LegacyDevProfileRestorePath | Should -Be $second
+            (& $script:ReadToml -Path $second).Keys | Should -Be @('profile.dev', 'profile.test', 'target.x86_64-pc-windows-msvc')
+            Get-Content $first -Raw | Should -Be $before
+            # The same parts again are saved already, so there is no third file.
+            Set-Content -Path $script:ConfigPath -Value $script:Splitting
+            Initialize-RustDefaults -Scope Cargo 6>$null
+            Test-Path "$script:ConfigPath.legacy-dev-profile.3.toml" | Should -BeFalse
+            Remove-Item $second
+        }
+
+        It 'Keeps all of them with -KeepLegacyDevProfile' {
+            Set-Content -Path $script:ConfigPath -Value $script:Splitting
+            Initialize-RustDefaults -Scope Cargo -KeepLegacyDevProfile 6>$null
+            $now = & $script:ReadToml -Path $script:ConfigPath
+            $now.Keys | Should -Contain 'profile.dev'
+            $now['target.x86_64-pc-windows-msvc'].Keys | Should -Contain 'rustflags'
+        }
+    }
+
     It 'Overwrites values with -Force' {
         $configPath = Join-Path $script:FakeCargo 'config.toml'
         Set-Content -Path $configPath -Value @'

@@ -147,6 +147,25 @@ linker = "C:\\Users\\demo\\.rustup\\rust-lld.exe"
         ($audit.Findings -join "`n") | Should -Match 'Conflicting forced SCCACHE_SERVER_PORT'
     }
 
+    It 'names what gives this host keys that no other has: <Name>' -TestCases @(
+        # Detects: a readiness check that says Ready on a host that takes nothing from the store (dtm-p1gen7 until 2026-12-31).
+        @{ Name = 'a profile'; Text = "[profile.dev]`ndebug = 1"; Use = $null; Says = '\[profile\.dev\].*outranks' }
+        @{ Name = 'rustflags'; Text = "[target.x86_64-pc-windows-msvc]`nlinker = `"rust-lld`"`nrustflags = [`"-C`", `"x`"]"; Use = $null; Says = 'rustflags in \[target\.x86_64-pc-windows-msvc\]' }
+        @{ Name = 'CARGO_USE_LLD=0'; Text = "[build]`njobs = 2"; Use = '0'; Says = 'CARGO_USE_LLD=0 is set' }
+        @{ Name = 'nothing of another target or a named profile'; Text = "[build]`njobs = 2`n[target.thumbv7em-none-eabihf]`nrustflags = [`"-C`", `"x`"]`n[profile.quick-dev]`ninherits = `"dev`""; Use = '1'; Says = $null }
+    ) {
+        param($Text, $Use, $Says)
+        $cargoHome = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Force $cargoHome
+        Set-Content -LiteralPath (Join-Path $cargoHome 'config.toml') -Value $Text
+        $before = $env:CARGO_USE_LLD
+        try {
+            $env:CARGO_USE_LLD = $Use
+            $audit = InModuleScope CargoTools -Parameters @{ CargoHome = $cargoHome } { param($CargoHome) Get-CargoConfigKeyAudit -CargoHome $CargoHome -ProfileDir '' }
+        } finally { $env:CARGO_USE_LLD = $before }
+        if ($Says) { $audit.Findings.Count | Should -Be 1; $audit.Findings[0] | Should -Match $Says } else { $audit.Findings | Should -BeNullOrEmpty }
+    }
+
     It 'accepts a single config with linker = rust-lld cleanly' {
         $cargoHome = Join-Path $TestDrive 'clean-home'
         $profileDir = Join-Path $TestDrive 'clean-profile'

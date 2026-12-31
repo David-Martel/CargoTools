@@ -1,6 +1,13 @@
 # Changelog
 
 ## Unreleased
+- **Fix: a host that has an old hand-written cargo config shares compiled crates with the others.** `Initialize-RustDefaults`
+  now also removes the exact old `[profile.dev]`, `[profile.test]` and the rustflag `/DEBUG:FULL`, and saves them. Each one alone
+  gave every crate a cache key that no other host has: 0 of 6 crates from the store with it, 6 of 6 without
+  ([measured](docs/remote-sccache.md#what-still-split-the-keys-measured-2026-12-31)).
+- **Fix: a direct `cargo` call gets the same cache key on every host.** The managed `[env]` gives rustc one value for
+  CargoTools' own `CARGO_*` switches, whatever the host has set. The local cache starts cold once.
+- **New: `Test-CargoRemoteReadiness` names `[profile.*]`, `rustflags` and `CARGO_USE_LLD=0`** as reasons why a host shares nothing.
 - **New: `tools/Measure-SharedCache.ps1`** measures what wrapper builds get from the compiler cache in a second folder and
   on a second host: hits of the disk and of the store, misses, crates that cargo compiled again, and the linker. It uses a
   server, a disk cache and a store prefix of its own and leaves the host as it was

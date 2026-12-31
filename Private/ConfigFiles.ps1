@@ -315,6 +315,24 @@ function Get-ManagedCargoEnvDefaults {
         # A compile whose sccache server is being restarted (remote level applied or dropped) or cannot be
         # reached runs rustc directly instead of failing; see docs/remote-sccache.md.
         SCCACHE_IGNORE_SERVER_IO_ERROR = '1'
+        # CargoTools' own switches. sccache puts nearly every CARGO_* variable into its key. The wrapper hides these from
+        # cargo, but a direct `cargo` call hands rustc whatever the host has set for good, and then shares nothing with a
+        # host that has set something else. rustc reads none of them, so it gets one fixed value; cargo and the wrapper
+        # still read the host's own (docs/remote-sccache.md, "One key for a direct cargo call").
+        CARGO_LLD_PATH           = ''
+        CARGO_PREFLIGHT          = ''
+        CARGO_PREFLIGHT_BLOCKING = ''
+        CARGO_PREFLIGHT_FORCE    = ''
+        CARGO_PREFLIGHT_IDE_GUARD = ''
+        CARGO_PREFLIGHT_MODE     = ''
+        CARGO_PREFLIGHT_STRICT   = ''
+        CARGO_RA_PREFLIGHT       = ''
+        CARGO_ROUTE_MACOS        = ''
+        CARGO_ROUTE_WASM         = ''
+        CARGO_USE_FASTLINK       = ''
+        CARGO_USE_LLD            = ''
+        CARGO_USE_NATIVE         = ''
+        CARGO_WSL_CACHE          = ''
     }
 }
 
@@ -483,10 +501,43 @@ function Get-LegacyDevProfileOverride {
     return $legacy
 }
 
+function Get-LegacyKeySplittingSection {
+    <#
+    .SYNOPSIS
+    The dev and test profiles of the same hand-written configs.
+    .DESCRIPTION
+    A profile in $CARGO_HOME/config.toml outranks the one of every project and changes the rustc command line of every
+    crate, so the host shares no compiled crate with a host that has none. Measured on 2026-12-31 (docs/remote-sccache.md,
+    "What still split the keys"): 0 of 6 crates from the store with these sections, 6 of 6 without.
+    #>
+    [CmdletBinding()]
+    param()
+
+    [ordered]@{
+        'profile.dev'  = [ordered]@{
+            'opt-level' = 0; 'debug' = 1; 'incremental' = $false; 'lto' = $false; 'codegen-units' = 256
+            'overflow-checks' = $true; 'panic' = 'unwind'; 'split-debuginfo' = 'packed'; 'rpath' = $false
+        }
+        'profile.test' = [ordered]@{ 'opt-level' = 1; 'debug' = 1; 'codegen-units' = 256; 'incremental' = $false }
+    }
+}
+
+function Test-SameTomlTable {
+    # The same keys and values, of the same types and in the same case, and nothing else.
+    param([System.Collections.IDictionary]$Have, [System.Collections.IDictionary]$Want)
+    if ($Have.Count -ne $Want.Count) { return $false }
+    $haveKeys = @($Have.Keys)
+    foreach ($k in $Want.Keys) {
+        if ($haveKeys -cnotcontains $k -or $Have[$k] -isnot $Want[$k].GetType() -or $Have[$k] -cne $Want[$k]) { return $false }
+    }
+    return $true
+}
+
 function Split-CargoConfigLegacyDevProfile {
     <#
     .SYNOPSIS
-    Removes the legacy dev-profile dependency overrides from a parsed cargo config.
+    Removes the legacy dev-profile dependency overrides from a parsed cargo config, and the other parts of the same
+    hand-written configs that change every rustc command line: the dev and test profiles and /DEBUG:FULL.
     .OUTPUTS
     PSCustomObject with Config (the remaining config), Removed (the removed sections, for a restore file) and
     Changes (messages).
@@ -501,6 +552,7 @@ function Split-CargoConfigLegacyDevProfile {
     $removed = [ordered]@{}
     $changes = @()
     $legacy = Get-LegacyDevProfileOverride
+    $splitting = Get-LegacyKeySplittingSection
     foreach ($section in $Config.Keys) {
         $match = $null
         # Case-sensitive throughout: Cargo treats a custom profile `Dev` as distinct from `dev`, and TOML keys and
@@ -508,24 +560,28 @@ function Split-CargoConfigLegacyDevProfile {
         if ($section -cmatch '^profile\.dev\.package\.(?:"([^"]+)"|([A-Za-z0-9_-]+))$') {
             $pkg = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
             if (@($legacy.Keys) -ccontains $pkg) {
-                $want = $legacy[$pkg]
-                $have = $Config[$section]
-                $same = $have.Count -eq $want.Count
-                if ($same) {
-                    $haveKeys = @($have.Keys)
-                    foreach ($k in $want.Keys) {
-                        if ($haveKeys -cnotcontains $k -or $have[$k] -isnot $want[$k].GetType() -or $have[$k] -ne $want[$k]) { $same = $false; break }
-                    }
-                }
-                if ($same) { $match = $pkg }
+                if (Test-SameTomlTable -Have $Config[$section] -Want $legacy[$pkg]) { $match = $pkg }
             }
         }
         if ($match) {
             $removed[$section] = $Config[$section]
             $changes += "Removed legacy [$section] override (dependencies and proc-macros built optimised in dev)"
+        } elseif (@($splitting.Keys) -ccontains $section -and (Test-SameTomlTable -Have $Config[$section] -Want $splitting[$section])) {
+            $removed[$section] = $Config[$section]
+            $changes += "Removed legacy [$section] (it gave every crate a cache key that no other host has)"
         } else {
             $kept[$section] = $Config[$section]
         }
+    }
+
+    # rustc asks the MSVC linker for debug information by itself. As a rustflag the word is part of every crate's key.
+    $target = 'target.x86_64-pc-windows-msvc'
+    if ($kept.Contains($target) -and ([string]$kept[$target]['rustflags'] -replace '\s', '') -ceq '["-C","link-arg=/DEBUG:FULL"]') {
+        $removed[$target] = [ordered]@{ rustflags = $kept[$target]['rustflags'] }
+        $rest = [ordered]@{}
+        foreach ($key in $kept[$target].Keys) { if ($key -cne 'rustflags') { $rest[$key] = $kept[$target][$key] } }
+        $kept[$target] = $rest
+        $changes += "Removed legacy rustflags /DEBUG:FULL from [$target] (it gave every crate a cache key that no other host has)"
     }
 
     return [PSCustomObject]@{
