@@ -16,7 +16,7 @@ fresh() { # NAME: a home of its own; the stand-ins read their answers from files
 echo "systemctl \$*" >> "$H/calls"
 case "\$*" in *is-active*) [ -e "$H/active" ];; *restart*) [ -e "$H/broken" ] || touch "$H/active" "$H/listens";; *--now*) rm -f "$H/active" "$H/listens";; esac
 X
-  printf '#!/bin/bash\ncase "$*" in *established*) cat "%s/busy" 2>/dev/null;; *) [ -e "%s/listens" ] && echo LISTEN;; esac\n' "$H" "$H" > "$H/bin/ss"
+  printf '#!/bin/bash\ncase "$*" in *established*) cat "%s/busy" 2>/dev/null;; *) [ -e "%s/listens" ] && echo LISTEN;; esac; exit 0\n' "$H" "$H" > "$H/bin/ss"
   printf '#!/bin/bash\n' > "$H/bin/sleep"; printf '#!/bin/bash\necho 8\n' > "$H/bin/nproc"
   chmod +x "$H"/bin/* "$H/.cargo/bin/sccache"
 }
@@ -87,6 +87,8 @@ fresh again2; go; rm "$H/active" "$H/listens"; touch "$H/broken"; before=$(C); g
 check "a second run that fails keeps the wrapper that the config names" '[ $rc = 1 ] && [ "$(C)" = "$before" ] && [ -x "$H/.local/lib/fleet-sccache/fleet-rustc" ]'
 fresh 'a&b|c'; echo '[build]' > "$H/.cargo/config.toml"; go
 check "a home with characters that sed reads as its own" '[ $rc = 0 ] && grep -qF "rustc-wrapper = \"$H/.local/lib/fleet-sccache/fleet-rustc\"" <<< "$(C)"'
+fresh blind; printf '#!/bin/bash\nexit 127\n' > "$H/bin/ss"; go
+check "no way to see who uses the port: refused before anything is written" '[ $rc = 2 ] && [ ! -e "$H/.cargo/config.toml" ] && ! grep -q restart "$H/calls"'
 fresh none; rm "$H/.cargo/bin/sccache"; go; check "no sccache: refused before anything is written" '[ $rc = 2 ] && [ ! -e "$H/.cargo/config.toml" ]'
 fresh two; : > "$H/.cargo/config"; go; check "a second config file that wins: refused" '[ $rc = 2 ] && [ ! -e "$H/.cargo/config.toml" ]'
 

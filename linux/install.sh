@@ -37,6 +37,7 @@ if [ "${1:-}" = --uninstall ]; then put_back; say "removed; a cargo build now ru
 sccache=${FLEET_SCCACHE_PROGRAM:-$cargo_home/bin/sccache}
 [ -x "$sccache" ] || { say "refused: no sccache at $sccache; run: cargo install --locked sccache"; exit 2; }
 systemctl --user show-environment >/dev/null 2>&1 || { say "refused: this user has no systemd session (WSL: systemd=true in /etc/wsl.conf)"; exit 2; }
+ss -Hltn >/dev/null 2>&1 || { say "refused: ss does not work here (package iproute2), so nobody can say whether the port is in use"; exit 2; }
 [ ! -e "$cargo_home/config" ] || { say "refused: $cargo_home/config is read before config.toml; join the two first"; exit 2; }
 # This script edits lines, it does not read TOML. Of the ways to write these keys it knows `[build]` with bare keys.
 q="[\"']"
