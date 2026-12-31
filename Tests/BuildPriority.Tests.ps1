@@ -85,6 +85,10 @@ Describe 'Priority of a build' -Skip:(-not $IsWindows) {
             $env:SCCACHE_DIR = Join-Path $TestDrive 'cache-own'
             & $script:CargoModule { param($port) $null = Invoke-SccacheControl -Command '--start-server' -Port $port } $ports[0]
             & $class $ports[0] | Should -Be 'BelowNormal'
+            # A dry run leaves the shared server alone. The call after it is the control.
+            $env:SCCACHE_SERVER_PORT = "$($ports[1])"
+            $null = Start-SccacheServer -WhatIf 6>$null
+            & $class $ports[1] | Should -Be 'Normal'
             & $script:CargoModule { param($port) Set-SccacheServerPriority -Port $port } $ports[1]
             & $class $ports[1] | Should -Be 'BelowNormal'
             & $class $ports[2] | Should -Be 'Normal'

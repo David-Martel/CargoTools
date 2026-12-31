@@ -1455,12 +1455,14 @@ function Invoke-SccacheControl {
 function Set-SccacheServerPriority {
     # A server that was started without the wrapper runs at normal priority, and so do its compilers. netstat needs
     # 0.07 s where Get-NetTCPConnection needs 3.7 s, and its column of the remote address does not depend on the language.
+    [CmdletBinding(SupportsShouldProcess)]
     param([Parameter(Mandatory)][int]$Port)
     if (-not (Test-IsWindows)) { return }
     $line = @(& "$env:SystemRoot\System32\netstat.exe" -ano -p TCP 2>$null) -match "^\s*TCP\s+(127\.0\.0\.1|0\.0\.0\.0):$Port\s+0\.0\.0\.0:0\s"
     if ("$($line | Select-Object -First 1)" -notmatch '(\d+)\s*$') { return }
     $server = Get-Process -Id ([int]$Matches[1]) -ErrorAction SilentlyContinue
-    if ($server -and $server.ProcessName -eq 'sccache' -and (Set-BuildPriority $server)) {
+    if (-not $server -or $server.ProcessName -ne 'sccache') { return }
+    if ($PSCmdlet.ShouldProcess("sccache server on port $Port", 'Lower the priority') -and (Set-BuildPriority $server)) {
         Write-Verbose "[priority] the sccache server on port $Port now runs at $(Get-BuildPriorityClass)"
     }
 }
