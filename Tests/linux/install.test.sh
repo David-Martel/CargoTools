@@ -33,6 +33,22 @@ fresh kept; own=$(printf '[net]\nretry = 3\n\n[build] # mine\njobs = 2\n\n[targe
 check "a value of the user stays, the missing one joins its section" '[ $rc = 0 ] && grep -q "jobs is set" <<< "$out" && [ "$(C | sed -n 4,7p)" = "$(printf "[build] # mine\nrustc-wrapper = \"%s\"\nincremental = false\njobs = 2" "$H/.local/lib/fleet-sccache/fleet-rustc")" ]'
 go; go --uninstall; check "the way back restores the user's file after two runs" '[ "$(C)" = "$own" ] && [ -z "$(find "$H" -name "*fleet*")" ]'
 
+# Detects: a config that is valid TOML in another form, changed into one that cargo cannot read: then no build starts at all.
+i=0; while IFS= read -r form; do
+  i=$((i + 1)); fresh "form$i"; printf '%b\n' "$form" > "$H/.cargo/config.toml"; go
+  check "refused, and left as it is: $form" '[ $rc = 2 ] && [ "$(C)" = "$(printf "%b" "$form")" ] && [ -z "$(find "$H" -name "*fleet*")" ]'
+done <<'FORMS'
+build.jobs = 2
+"build".jobs = 2
+build = { jobs = 2 }
+[build]\n"jobs" = 2
+[build]\n'rustc-wrapper' = "x"
+[ build ]\njobs = 2
+["build"]\njobs = 2
+FORMS
+fresh lookalike; printf '# build.jobs = 2\n[build-dependencies]\nx = 1\n[build]\ntarget-dir = "build"\n' > "$H/.cargo/config.toml"; go
+check "a comment and a similar name are no such form (the control)" '[ $rc = 0 ] && [ "$(C | grep -c "^jobs = 4$")" = 1 ]'
+
 fresh inc; printf '[build]\nincremental = true\n' > "$H/.cargo/config.toml"; go
 check "a user who wants incremental compilation keeps it" '[ $rc = 0 ] && [ "$(C | grep -c "^incremental")" = 1 ] && grep -q "^incremental = true$" <<< "$(C)"'
 

@@ -35,6 +35,11 @@ sccache=${FLEET_SCCACHE_PROGRAM:-$cargo_home/bin/sccache}
 [ -x "$sccache" ] || { say "refused: no sccache at $sccache; run: cargo install --locked sccache"; exit 2; }
 systemctl --user show-environment >/dev/null 2>&1 || { say "refused: this user has no systemd session (WSL: systemd=true in /etc/wsl.conf)"; exit 2; }
 [ ! -e "$cargo_home/config" ] || { say "refused: $cargo_home/config is read before config.toml; join the two first"; exit 2; }
+# This script edits lines, it does not read TOML. Of the ways to write these keys it knows `[build]` with bare keys.
+q="[\"']"
+if [ -e "$config" ] && other=$(grep -nE "^[ \t]*($q?build$q?[ \t]*[.=]|\[[ \t]*$q?build$q?[ \t]*\]|${q}(jobs|incremental|rustc-wrapper)${q}[ \t]*=)" "$config" | grep -vE '^[0-9]+:[ \t]*\[build\]' | head -n 1) && [ -n "$other" ]; then
+  say "refused: line $other of $config is a form that this script cannot edit; write it as [build] with plain keys below it"; exit 2
+fi
 if listens && ! systemctl --user -q is-active fleet-sccache.service; then
   # sccache cannot say what it compiles, but each compile keeps a connection open.
   for _ in 1 2 3 4 5 6 7 8 9 10; do in_use && { say "refused: the server on port $port compiles for somebody; try again later"; exit 2; }; sleep 0.2; done
