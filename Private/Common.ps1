@@ -425,7 +425,7 @@ function Add-CargoTargetDirArg {
 function Get-BuildPriorityClass {
     # CARGOTOOLS_BUILD_PRIORITY: BelowNormal (also when it is not set), Idle, or Normal, which changes nothing.
     $asked = "$env:CARGOTOOLS_BUILD_PRIORITY".Trim()
-    if ($asked -in 'Normal', 'BelowNormal', 'Idle') { return $asked }
+    foreach ($class in 'Normal', 'BelowNormal', 'Idle') { if ($asked -eq $class) { return $class } } # one spelling for the comparison of the order
     if ($asked) { Write-Warning "CARGOTOOLS_BUILD_PRIORITY=$asked is not Normal, BelowNormal or Idle; builds run at BelowNormal." }
     'BelowNormal'
 }

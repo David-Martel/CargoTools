@@ -29,6 +29,7 @@ Describe 'Priority of a build' -Skip:(-not $IsWindows) {
         # measurement, that is slowed down with it.
         @{ Command = 'build'; Asked = ''; Expected = 'BelowNormal' }
         @{ Command = 'build'; Asked = 'Idle'; Expected = 'Idle' }
+        @{ Command = 'build'; Asked = 'idle'; Expected = 'Idle' }
         @{ Command = 'build'; Asked = 'Normal'; Expected = 'Normal' }
         @{ Command = 'run'; Asked = ''; Expected = 'Normal' }
         @{ Command = 'bench'; Asked = ''; Expected = 'Normal' }
