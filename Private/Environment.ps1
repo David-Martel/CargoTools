@@ -748,9 +748,7 @@ function Restore-MsvcEnv {
         if (-not (Test-Path -LiteralPath $Path)) { return $false }
         $kept = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json -AsHashtable
         if ($kept.schema -cne 'cargotools-msvc-env/v1' -or $kept.stamp -cne $Stamp) { return $false }
-        foreach ($folder in $kept.variables.VCToolsInstallDir, @($kept.pathBefore)[0]) {
-            if (-not $folder -or -not (Test-Path -LiteralPath $folder)) { return $false }
-        }
+        if (-not $kept.compiler -or -not (Test-Path -LiteralPath $kept.compiler -PathType Leaf)) { return $false }
         $old = $env:PATH
         foreach ($name in $kept.variables.Keys) { Set-Item -Path "Env:$name" -Value $kept.variables[$name] }
         $env:__VSCMD_PREINIT_PATH = $old
@@ -774,11 +772,15 @@ function Save-MsvcEnv {
     }
     $new = "$Path.$PID.new"
     try {
+        $inFront = @($env:PATH.Substring(0, $at).Split(';', [StringSplitOptions]::RemoveEmptyEntries))
+        $compiler = $inFront | ForEach-Object { Join-Path $_ 'cl.exe' } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+        if (-not $compiler) { return }
         $kept = [ordered]@{
             schema     = 'cargotools-msvc-env/v1'
             stamp      = $Stamp
+            compiler   = $compiler
             variables  = $variables
-            pathBefore = @($env:PATH.Substring(0, $at).Split(';', [StringSplitOptions]::RemoveEmptyEntries))
+            pathBefore = $inFront
             pathAfter  = @($env:PATH.Substring($at + $Before['PATH'].Length).Split(';', [StringSplitOptions]::RemoveEmptyEntries))
         }
         $null = New-Item -ItemType Directory -Path (Split-Path $Path) -Force

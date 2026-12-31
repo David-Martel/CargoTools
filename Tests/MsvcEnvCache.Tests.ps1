@@ -19,7 +19,7 @@ AfterAll { foreach ($n in $script:Names) { Set-TestEnvVariable -Name $n -Value $
 Describe 'The kept Visual Studio environment' -Skip:(-not $IsWindows) {
     BeforeEach {
         $script:Root = Join-Path $TestDrive ([guid]::NewGuid().ToString('N')); $script:Tools = Join-Path $script:Root 'tools'
-        $null = New-Item -ItemType Directory -Path $script:Tools -Force
+        $null = New-Item -ItemType Directory -Path $script:Tools -Force; Set-Content -LiteralPath (Join-Path $script:Tools 'cl.exe') -Value 'x'
         $script:Runs = Join-Path $script:Root 'runs'
         $script:Script = Join-Path $script:Root 'msvc-env.ps1'
         Set-Content -LiteralPath $script:Script -Value @"
@@ -60,7 +60,8 @@ Add-Content -LiteralPath '$script:Runs' -Value run
 
     It 'runs the script again when <Case>' -TestCases @(
         @{ Case = 'an installation of Visual Studio or a Windows SDK has changed'; Do = { $env:B_STAMP = 'vs2' } }
-        @{ Case = 'the compiler of the file is gone'; Do = { Remove-Item -LiteralPath $script:Tools } }
+        @{ Case = 'the compiler of the file is gone'; Do = { Remove-Item -LiteralPath $script:Tools -Recurse } }
+        @{ Case = 'only the compiler itself is gone, not its folder'; Do = { Remove-Item -LiteralPath (Join-Path $script:Tools 'cl.exe') } }
         @{ Case = 'the file is damaged'; Do = { Get-ChildItem (Join-Path $script:Root 'CargoTools\msvc-env-*.json') | Set-Content -Value '{ "schema": ' } }
         @{ Case = 'the script itself has changed'; Do = { Add-Content -LiteralPath $script:Script -Value '# newer' } }
         @{ Case = 'the caller asks for it'; Do = { $env:CARGOTOOLS_FORCE_MSVC_ENV = '1' } }
