@@ -392,22 +392,22 @@ Causes:
 
 ### Quality Gate Surprises
 
-**Symptom:** `cargo build` runs `cargo clippy --fix`, `cargo fmt`, and post-build `cargo nextest run` without you asking. Build seemingly hangs or modifies files unexpectedly.
+**Symptom:** `cargo build` also runs clippy, `cargo fmt --check` and the tests.
 
-**Cause:** `CARGOTOOLS_ENFORCE_QUALITY=1` is the default. The wrapper auto-enables `--fix` and runs nextest + doctests after a successful build.
+**Cause:** It is a release build, the repository asks for the gates in its `Cargo.toml`, or `CARGOTOOLS_ENFORCE_QUALITY=1` is
+set ([when the gates run](wrappers.md#when-the-gates-run)). They never change a file; only `--fix` and `CARGOTOOLS_AUTO_FIX=1`
+do.
 
-**Disable:**
+**Turn them off for one session:**
 
 ```powershell
 PS C:\> $env:CARGOTOOLS_ENFORCE_QUALITY = '0'
 PS C:\> cargo build --release
 ```
 
-Or per-invocation:
+**Symptom:** "Only built: clippy and fmt and the tests did not run."
 
-```powershell
-PS C:\> cargo --raw build --release
-```
+**Cause:** A plain build only builds. Run `cargo build --gates` before you push.
 
 ## Filing a Bug Report
 

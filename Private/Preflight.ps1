@@ -52,8 +52,79 @@ function Split-PreflightArgs {
     }
 }
 
+function Test-ReleaseBuild {
+    <#
+    .SYNOPSIS
+    True when these cargo arguments build with a profile that is meant to be shipped.
+    .DESCRIPTION
+    --release, -r, and every --profile except dev, test and names that end in -dev: an unknown profile counts as a release,
+    so that a mistake costs time and not a check.
+    #>
+    param([string[]]$ArgsList)
+    [string[]]$list = Normalize-ArgsList (Strip-ArgsAfterDoubleDash $ArgsList)
+    for ($i = 0; $i -lt $list.Count; $i++) {
+        if ($list[$i] -ceq '--release' -or $list[$i] -cmatch '^-[qv]*r[qv]*$') { return $true }
+        $name = if ($list[$i] -ceq '--profile') { if ($i + 1 -lt $list.Count) { $list[$i + 1] } else { '' } }
+        elseif ($list[$i] -clike '--profile=*') { $list[$i].Substring(10) }
+        else { continue }
+        if ($name -cnotmatch '^(dev|test|.+-dev)$') { return $true }
+    }
+    return $false
+}
+
+function Test-ProjectGateSetting {
+    <#
+    .SYNOPSIS
+    True when the repository asks for the gates after each build.
+    .DESCRIPTION
+    It says so in a Cargo.toml, which cargo itself leaves alone:
+
+        [workspace.metadata.cargotools]     # or [package.metadata.cargotools]
+        gates = true
+
+    Read are the manifest of the build and those in the folders above it, up to the root of the git repository. Any value
+    but false counts as true.
+    #>
+    param([string[]]$ArgsList)
+    $folder = (Get-Location -PSProvider FileSystem).ProviderPath
+    [string[]]$list = Normalize-ArgsList (Strip-ArgsAfterDoubleDash $ArgsList)
+    for ($i = 0; $i -lt $list.Count; $i++) {
+        $manifest = if ($list[$i] -ceq '--manifest-path' -and $i + 1 -lt $list.Count) { $list[$i + 1] }
+        elseif ($list[$i] -clike '--manifest-path=*') { $list[$i].Substring(16) }
+        if ($manifest) { $folder = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath([IO.Path]::Combine($folder, $manifest))) }
+    }
+    for (; $folder; $folder = [IO.Path]::GetDirectoryName($folder)) {
+        $file = [IO.Path]::Combine($folder, 'Cargo.toml')
+        if ([IO.File]::Exists($file)) {
+            $table = [regex]::Match([IO.File]::ReadAllText($file),
+                '(?ms)^[ \t]*\[(?:workspace|package)\.metadata\.cargotools\][^\n]*\n(.*?)(?=^[ \t]*\[|\z)')
+            $value = [regex]::Match($table.Groups[1].Value, '(?m)^[ \t]*gates[ \t]*=[ \t]*([^\s#]+)')
+            if ($value.Success) { return $value.Groups[1].Value -cne 'false' }
+        }
+        $git = [IO.Path]::Combine($folder, '.git')
+        if ([IO.Directory]::Exists($git) -or [IO.File]::Exists($git)) { break }
+    }
+    return $false
+}
+
+function Test-QualityGate {
+    <#
+    .SYNOPSIS
+    Whether the gates (check, clippy, fmt, and the tests after a build) run for this command.
+    .DESCRIPTION
+    The first that says something decides: --gates, CARGOTOOLS_ENFORCE_QUALITY, a release build (yes), the repository's own
+    setting (yes), and then the command: a plain build only builds. For every other command the answer is yes, as before.
+    #>
+    param([string[]]$ArgsList, [bool]$Requested)
+    if ($Requested) { return $true }
+    if ($env:CARGOTOOLS_ENFORCE_QUALITY) { return [bool](Test-Truthy $env:CARGOTOOLS_ENFORCE_QUALITY) }
+    if ((Get-PrimaryCommand $ArgsList) -cne 'build') { return $true }
+    return (Test-ReleaseBuild $ArgsList) -or (Test-ProjectGateSetting $ArgsList)
+}
+
 function Apply-PreflightEnvDefaults {
-    param([hashtable]$State)
+    # EnforceQuality: the answer of Test-QualityGate. Without it the variable decides alone, and the default is yes.
+    param([hashtable]$State, [Nullable[bool]]$EnforceQuality)
 
     if (-not $State.Enabled -and -not $State['ExplicitDisable'] -and $env:CARGO_PREFLIGHT -and $env:CARGO_PREFLIGHT -ne '0') {
         $State.Enabled = $true
@@ -79,16 +150,14 @@ function Apply-PreflightEnvDefaults {
     }
     if (-not $State.Mode) { $State.Mode = 'check' }
 
-    # Mandatory quality-gate defaults (enabled unless explicitly disabled).
+    # Quality-gate defaults.
     # This enforces read-only check, lint, and formatting checks before compilation.
     # Explicit --no-preflight must win over machine defaults and later enable flags.
     # Source changes require a separate --fix or CARGOTOOLS_AUTO_FIX opt-in.
-    $enforceQuality = if ($env:CARGOTOOLS_ENFORCE_QUALITY) {
-        Test-Truthy $env:CARGOTOOLS_ENFORCE_QUALITY
-    } else {
-        $true
+    if ($null -eq $EnforceQuality) {
+        $EnforceQuality = if ($env:CARGOTOOLS_ENFORCE_QUALITY) { Test-Truthy $env:CARGOTOOLS_ENFORCE_QUALITY } else { $true }
     }
-    if ($enforceQuality -and -not $State['ExplicitDisable']) {
+    if ($EnforceQuality -and -not $State['ExplicitDisable']) {
         $State.Enabled = $true
         if ($env:CARGOTOOLS_PREFLIGHT_MODE) {
             $State.Mode = $env:CARGOTOOLS_PREFLIGHT_MODE

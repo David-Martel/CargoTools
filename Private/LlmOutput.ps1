@@ -427,6 +427,10 @@ function Format-LlmBuildSummary {
     Primary cargo command that was run.
     .PARAMETER Duration
     Build duration as TimeSpan.
+    .PARAMETER Checked
+    For a build: whether check, clippy and fmt ran and passed. Left out of the JSON when not given.
+    .PARAMETER Tested
+    For a build: whether the tests ran and passed. Left out of the JSON when not given.
     #>
     [CmdletBinding()]
     param(
@@ -437,7 +441,11 @@ function Format-LlmBuildSummary {
         [string]$Command = 'build',
 
         [Parameter()]
-        [System.TimeSpan]$Duration
+        [System.TimeSpan]$Duration,
+
+        [Nullable[bool]]$Checked,
+
+        [Nullable[bool]]$Tested
     )
 
     $status = if ($ExitCode -eq 0) { 'success' } else { 'failure' }
@@ -449,6 +457,8 @@ function Format-LlmBuildSummary {
         command    = $Command
         duration_s = $durationSec
     }
+    if ($null -ne $Checked) { $summary['checked'] = [bool]$Checked }
+    if ($null -ne $Tested) { $summary['tested'] = [bool]$Tested }
 
     $json = $summary | ConvertTo-Json -Compress
     Write-Host "CARGO_LLM_STATUS: $json"

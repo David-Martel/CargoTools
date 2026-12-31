@@ -1,6 +1,12 @@
 # Changelog
 
 ## Unreleased
+- **Changed: `cargo build` only builds.** It also ran check, clippy, fmt and all tests, which took 3.5 to 6 times the
+  processor time of the build. Now it does so with `--gates`, with `--release` or another shipping profile, and in a repository that
+  asks for it in its `Cargo.toml`. A build without them says so in one line, and in the fields `checked` and `tested` of
+  `--llm-output`. `CARGOTOOLS_ENFORCE_QUALITY=1` brings the old default back. `check`, `clippy`, `test` and `bench` are as
+  they were ([guide](docs/wrappers.md#when-the-gates-run)).
+- **Fix: `cargo b` is the same command as `cargo build`.** It never ran the gates.
 - **Changed: a session loads the Visual Studio environment from a file.** The Visual Studio script takes about 5 s, and every
   new session ran it. What it changes is kept now, until an installation of Visual Studio or a Windows SDK changes
   ([guide](docs/wrappers.md#the-kept-visual-studio-environment)).

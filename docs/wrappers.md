@@ -213,6 +213,7 @@ Direct Windows/MSVC backend. This is the wrapper invoked by `cargo-route` when t
 | `--preflight-force` | off | Force preflight even when an IDE context is detected. |
 | `--fix` | off (auto-on with quality gate) | Auto-apply clippy + fmt fixes during preflight. |
 | `--quick-check` / `--no-quick-check` | off | Rewrite `build` -> `check` for fast validation. |
+| `--gates` | off | Run check, clippy, fmt and the tests with a build ([when they run](#when-the-gates-run)). |
 | `--nextest` / `--no-nextest` | auto | Force or skip cargo-nextest test runner. |
 | `--timings` / `--no-timings` | off | Append `--timings` for HTML build report. |
 | `--release-optimized` | off | Add thin LTO + codegen-units=1 for release builds. |
@@ -512,9 +513,35 @@ Tests: [BuildPriority.Tests.ps1](../Tests/BuildPriority.Tests.ps1).
 | Variable | Values | Purpose |
 |---|---|---|
 | `CARGOTOOLS_RUST_TOOLCHAIN` | toolchain name (e.g. `stable`, `1.78.0`) | Pin wrapper toolchain. |
-| `CARGOTOOLS_ENFORCE_QUALITY` | `1`, `0` | Mandatory quality gate (autofix + clippy + fmt). Default `1`. |
-| `CARGOTOOLS_RUN_TESTS_AFTER_BUILD` | `1`, `0` | Mandatory post-build nextest. Default = quality-gate value. |
-| `CARGOTOOLS_RUN_DOCTESTS_AFTER_BUILD` | `1`, `0` | Mandatory post-build doctests. Default = quality-gate value. |
+| `CARGOTOOLS_ENFORCE_QUALITY` | `1`, `0` | The gates for every command, or for none. Not set: [as below](#when-the-gates-run). |
+| `CARGOTOOLS_RUN_TESTS_AFTER_BUILD` | `1`, `0` | nextest after a build. Not set: together with the gates. |
+| `CARGOTOOLS_RUN_DOCTESTS_AFTER_BUILD` | `1`, `0` | Doctests after that. Not set: together with the gates. |
+
+#### When the gates run
+
+The gates are `check`, `clippy -D warnings` and `fmt --check` before a build, and nextest and the doctests after it. A plain
+`cargo build` only builds. The first line that applies decides:
+
+| Case | Gates |
+|---|---|
+| `cargo build --gates` | yes |
+| `CARGOTOOLS_ENFORCE_QUALITY` is set | as it says |
+| `--release`, `-r`, or a `--profile` other than `dev`, `test` and `*-dev` | yes |
+| the repository asks for them | yes |
+| `cargo build`, `cargo b` | no |
+| `check`, `bench` | check, clippy and fmt first, as before |
+
+A repository asks for them in the `Cargo.toml` of its workspace or package. Do that where neither CI nor a pre-push hook runs
+clippy and the tests:
+
+```toml
+[workspace.metadata.cargotools]   # or [package.metadata.cargotools]
+gates = true
+```
+
+A build that skipped something names it in one line (on stderr with `--quiet`), and `--llm-output` has the fields `checked`
+and `tested`. Before a push, run `cargo build --gates`, or clippy and the tests by themselves. `cargo-docker` and `cargo-wsl`
+keep their own default: their preflight runs unless `--no-preflight` is given.
 
 ### rust-analyzer
 
