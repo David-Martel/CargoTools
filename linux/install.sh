@@ -37,13 +37,13 @@ systemctl --user show-environment >/dev/null 2>&1 || { say "refused: this user h
 [ ! -e "$cargo_home/config" ] || { say "refused: $cargo_home/config is read before config.toml; join the two first"; exit 2; }
 # This script edits lines, it does not read TOML. Of the ways to write these keys it knows `[build]` with bare keys.
 q="[\"']"
-if [ -e "$config" ] && other=$(grep -nE "^[ \t]*($q?build$q?[ \t]*[.=]|\[[ \t]*$q?build$q?[ \t]*\]|${q}(jobs|incremental|rustc-wrapper)${q}[ \t]*=)" "$config" | grep -vE '^[0-9]+:[ \t]*\[build\]' | head -n 1) && [ -n "$other" ]; then
+if [ -e "$config" ] && other=$(grep -nE "^[[:space:]]*($q?build$q?[[:space:]]*[.=]|\[[[:space:]]*$q?build$q?[[:space:]]*\]|${q}(jobs|incremental|rustc-wrapper)${q}[[:space:]]*=)" "$config" | grep -vE '^[0-9]+:[[:space:]]*\[build\]' | head -n 1) && [ -n "$other" ]; then
   say "refused: line $other of $config is a form that this script cannot edit; write it as [build] with plain keys below it"; exit 2
 fi
-if listens && ! systemctl --user -q is-active fleet-sccache.service; then
+if listens; then
   # sccache cannot say what it compiles, but each compile keeps a connection open.
   for _ in 1 2 3 4 5 6 7 8 9 10; do in_use && { say "refused: the server on port $port compiles for somebody; try again later"; exit 2; }; sleep 0.2; done
-  SCCACHE_SERVER_PORT=$port "$sccache" --stop-server >/dev/null 2>&1
+  systemctl --user -q is-active fleet-sccache.service || SCCACHE_SERVER_PORT=$port "$sccache" --stop-server >/dev/null 2>&1
 fi
 
 [ -e "$HOME/.config/cargotools/stores.env" ] || say "note: no ~/.config/cargotools/stores.env, so the disk alone serves (linux/stores.example)"
@@ -55,8 +55,8 @@ if [ -e "$config" ]; then [ -e "$config.before-fleet-sccache" ] || [ -e "$config
 else : > "$config"; : > "$config.made-by-fleet-sccache"; fi
 
 add() { # SECTION KEY VALUE: into the section, unless it has the key
-  local head="^[ \t]*\\[$1\\][ \t]*(#.*)?\$"
-  if awk -v head="${head//\\/\\\\}" -v key="$2" '/^[ \t]*\[/ { inside = ($0 ~ head) } inside && $0 ~ "^[ \t]*" key "[ \t]*=" { found = 1 } END { exit !found }' "$config"; then
+  local head="^[[:space:]]*\\[$1\\][[:space:]]*(#.*)?\$"
+  if awk -v head="${head//\\/\\\\}" -v key="$2" '/^[[:space:]]*\[/ { inside = ($0 ~ head) } inside && $0 ~ "^[[:space:]]*" key "[[:space:]]*=" { found = 1 } END { exit !found }' "$config"; then
     say "$2 is set in $config already and stays"; return
   fi
   if grep -qE "$head" "$config"; then sed -i -E "0,/$head/s||&\n$2 = $3|" "$config"

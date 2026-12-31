@@ -46,6 +46,8 @@ build = { jobs = 2 }
 [ build ]\njobs = 2
 ["build"]\njobs = 2
 FORMS
+fresh tab; printf '\t[build]\t\n\tjobs\t= 2\n' > "$H/.cargo/config.toml"; go
+check "tabs around the names: still one section and one value" '[ $rc = 0 ] && [ "$(C | grep -c "build\]")" = 1 ] && [ "$(C | grep -c "jobs")" = 1 ] && [ "$(C | grep -c "^rustc-wrapper")" = 1 ]'
 fresh lookalike; printf '# build.jobs = 2\n[build-dependencies]\nx = 1\n[build]\ntarget-dir = "build"\n' > "$H/.cargo/config.toml"; go
 check "a comment and a similar name are no such form (the control)" '[ $rc = 0 ] && [ "$(C | grep -c "^jobs = 4$")" = 1 ]'
 
@@ -67,6 +69,9 @@ check "a config without the section gets one of its own" '[ $rc = 0 ] && [ "$(C 
 fresh busy; touch "$H/listens"; echo ESTAB > "$H/busy"; go
 check "a server that compiles for somebody is not stopped" '[ $rc = 2 ] && ! grep -q "stop-server" "$H/calls" && [ ! -e "$H/.cargo/config.toml" ]'
 fresh idle; touch "$H/listens"; go; check "an idle one is replaced (the control)" '[ $rc = 0 ] && grep -q "stop-server" "$H/calls"'
+
+fresh again; go; : > "$H/calls"; echo ESTAB > "$H/busy"; go
+check "our own service is not restarted either while it compiles" '[ $rc = 2 ] && ! grep -q "restart" "$H/calls" && grep -q "rustc-wrapper" <<< "$(C)"'
 
 fresh broken; echo '[net]' > "$H/.cargo/config.toml"; touch "$H/broken"; go
 check "a server that does not come up leaves cargo as it was" '[ $rc = 1 ] && [ "$(C)" = "[net]" ] && [ -z "$(find "$H" -name "*fleet*")" ]'
