@@ -188,7 +188,8 @@ another `CARGO_HOME` did not matter. What follows from it:
 
 - **One Rust version.** `stable` moves on each host at another time. Until all have moved, the hosts share nothing.
 - **`Initialize-RustDefaults -Scope Cargo` removes the two profiles and the rustflag** from `$CARGO_HOME/config.toml` when they are
-  exactly the old hand-written ones, like the [legacy overrides](#legacy-dev-profile-overrides), and saves them in the same file.
+  exactly the old hand-written ones, like the [legacy overrides](#legacy-dev-profile-overrides), and saves them in the same file, or in
+  `config.toml.legacy-dev-profile.2.toml` when an earlier version has written the first one without them.
   rustc asks the MSVC linker for debug information by itself. A `[profile.release]` stays: it decides what a released program is.
 - **`CARGO_USE_LLD=0` is a user variable**, which the function does not touch. Remove it on the host. Then wrapper builds take
   `rust-lld`.

@@ -866,6 +866,25 @@ rustflags = ["-C", "link-arg=-Tlink.x"]
             $names | Should -Be @($Kept) -Because 'the other two are the old ones and go'
         }
 
+        It 'Saves what an older restore file does not hold in a file of its own, and leaves the older one' {
+            # Detects: a host that an earlier version cleaned (it removed only the dependency overrides) losing these parts
+            # for good: they were removed, not saved, and config.toml.bak holds them only until the next run.
+            $first = "$script:ConfigPath.legacy-dev-profile.toml"; $second = "$script:ConfigPath.legacy-dev-profile.2.toml"
+            Remove-Item $second -ErrorAction SilentlyContinue
+            Set-Content -Path $first -Value "[profile.dev.package.syn]`nopt-level = 3`n"
+            $before = Get-Content $first -Raw
+            Set-Content -Path $script:ConfigPath -Value ($script:Splitting + "`n[profile.dev.package.syn]`nopt-level = 3`n")
+            $r = Initialize-RustDefaults -Scope Cargo -PassThru 6>$null
+            $r.CargoConfig.LegacyDevProfileRestorePath | Should -Be $second
+            (& $script:ReadToml -Path $second).Keys | Should -Be @('profile.dev', 'profile.test', 'target.x86_64-pc-windows-msvc')
+            Get-Content $first -Raw | Should -Be $before
+            # The same parts again are saved already, so there is no third file.
+            Set-Content -Path $script:ConfigPath -Value $script:Splitting
+            Initialize-RustDefaults -Scope Cargo 6>$null
+            Test-Path "$script:ConfigPath.legacy-dev-profile.3.toml" | Should -BeFalse
+            Remove-Item $second
+        }
+
         It 'Keeps all of them with -KeepLegacyDevProfile' {
             Set-Content -Path $script:ConfigPath -Value $script:Splitting
             Initialize-RustDefaults -Scope Cargo -KeepLegacyDevProfile 6>$null

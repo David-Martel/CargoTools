@@ -19,7 +19,8 @@ Overwrite existing values instead of merging (only adds missing keys by default)
 Keep the legacy dev-profile dependency overrides (`[profile.dev.package."*"] opt-level = 2, debug = false` and
 `opt-level = 3` for syn, quote and proc-macro2), the `[profile.dev]` and `[profile.test]` of the same configs and their
 rustflag /DEBUG:FULL. By default they are removed, and the removed sections are
-saved once to `config.toml.legacy-dev-profile.toml` next to the config so they can be pasted back.
+saved once to `config.toml.legacy-dev-profile.toml` next to the config so they can be pasted back. Parts that an earlier
+copy does not hold go to `config.toml.legacy-dev-profile.2.toml`.
 .PARAMETER PassThru
 Return generated config objects instead of just writing files.
 .EXAMPLE
@@ -71,21 +72,34 @@ Initialize-RustDefaults -PassThru
             $existing = $legacyProfile.Config
             $legacyProfileChanges = @($legacyProfile.Changes)
             if ($legacyProfile.Removed.Count -gt 0) {
-                # Keep what was removed, once: a later run must not replace the first copy with an empty one.
+                # Keep what was removed, once: a later run must not replace the first copy with an empty one. A part that no
+                # earlier copy holds (an older version removed fewer) goes into a file of its own beside it.
                 $restoreTarget = "$cargoConfigPath.legacy-dev-profile.toml"
-                if (-not (Test-Path -LiteralPath $restoreTarget)) {
+                $unsaved = $legacyProfile.Removed
+                for ($copy = 2; $unsaved.Count -gt 0 -and (Test-Path -LiteralPath $restoreTarget); $copy++) {
+                    $saved = Read-TomlSections -Path $restoreTarget
+                    $left = [ordered]@{}
+                    foreach ($section in $unsaved.Keys) {
+                        # package."syn" and package.syn are one name.
+                        $same = @($saved.Keys) | Where-Object { $_.Replace('"', '') -ceq $section.Replace('"', '') } | Select-Object -First 1
+                        if (-not $same -or -not (Test-SameTomlTable -Have $saved[$same] -Want $unsaved[$section])) { $left[$section] = $unsaved[$section] }
+                    }
+                    $unsaved = $left
+                    if ($unsaved.Count -gt 0) { $restoreTarget = "$cargoConfigPath.legacy-dev-profile.$copy.toml" }
+                }
+                if ($unsaved.Count -gt 0) {
                     $restoreHeader = "Removed by CargoTools Initialize-RustDefaults from $cargoConfigPath.`nTo restore, paste these sections back into that file (rustflags into the [target] section that is there), then run Initialize-RustDefaults with -KeepLegacyDevProfile."
                     # Any failure here must stop the run before config.toml is rewritten, or the removed sections
                     # would exist nowhere but config.toml.bak. Rethrowing from catch ends the whole function.
                     try {
-                        Write-ConfigFile -Path $restoreTarget -Content (ConvertTo-TomlString -Data $legacyProfile.Removed -Header $restoreHeader) -NoBackup -ErrorAction Stop
+                        Write-ConfigFile -Path $restoreTarget -Content (ConvertTo-TomlString -Data $unsaved -Header $restoreHeader) -NoBackup -ErrorAction Stop
                     } catch {
                         throw "Initialize-RustDefaults: could not save the legacy dev-profile sections to '$restoreTarget'; $cargoConfigPath was not changed. $($_.Exception.Message)"
                     }
                     # Report the file only when this run created it (never under -WhatIf).
                     if (Test-Path -LiteralPath $restoreTarget) { $legacyProfileRestorePath = $restoreTarget }
                 } else {
-                    # An earlier run's copy is kept as it is; this run's removed sections are only in config.toml.bak.
+                    # An earlier run has saved all of this already; its copy is kept as it is.
                     $legacyProfileRestoreExisted = $restoreTarget
                 }
             }
