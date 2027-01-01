@@ -141,6 +141,8 @@ function Get-WorkflowGateStep {
     param([string]$Path)
     $text = [IO.File]::ReadAllLines($Path)
     if (@($text -match "`t").Count -or @($text -match 'FLAGS.*(cap-lints|-A|--allow)').Count) { return }
+    # An alias stands for text from another place.
+    if (@($text -match '(^ *|[:,\[{-] +)[&*][\w-]+ *($|[,\]}{#])').Count) { return }
     # Flags that go on in the next line: what stands there could allow the warnings.
     $plain = @($text -match '\S')
     for ($i = 0; $i -lt $plain.Count - 1; $i++) {
