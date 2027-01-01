@@ -93,7 +93,7 @@ Describe 'Find-RepositoryGate' {
         @{ Case = 'a step that may fail'; Old = "      - name: clippy`n"; New = "      - name: clippy`n        continue-on-error: true`n" }
         @{ Case = 'the command in a comment'; Old = 'cargo test --workspace'; New = '# cargo test --workspace' }
         @{ Case = 'the command only in a name'; Old = 'run: cargo clippy --workspace --all-targets -- -D warnings'; New = "run: 'true'`n      - name: cargo clippy --workspace -- -D warnings" }
-        @{ Case = 'the command in a printed text'; Old = 'cargo test --workspace --locked'; New = 'echo "example; cargo test --workspace; done"' }
+        @{ Case = 'the command in a printed text'; Old = 'cargo test --workspace --locked'; New = 'echo "example; cargo test --workspace; echo done"' }
         @{ Case = 'the command in a text with an escaped quote'; Old = 'cargo test --workspace --locked'; New = 'echo "a \"; cargo test --workspace; echo \" b"' }
         @{ Case = 'the manifest of another folder, behind two spaces'; Old = 'cargo test --workspace --locked'; New = 'cargo test --workspace --manifest-path  tools/Cargo.toml' }
         @{ Case = 'an option in the next line of a plain value'; Old = '-- -D warnings'; New = "-- -D warnings`n          -A clippy::all" }
