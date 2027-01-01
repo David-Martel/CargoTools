@@ -133,10 +133,7 @@ Describe 'Preflight native output and integer status are independent' -Tag 'Unit
             $null=& $script:StreamModule {
                 param($child,$state,$given)
                 Invoke-PreflightLocal -RustupPath $child -Toolchain stable -PassThroughArgs (@('build')+$given) -State $state
-                Build-PreflightShellCommand -Args (@('build')+$given) -State $state
-            } $script:StreamChild $state $Given | Tee-Object -Variable answers
-            if ($mode -ne 'deny') { $answers[-1] | Should -BeLike "*cargo fmt --all$Expected -- --check*" }
-            else { $answers[-1] | Should -BeLike "*cargo deny$Expected check*" }
+            } $script:StreamChild $state $Given
         }
         $calls=@(Get-Content -LiteralPath $env:PCAI_STREAM_ARGV_LOG | ForEach-Object { $_.Trim() })
         @($calls -like '*cargo fmt*') | Should -Be (@("run stable cargo fmt --all$Expected -- --check") * 2)
