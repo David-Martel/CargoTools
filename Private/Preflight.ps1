@@ -256,6 +256,10 @@ function Invoke-PreflightLocal {
     if (-not $primary -or @('build','test','bench','run','check') -notcontains $primary) { return 0 }
     if ($primary -in @('test','run')) { return 0 }
 
+    # fmt and deny get none of the build's other arguments, but without this one they look for a Cargo.toml here.
+    $named = Get-CargoManifestArg $preflightArgs
+    $manifest = @(if ($named) { '--manifest-path', $named })
+
     $preArgs = Normalize-ArgsList $preflightArgs
     if ($preArgs -isnot [System.Array]) { $preArgs = @($preArgs) }
     for ($j = 0; $j -lt $preArgs.Count; $j++) {
@@ -286,7 +290,7 @@ function Invoke-PreflightLocal {
             }
         }
         'fmt' {
-            & $RustupPath run $Toolchain cargo fmt --all -- --check |
+            & $RustupPath run $Toolchain cargo fmt --all @manifest -- --check |
                 ForEach-Object { if ($null -ne $OutputBuffer) { [void]$OutputBuffer.Add($_) } }
             if ($LASTEXITCODE -ne 0) {
                 if ($State.Blocking) { return $LASTEXITCODE }
@@ -298,7 +302,7 @@ function Invoke-PreflightLocal {
                 Write-Warning 'cargo-deny not found; skipping. Install: cargo install cargo-deny'
                 return 0
             }
-            & $RustupPath run $Toolchain cargo deny check 2>&1 |
+            & $RustupPath run $Toolchain cargo deny @manifest check 2>&1 |
                 ForEach-Object { if ($null -ne $OutputBuffer) { [void]$OutputBuffer.Add($_) } }
             if ($LASTEXITCODE -ne 0) {
                 if ($State.Blocking) { return $LASTEXITCODE }
@@ -339,7 +343,7 @@ function Invoke-PreflightLocal {
                 Write-Warning 'Preflight clippy failed (non-blocking).'
             }
 
-            & $RustupPath run $Toolchain cargo fmt --all -- --check |
+            & $RustupPath run $Toolchain cargo fmt --all @manifest -- --check |
                 ForEach-Object { if ($null -ne $OutputBuffer) { [void]$OutputBuffer.Add($_) } }
             if ($LASTEXITCODE -ne 0) {
                 if ($State.Blocking) { return $LASTEXITCODE }
@@ -349,7 +353,7 @@ function Invoke-PreflightLocal {
             # Optional deny check in 'all' mode (off by default).
             if ($env:CARGOTOOLS_ENABLE_DENY -and (Test-Truthy $env:CARGOTOOLS_ENABLE_DENY)) {
                 if (Test-CargoCommand -Name 'cargo-deny') {
-                    & $RustupPath run $Toolchain cargo deny check 2>&1 |
+                    & $RustupPath run $Toolchain cargo deny @manifest check 2>&1 |
                         ForEach-Object { if ($null -ne $OutputBuffer) { [void]$OutputBuffer.Add($_) } }
                     if ($LASTEXITCODE -ne 0) {
                         if ($State.Blocking) { return $LASTEXITCODE }
@@ -427,6 +431,10 @@ function Build-PreflightShellCommand {
     if (-not $primary -or @('build','test','bench','run','check') -notcontains $primary) { return '' }
     if ($primary -eq 'run') { return '' }
 
+    $named = Get-CargoManifestArg $preflightArgs
+    $manifest = if ($named) { ' ' + (Convert-ArgsToShell @('--manifest-path', $named)) } else { '' }
+    $fmtCheck = "cargo fmt --all$manifest -- --check"; $denyCheck = "cargo deny$manifest check"
+
     $preArgs = $preflightArgs
     for ($j = 0; $j -lt $preArgs.Count; $j++) {
         if (-not $preArgs[$j].StartsWith('-') -and -not $preArgs[$j].StartsWith('+')) {
@@ -442,18 +450,18 @@ function Build-PreflightShellCommand {
             $preArgs = Ensure-MessageFormatShort $preArgs
             if ($State.Strict) { $preArgs += @('--', '-D', 'warnings') }
         }
-        'fmt' { $fmtArgs = @('fmt','--all','--','--check') }
+        'fmt' { $fmtArgs = $true }
         'deny' {
             if ($UseShellEscaping) {
                 if ($State.Blocking) {
-                    return "command -v cargo-deny >/dev/null 2>&1 && cargo deny check && "
+                    return "command -v cargo-deny >/dev/null 2>&1 && $denyCheck && "
                 }
-                return "command -v cargo-deny >/dev/null 2>&1 && { cargo deny check || echo 'Preflight deny check failed (non-blocking).'; }; "
+                return "command -v cargo-deny >/dev/null 2>&1 && { $denyCheck || echo 'Preflight deny check failed (non-blocking).'; }; "
             }
             if ($State.Blocking) {
-                return 'cargo deny check && '
+                return "$denyCheck && "
             }
-            return "if ! cargo deny check; then echo 'Preflight deny check failed (non-blocking).'; fi; "
+            return "if ! $denyCheck; then echo 'Preflight deny check failed (non-blocking).'; fi; "
         }
         'all' {
             $checkArgs = $preflightArgs
@@ -477,26 +485,26 @@ function Build-PreflightShellCommand {
 
             if ($UseShellEscaping) {
                 if ($State.Blocking) {
-                    return "cargo $(Convert-ArgsToShell $checkArgs) && cargo $(Convert-ArgsToShell $clippyArgs) && cargo fmt --all -- --check && "
+                    return "cargo $(Convert-ArgsToShell $checkArgs) && cargo $(Convert-ArgsToShell $clippyArgs) && $fmtCheck && "
                 }
                 return "if ! cargo $(Convert-ArgsToShell $checkArgs); then echo 'Preflight check failed (non-blocking).'; fi; " +
                        "if ! cargo $(Convert-ArgsToShell $clippyArgs); then echo 'Preflight clippy failed (non-blocking).'; fi; " +
-                       "if ! cargo fmt --all -- --check; then echo 'Preflight fmt failed (non-blocking).'; fi; "
+                       "if ! $fmtCheck; then echo 'Preflight fmt failed (non-blocking).'; fi; "
             }
 
             if ($State.Blocking) {
-                return "cargo $($checkArgs -join ' ') && cargo $($clippyArgs -join ' ') && cargo fmt --all -- --check && "
+                return "cargo $($checkArgs -join ' ') && cargo $($clippyArgs -join ' ') && $fmtCheck && "
             }
             return "if ! cargo $($checkArgs -join ' '); then echo 'Preflight check failed (non-blocking).'; fi; " +
                    "if ! cargo $($clippyArgs -join ' '); then echo 'Preflight clippy failed (non-blocking).'; fi; " +
-                   "if ! cargo fmt --all -- --check; then echo 'Preflight fmt failed (non-blocking).'; fi; "
+                   "if ! $fmtCheck; then echo 'Preflight fmt failed (non-blocking).'; fi; "
         }
         default { return '' }
     }
 
     if ($fmtArgs) {
-        if ($State.Blocking) { return 'cargo fmt --all -- --check && ' }
-        return "if ! cargo fmt --all -- --check; then echo 'Preflight fmt failed (non-blocking).'; fi; "
+        if ($State.Blocking) { return "$fmtCheck && " }
+        return "if ! $fmtCheck; then echo 'Preflight fmt failed (non-blocking).'; fi; "
     }
 
     if ($UseShellEscaping) {

@@ -603,7 +603,9 @@ PowerShell resolves '-p' as an ambiguous prefix of common parameters (-PipelineV
                         $wrapperExitCode = $autoFixExitCode
                         return $wrapperExitCode
                     }
-                    & $rustupPath run $toolchain cargo fmt --all
+                    $named = Get-CargoManifestArg $passThrough.ToArray()
+                    $manifest = @(if ($named) { '--manifest-path', $named })
+                    & $rustupPath run $toolchain cargo fmt --all @manifest
                     $formatExitCode = $LASTEXITCODE
                     if ($formatExitCode -ne 0) {
                         Write-CargoStatus -Phase "Preflight" -Message "cargo fmt failed." -Type "Error"
