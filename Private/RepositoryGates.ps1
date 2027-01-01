@@ -106,6 +106,8 @@ function Test-OwnCheckout {
     foreach ($value in [regex]::Matches($with, '(?m)(?:^|[\s{,"''])(?:ref|repository)["'']?\s*:[ ]*(.*)$')) {
         if ($value.Groups[1].Value -cnotmatch "^[`"']?\`$\{\{\s*$known(\s*\|\|\s*$known)*\s*\}\}[`"']?\s*$") { return $false }
     }
+    # Without a ref, another repository gives its default branch.
+    if ($with -cmatch 'head\.repo\.full_name' -and $with -cnotmatch '(?m)(^|[\s{,"''])ref["'']?\s*:') { return $false }
     return $true
 }
 
