@@ -213,6 +213,7 @@ Direct Windows/MSVC backend. This is the wrapper invoked by `cargo-route` when t
 | `--preflight-force` | off | Force preflight even when an IDE context is detected. |
 | `--fix` | off (auto-on with quality gate) | Auto-apply clippy + fmt fixes during preflight. |
 | `--quick-check` / `--no-quick-check` | off | Rewrite `build` -> `check` for fast validation. |
+| `--gates` | off | Run check, clippy, fmt and the tests with a build ([when they run](#when-the-gates-run)). |
 | `--nextest` / `--no-nextest` | auto | Force or skip cargo-nextest test runner. |
 | `--timings` / `--no-timings` | off | Append `--timings` for HTML build report. |
 | `--release-optimized` | off | Add thin LTO + codegen-units=1 for release builds. |
@@ -512,9 +513,58 @@ Tests: [BuildPriority.Tests.ps1](../Tests/BuildPriority.Tests.ps1).
 | Variable | Values | Purpose |
 |---|---|---|
 | `CARGOTOOLS_RUST_TOOLCHAIN` | toolchain name (e.g. `stable`, `1.78.0`) | Pin wrapper toolchain. |
-| `CARGOTOOLS_ENFORCE_QUALITY` | `1`, `0` | Mandatory quality gate (autofix + clippy + fmt). Default `1`. |
-| `CARGOTOOLS_RUN_TESTS_AFTER_BUILD` | `1`, `0` | Mandatory post-build nextest. Default = quality-gate value. |
-| `CARGOTOOLS_RUN_DOCTESTS_AFTER_BUILD` | `1`, `0` | Mandatory post-build doctests. Default = quality-gate value. |
+| `CARGOTOOLS_ENFORCE_QUALITY` | `1`, `0` | The gates for every command, or for none. Not set: [as below](#when-the-gates-run). |
+| `CARGOTOOLS_RUN_TESTS_AFTER_BUILD` | `1`, `0` | nextest after a build. Not set: together with the gates. |
+| `CARGOTOOLS_RUN_DOCTESTS_AFTER_BUILD` | `1`, `0` | Doctests after that. Not set: together with the gates. |
+
+#### When the gates run
+
+The gates are `check`, `clippy -D warnings` and `fmt --check` before a build, and nextest and the doctests after it. A plain
+`cargo build` leaves them out only where a workflow is known to run clippy and the tests on every pull request. The first line
+that applies decides:
+
+| Case | Gates |
+|---|---|
+| `cargo build --gates` | yes |
+| `CARGOTOOLS_ENFORCE_QUALITY` is set | as it says |
+| `--release`, `-r`, or a `--profile` other than `dev`, `test` and `*-dev` | yes |
+| a `Cargo.toml` of the repository says `gates = true` or `false` | as it says |
+| an active workflow runs clippy and the tests on every pull request | no |
+| any other `cargo build` or `cargo b` | yes |
+| `check`, `bench` | check, clippy and fmt first, as before |
+
+**The look at the workflows.** The wrapper reads `.github/workflows` and counts only a command that it is sure of. In doubt the
+gates run. It counts a `cargo clippy ... -- -D warnings` and a `cargo test` or `cargo nextest run` that
+
+- run in the folder of this workspace and judge all of it: a filter, `-p` or `--no-run` does not count, nor does an option that the
+  wrapper does not know, a variable, or a nextest with a `default-filter`;
+- run on `pull_request` without `paths` or `types`, with `main`, `master` or a wildcard if there is a list of branches, and no branch taken out with `!`;
+- stand in a job and a step without a condition and without `continue-on-error`. Only the condition that keeps out forks,
+  `always()` and `!cancelled()` are taken. The jobs that it needs must meet the same;
+- judge the pull request: a job that checks out another `ref` or `repository` counts only when that one is the pull request's own;
+- stand in the workflow itself. The wrapper does not follow a script, an action or a called workflow. A `git`
+  command that could change the checkout, in any step of the job, leaves the job out. In a step's script it takes only
+  commands that it knows to be harmless beside the check, such as `echo`, `mkdir`, `git config` and `set -euo pipefail`. Any other
+  one, an `if`, a loop, a `cd`, a backslash, a pipe, `||` or a variable leaves the step out, and a plain value that goes on in the next
+  line the whole file;
+- can fail the step: as its last command, or in a shell that stops at the first error, which is `bash`, `sh` or the default on
+  Linux. PowerShell goes on after a failed program, so there only the last command counts. A shell of its own
+  (`bash {0}`) counts never;
+- belong to a workflow that is switched on, in a repository with Actions switched on. A checkout does not show that, so the wrapper asks GitHub through `gh`, at most once a day
+  for a repository and for at most five seconds. Without an answer the gates run.
+
+**The repository's own word.** Where a script or a hook runs clippy and the tests, the look finds nothing. Say so in the
+`Cargo.toml` of the workspace or package; `gates = true` keeps the gates on in any case:
+
+```toml
+[workspace.metadata.cargotools]   # or [package.metadata.cargotools]
+gates = false                     # just qa runs them, and CI runs just qa
+```
+
+Every build says in one line whether the gates ran and why, with the file that this rests on (on stderr with `--quiet`).
+`--llm-output` has the fields `checked`, `tested`, `gate_reason` and `gate_files`. Before a push, run `cargo build --gates`, or clippy
+and the tests by themselves. `cargo-docker` and `cargo-wsl` keep their own default: their preflight runs unless
+`--no-preflight` is given.
 
 ### rust-analyzer
 

@@ -1,6 +1,14 @@
 # Changelog
 
 ## Unreleased
+- **Changed: `cargo build` only builds where a workflow checks each pull request.** It also ran check, clippy, fmt and all
+  tests, which took 3.5 to 6 times the processor time of the build. Now a plain build leaves them out when an active GitHub
+  workflow of the repository runs clippy and the tests on every pull request. In doubt they run, and they always run with
+  `--gates` and in a release build. `gates = true` or `false` in the `Cargo.toml` decides before that look. Every build says in
+  one line whether they ran and why; `--llm-output` has it in `checked`, `tested`, `gate_reason` and `gate_files`.
+  `CARGOTOOLS_ENFORCE_QUALITY=1` brings the old default back. `check`, `clippy`, `test` and `bench` are as they were
+  ([guide](docs/wrappers.md#when-the-gates-run)).
+- **Fix: `cargo b` is the same command as `cargo build`.** It never ran the gates.
 - **Fix: a short toolchain name no longer changes the linker.** With `RUSTUP_TOOLCHAIN=1.101.0` or `stable` the wrapper did not
   find that toolchain's `rust-lld` and took an installed LLVM instead. The linker is part of the cache key, so such a build
   shared no crate with other hosts.

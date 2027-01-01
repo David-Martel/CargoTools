@@ -34,7 +34,7 @@ CargoTools is a PowerShell module that wraps `cargo` to make Rust builds on Wind
 - **Self-healing wrappers**: sccache death is detected and the build retries once; OneDrive sharing violations on the module file are retried 3x; PATH conflicts (Strawberry Perl, Git mingw64) are sanitised in-process.
 - **LLM-friendly output**: `--llm` flag emits NDJSON envelopes (`start`/`diagnostic`/`action`/`end`) on stderr while cargo output stays on stdout.
 - **Standardised wrapper UX**: every shim supports `--help`, `--wrapper-version`, `--doctor`, `--diagnose`, `--llm`, `--list-wrappers`, `--no-wrapper` with consistent exit codes 0-4.
-- **Quality gate**: optional mandatory clippy `--fix` + fmt + post-build nextest + doctests, controllable via `CARGOTOOLS_ENFORCE_QUALITY`.
+- **Quality gate**: clippy, fmt, nextest and doctests with every release build, with `cargo build --gates`, and with each `cargo build` in a repository whose workflows do not run them on every pull request ([when they run](docs/wrappers.md#when-the-gates-run)).
 - **Global Rust config management**: `Initialize-RustDefaults` merges optimal defaults into `~/.cargo/config.toml`, `~/rustfmt.toml`, `~/.clippy.toml` without overwriting user customisations.
 - **Curated acceleration toolset**: `Install-CargoAccelerationToolset -Profile Deep` installs fast Rust/Cargo diagnostics such as `cargo-nextest`, `bacon`, `cargo-expand`, `cargo-audit`, `cargo-deny`, `cargo-llvm-cov`, `cargo-machete`, `cargo-semver-checks`, `cargo-mutants`, `samply`, `flamegraph`, `hyperfine`, and daily Rust-authored CLI helpers.
 

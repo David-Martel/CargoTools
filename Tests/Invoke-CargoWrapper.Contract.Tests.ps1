@@ -644,3 +644,186 @@ Describe 'Invoke-CargoWrapper real preflight opt-out contract' {
         Should -Invoke Invoke-RaDiagnosticsLocal -ModuleName CargoTools -Times 0 -Exactly
     }
 }
+
+Describe 'A build only builds' {
+    BeforeAll {
+        # Each project is a repository of its own, so that no Cargo.toml above the test's folder has a say.
+        # All have a workflow that checks every pull request, but those with -Unchecked.
+        function New-GateProject([string]$Name, [string]$Manifest, [string]$Member, [switch]$Unchecked) {
+            $root = Join-Path $TestDrive $Name
+            $null = New-Item -ItemType Directory -Force -Path (Join-Path $root '.git'), (Join-Path $root 'member')
+            Set-Content -LiteralPath (Join-Path $root 'Cargo.toml') -Value $Manifest
+            if ($Member) { Set-Content -LiteralPath (Join-Path $root 'member/Cargo.toml') -Value $Member }
+            if (-not $Unchecked) {
+                $null = New-Item -ItemType Directory -Force -Path (Join-Path $root '.github/workflows')
+                Set-Content -LiteralPath (Join-Path $root '.github/workflows/ci.yml') -Value @(
+                    'on: pull_request', 'jobs:', '  rust:', '    runs-on: ubuntu-latest', '    steps:', '      - run: |',
+                    '          cargo clippy --workspace -- -D warnings', '          cargo test --workspace')
+            }
+            $root
+        }
+        function Invoke-InProject([string]$Name, [string[]]$Arguments) {
+            Push-Location (Join-Path $TestDrive $Name)
+            try { Invoke-CargoWrapper -ArgumentList $Arguments } finally { Pop-Location }
+        }
+        $plain = "[package]`nname = `"p`"`n"
+        $null = New-GateProject 'plain' $plain
+        $null = New-GateProject 'workspace' "[workspace]`nmembers = [`"member`"]`n[workspace.metadata.cargotools] # ours`n# all of it`ngates = true # always`n[profile.dev]`n" $plain
+        $null = New-GateProject 'package' "$plain[package.metadata.cargotools]`r`ngates = true`r`n"
+        $null = New-GateProject 'off' "$plain[package.metadata.cargotools]`ngates = false`n" -Unchecked
+        $null = New-GateProject 'unchecked' $plain -Unchecked
+        $null = New-Item -ItemType Directory -Force -Path (Join-Path $TestDrive 'loose')
+        Set-Content -LiteralPath (Join-Path $TestDrive 'loose/Cargo.toml') -Value $plain
+        $null = New-GateProject 'other' "$plain[package.metadata.other]`ngates = true`n[package.metadata.cargotools]`nnote = 1`n[features]`ngates = true`n"
+        $null = New-GateProject 'workspace/nested' $plain
+    }
+
+    BeforeEach {
+        foreach ($name in $script:controlledEnvironment | Where-Object { $_ -notlike 'CARGOTOOLS_CONTRACT_*' }) {
+            Set-TestEnvVariable -Name $name -Value $null
+        }
+        $env:CARGO_USE_NEXTEST = '0'
+        $env:CARGOTOOLS_CONTRACT_FAIL_COMMAND = 'never'
+        $env:CARGOTOOLS_CONTRACT_EXIT = '37'
+        # Both outlive a command: an earlier --quiet would still count here.
+        & (Get-Module CargoTools) { $script:LlmOutputMode = $false; $script:VerbosityLevel = 1 }
+        Remove-Item Env:CARGOTOOLS_CONTRACT_ENVLOG -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $env:CARGOTOOLS_CONTRACT_LOG -ErrorAction SilentlyContinue
+        # The preflight and the post-build tests are the real ones; only the host's set-up is replaced.
+        Mock Resolve-CacheRoot -ModuleName CargoTools { $TestDrive }
+        foreach ($name in 'Ensure-MsvcEnv', 'Initialize-CargoEnv', 'Apply-NativeCpuFlag', 'Exit-CargoBuildQueue', 'Show-SccacheStatus', 'Write-CargoBuildPhase', 'Write-CargoDebug') {
+            Mock $name -ModuleName CargoTools {}
+        }
+        Mock Test-CargoMachineDependencies -ModuleName CargoTools { [pscustomobject]@{ Passed = $true } }
+        Mock Resolve-LldLinker -ModuleName CargoTools { $null }
+        Mock Apply-LinkerSettings -ModuleName CargoTools { $false }
+        Mock Start-SccacheServer -ModuleName CargoTools { $true }
+        Mock Enter-CargoBuildQueue -ModuleName CargoTools { [pscustomobject]@{ TicketPath = 'fixture-ticket' } }
+        Mock Get-RustupPath -ModuleName CargoTools { $env:CARGOTOOLS_CONTRACT_SHIM }
+        Mock Resolve-CargoToolchain -ModuleName CargoTools { 'stable' }
+        Mock Write-CargoStatus -ModuleName CargoTools {}
+        Mock Test-AutoCopyEnabled -ModuleName CargoTools { $false }
+        Mock Get-ActiveWorkflow -ModuleName CargoTools { @{ Active = @('.github/workflows/ci.yml') } }
+    }
+
+    AfterEach { & (Get-Module CargoTools) { $script:LlmOutputMode = $false } }
+
+    # Protects: which command runs the gates. A build does not where a workflow checks every pull request; without one, in a
+    #   release, with --gates, or when the repository or the variable asks, it does. check, bench and clippy are as they were.
+    # Detects: the old default (a build that also ran check, clippy, fmt and all tests), and a gate that is lost where it
+    #   has to stay.
+    # Needs: the native Cargo shim and small projects under Pester's TestDrive.
+    # Breadcrumb: Private/Preflight.ps1 (Resolve-QualityGate).
+    It '<Line> in <Project>: gates <Gates>' -ForEach @(
+        @{ Project = 'plain'; Line = 'build'; Gates = $false }
+        @{ Project = 'plain'; Line = 'b'; Gates = $false }
+        @{ Project = 'plain'; Line = 'build --profile dev'; Gates = $false }
+        @{ Project = 'plain'; Line = 'build --profile=quick-dev'; Gates = $false }
+        @{ Project = 'plain'; Line = 'build --gates'; Gates = $true }
+        @{ Project = 'plain'; Line = 'b --gates'; Gates = $true }
+        @{ Project = 'plain'; Line = 'build'; Variable = '1'; Gates = $true }
+        @{ Project = 'plain'; Line = 'build --gates'; Variable = '0'; Gates = $true }
+        @{ Project = 'plain'; Line = 'build --release'; Gates = $true }
+        @{ Project = 'plain'; Line = 'build -r'; Gates = $true }
+        @{ Project = 'plain'; Line = 'b -r'; Gates = $true }
+        @{ Project = 'plain'; Line = 'build --profile dist'; Gates = $true }
+        @{ Project = 'plain'; Line = 'build --profile=release'; Gates = $true }
+        @{ Project = 'off'; Line = 'build -rj1'; Gates = $true }
+        @{ Project = 'plain'; Line = 'build --release'; Variable = '0'; Gates = $false }
+        @{ Project = 'workspace'; Line = 'build'; Gates = $true }
+        @{ Project = 'workspace/member'; Line = 'build'; Gates = $true }
+        @{ Project = 'workspace'; Line = 'build'; Variable = '0'; Gates = $false }
+        @{ Project = 'package'; Line = 'build'; Gates = $true }
+        @{ Project = 'plain'; Line = 'build --manifest-path ../package/Cargo.toml'; Gates = $true }
+        @{ Project = 'package'; Line = 'build --manifest-path=../plain/Cargo.toml'; Gates = $false }
+        @{ Project = 'off'; Line = 'build'; Gates = $false }
+        @{ Project = 'off'; Line = 'build --release'; Gates = $true }
+        @{ Project = 'other'; Line = 'build'; Gates = $false }
+        @{ Project = 'unchecked'; Line = 'build'; Gates = $true }
+        @{ Project = 'unchecked'; Line = 'build'; Variable = '0'; Gates = $false }
+        @{ Project = 'loose'; Line = 'build'; Gates = $true }
+        @{ Project = 'workspace/nested'; Line = 'build'; Gates = $false }
+    ) {
+        Set-TestEnvVariable -Name 'CARGOTOOLS_ENFORCE_QUALITY' -Value $Variable
+        $result = @(Invoke-InProject $Project ($Line -split ' '))
+        $result[-1] | Should -Be 0
+        $calls = @(Read-NativeCall)
+        @($calls | Where-Object { $_[3] -eq 'build' }).Count | Should -Be 1
+        foreach ($gate in 'check', 'clippy', 'fmt') { @($calls | Where-Object { $_[3] -eq $gate }).Count | Should -Be ([int]$Gates) -Because $gate }
+        @($calls | Where-Object { $_ -contains 'nextest' -and $_ -contains '--no-fail-fast' }).Count | Should -Be ([int]$Gates)
+        if (-not $Gates) { $calls.Count | Should -Be 1 }
+    }
+
+    It 'leaves <Command> as it was' -ForEach @(
+        @{ Command = 'check'; First = 'check', 'clippy', 'fmt', 'check' }
+        @{ Command = 'bench'; First = 'check', 'clippy', 'fmt', 'bench' }
+        @{ Command = 'clippy'; First = @('clippy') }
+        @{ Command = 'test'; First = @('test') }
+    ) {
+        $null = @(Invoke-InProject 'plain' @($Command))
+        @(Read-NativeCall | ForEach-Object { $_[3] }) | Should -Be $First
+    }
+
+    # Protects: that nobody takes a build for a checked one.
+    # Detects: a build that ran no gates and says nothing, a line that names a gate that did run, and a line after a
+    #   build that ran them all. With --quiet the line goes to stderr.
+    # Needs: the native Cargo shim. Breadcrumb: Public/Invoke-CargoWrapper.ps1 (the notice after the build).
+    It 'says whether the gates ran, and why: <Line> <Tests>' -ForEach @(
+        @{ Line = 'build'; Says = 'Only built: clippy and fmt and the tests did not run (.github/workflows/ci.yml runs clippy and the tests on every pull request)*cargo build --gates' }
+        @{ Line = 'build'; Tests = '1'; Says = 'Only built: clippy and fmt did not run (.github/workflows/ci.yml *' }
+        @{ Line = 'build --gates'; Tests = '0'; Says = 'Only built: the tests did not run (switched off by *' }
+        @{ Line = 'build --gates --no-preflight'; Says = 'Only built: clippy and fmt did not run (switched off by *' }
+        @{ Line = 'build --gates'; Says = 'Built, and clippy, fmt and the tests ran (--gates was given).' }
+        @{ Line = 'build --release'; Says = 'Built, and * ran (this is a release build).' }
+        @{ Line = 'build --manifest-path ../package/Cargo.toml'; Says = 'Built, and * ran (Cargo.toml says gates = true).' }
+        @{ Line = 'build --manifest-path ../off/Cargo.toml'; Says = 'Only built: * (Cargo.toml says gates = false)*' }
+        @{ Line = 'build --manifest-path ../unchecked/Cargo.toml'; Says = 'Built, and * ran (no workflow here is known to *' }
+        @{ Line = 'check' }
+    ) {
+        Set-TestEnvVariable -Name 'CARGOTOOLS_RUN_TESTS_AFTER_BUILD' -Value $Tests
+        $said = "$env:CARGOTOOLS_CONTRACT_LOG.said"; Set-Content -LiteralPath $said -Value ''
+        Mock Write-CargoStatus -ModuleName CargoTools { Add-Content -LiteralPath "$env:CARGOTOOLS_CONTRACT_LOG.said" -Value $Message }
+        $null = @(Invoke-InProject 'plain' ($Line -split ' '))
+        $lines = @(@(Get-Content -LiteralPath $said) -match '^(Only built|Built)')
+        if ($Says) { $lines.Count | Should -Be 1; $lines[0] | Should -BeLike $Says } else { $lines.Count | Should -Be 0 }
+    }
+
+    It 'says it with --quiet, too, on stderr' {
+        $before = [Console]::Error; $text = [IO.StringWriter]::new()
+        try {
+            [Console]::SetError($text)
+            $null = @(Invoke-InProject 'plain' @('build', '--quiet'))
+        } finally { [Console]::SetError($before) }
+        $text.ToString() | Should -BeLike 'Only built: *'
+    }
+
+    It 'the machine-readable result of <Line>: checked <Checked>, tested <Tested>' -ForEach @(
+        @{ Line = 'build'; Checked = $false; Tested = $false; File = '.github/workflows/ci.yml'; Reason = '*every pull request' }
+        @{ Line = 'build --gates'; Checked = $true; Tested = $true; Reason = '--gates was given' }
+        @{ Line = 'check'; Checked = $null; Tested = $null }
+    ) {
+        $lines = Invoke-InProject 'plain' (@($Line -split ' ') + '--llm-output') 6>&1
+        $status = @($lines | ForEach-Object { "$_" } | Where-Object { $_ -like 'CARGO_LLM_STATUS:*' })
+        $status.Count | Should -Be 1
+        $result = $status[0].Substring(17) | ConvertFrom-Json
+        $result.status | Should -Be 'success'
+        $result.checked | Should -Be $Checked
+        $result.tested | Should -Be $Tested
+        if ($Reason) { $result.gate_reason | Should -BeLike $Reason; @($result.gate_files) -join ',' | Should -Be "$File" }
+        else { $result.PSObject.Properties.Name | Should -Not -Contain 'gate_reason' }
+    }
+
+    It 'a failed gate still stops the build' {
+        $env:CARGOTOOLS_CONTRACT_FAIL_COMMAND = 'clippy'
+        $result = @(Invoke-InProject 'plain' @('build', '--gates') 2>$null)
+        $result[-1] | Should -Be 37
+        @(Read-NativeCall | Where-Object { $_[3] -eq 'build' }).Count | Should -Be 0
+    }
+
+    It 'CARGO_QUICK_CHECK does not turn a plain build into a check' {
+        # Before, the gates of the default held it off. A caller who builds expects a binary.
+        $env:CARGO_QUICK_CHECK = '1'
+        $null = @(Invoke-InProject 'plain' @('build'))
+        @(Read-NativeCall | ForEach-Object { $_[3] }) | Should -Be @('build')
+    }
+}

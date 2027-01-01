@@ -52,8 +52,103 @@ function Split-PreflightArgs {
     }
 }
 
+function Test-ReleaseBuild {
+    <#
+    .SYNOPSIS
+    True when these cargo arguments build with a profile that is meant to be shipped.
+    .DESCRIPTION
+    --release, -r, also with other letters as in -rj1, and every --profile except dev, test and names that end in -dev: an unknown profile counts as a release,
+    so that a mistake costs time and not a check.
+    #>
+    param([string[]]$ArgsList)
+    [string[]]$list = Normalize-ArgsList (Strip-ArgsAfterDoubleDash $ArgsList)
+    for ($i = 0; $i -lt $list.Count; $i++) {
+        if ($list[$i] -ceq '--release' -or $list[$i] -cmatch '^-[qv]*r') { return $true }
+        $name = if ($list[$i] -ceq '--profile') { if ($i + 1 -lt $list.Count) { $list[$i + 1] } else { '' } }
+        elseif ($list[$i] -clike '--profile=*') { $list[$i].Substring(10) }
+        else { continue }
+        if ($name -cnotmatch '^(dev|test|.+-dev)$') { return $true }
+    }
+    return $false
+}
+
+function Get-BuildProject {
+    <#
+    .SYNOPSIS
+    The workspace and the repository of a build, and what its Cargo.toml says about the gates.
+    .DESCRIPTION
+    A repository can say it in a Cargo.toml, which cargo itself leaves alone:
+
+        [workspace.metadata.cargotools]     # or [package.metadata.cargotools]
+        gates = true                        # or false, where a script or a hook of its own runs clippy and the tests
+
+    Read are the manifest of the build and those in the folders above it, up to the root of the git repository. The nearest
+    word counts, and any value but false is a yes.
+    .OUTPUTS
+    @{ Setting = $true, $false or nothing; File = the manifest that says it; Workspace, Root = folders, or nothing }
+    #>
+    param([string[]]$ArgsList)
+    $folder = (Get-Location -PSProvider FileSystem).ProviderPath
+    [string[]]$list = Normalize-ArgsList (Strip-ArgsAfterDoubleDash $ArgsList)
+    for ($i = 0; $i -lt $list.Count; $i++) {
+        $manifest = if ($list[$i] -ceq '--manifest-path' -and $i + 1 -lt $list.Count) { $list[$i + 1] }
+        elseif ($list[$i] -clike '--manifest-path=*') { $list[$i].Substring(16) }
+        if ($manifest) { $folder = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath([IO.Path]::Combine($folder, $manifest))) }
+    }
+    $project = @{ Setting = $null; File = $null; Workspace = $null; Root = $null }; $crate = $null; $closed = $false
+    for (; $folder; $folder = [IO.Path]::GetDirectoryName($folder)) {
+        $file = [IO.Path]::Combine($folder, 'Cargo.toml')
+        if ([IO.File]::Exists($file)) {
+            $text = [IO.File]::ReadAllText($file)
+            $table = [regex]::Match($text, '(?ms)^[ \t]*\[(?:workspace|package)\.metadata\.cargotools\][^\n]*\n(.*?)(?=^[ \t]*\[|\z)')
+            $value = [regex]::Match($table.Groups[1].Value, '(?m)^[ \t]*gates[ \t]*=[ \t]*([^\s#]+)')
+            if ($value.Success -and $null -eq $project.Setting) { $project.Setting = $value.Groups[1].Value -cne 'false'; $project.File = $file }
+            if (-not $crate) { $crate = $folder }
+            if (-not $closed -and $text -match '(?m)^\s*\[workspace\]') {
+                $closed = $true
+                # A crate that the workspace may leave out is not known to be a part of it.
+                if ($crate -eq $folder -or $text -notmatch '(?m)^\s*exclude\s*=') { $project.Workspace = $folder }
+            }
+        }
+        $git = [IO.Path]::Combine($folder, '.git')
+        if ([IO.Directory]::Exists($git) -or [IO.File]::Exists($git)) { $project.Root = $folder; break }
+    }
+    if (-not $closed) { $project.Workspace = $crate }
+    return $project
+}
+
+function Resolve-QualityGate {
+    <#
+    .SYNOPSIS
+    Whether the gates (check, clippy, fmt, and the tests after a build) run for this command, and why.
+    .DESCRIPTION
+    The first that says something decides: --gates, CARGOTOOLS_ENFORCE_QUALITY, a command other than build (yes, as before), a
+    release build (yes), the repository's own setting, and last its workflows: a plain build leaves the gates out only where
+    a workflow is known to run clippy and the tests on every pull request. In doubt they run.
+    .OUTPUTS
+    @{ Run; Why = the reason in words; Files = the files it rests on, below the repository's root }
+    #>
+    param([string[]]$ArgsList, [bool]$Requested)
+    if ($Requested) { return @{ Run = $true; Why = '--gates was given'; Files = @() } }
+    if ($env:CARGOTOOLS_ENFORCE_QUALITY) {
+        return @{ Run = [bool](Test-Truthy $env:CARGOTOOLS_ENFORCE_QUALITY); Why = "CARGOTOOLS_ENFORCE_QUALITY is $env:CARGOTOOLS_ENFORCE_QUALITY"; Files = @() }
+    }
+    if ((Get-PrimaryCommand $ArgsList) -cne 'build') { return @{ Run = $true; Why = 'the command always has them'; Files = @() } }
+    if (Test-ReleaseBuild $ArgsList) { return @{ Run = $true; Why = 'this is a release build'; Files = @() } }
+    $project = Get-BuildProject $ArgsList
+    if ($null -ne $project.Setting) {
+        $file = $project.File
+        if ($project.Root) { $file = $file.Substring($project.Root.Length).TrimStart('\', '/') -replace '\\', '/' }
+        return @{ Run = $project.Setting; Why = "$file says gates = $("$($project.Setting)".ToLowerInvariant())"; Files = @($file) }
+    }
+    if (-not $project.Root -or -not $project.Workspace) { return @{ Run = $true; Why = 'the repository or the workspace of this build is not known'; Files = @() } }
+    $found = Find-RepositoryGate -Workspace $project.Workspace -Root $project.Root
+    return @{ Run = -not $found.Files.Count; Why = $found.Why; Files = $found.Files }
+}
+
 function Apply-PreflightEnvDefaults {
-    param([hashtable]$State)
+    # EnforceQuality: the answer of Resolve-QualityGate. Without it the variable decides alone, and the default is yes.
+    param([hashtable]$State, [Nullable[bool]]$EnforceQuality)
 
     if (-not $State.Enabled -and -not $State['ExplicitDisable'] -and $env:CARGO_PREFLIGHT -and $env:CARGO_PREFLIGHT -ne '0') {
         $State.Enabled = $true
@@ -79,16 +174,14 @@ function Apply-PreflightEnvDefaults {
     }
     if (-not $State.Mode) { $State.Mode = 'check' }
 
-    # Mandatory quality-gate defaults (enabled unless explicitly disabled).
+    # Quality-gate defaults.
     # This enforces read-only check, lint, and formatting checks before compilation.
     # Explicit --no-preflight must win over machine defaults and later enable flags.
     # Source changes require a separate --fix or CARGOTOOLS_AUTO_FIX opt-in.
-    $enforceQuality = if ($env:CARGOTOOLS_ENFORCE_QUALITY) {
-        Test-Truthy $env:CARGOTOOLS_ENFORCE_QUALITY
-    } else {
-        $true
+    if ($null -eq $EnforceQuality) {
+        $EnforceQuality = if ($env:CARGOTOOLS_ENFORCE_QUALITY) { Test-Truthy $env:CARGOTOOLS_ENFORCE_QUALITY } else { $true }
     }
-    if ($enforceQuality -and -not $State['ExplicitDisable']) {
+    if ($EnforceQuality -and -not $State['ExplicitDisable']) {
         $State.Enabled = $true
         if ($env:CARGOTOOLS_PREFLIGHT_MODE) {
             $State.Mode = $env:CARGOTOOLS_PREFLIGHT_MODE

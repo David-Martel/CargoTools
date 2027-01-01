@@ -92,6 +92,7 @@ PowerShell resolves '-p' as an ambiguous prefix of common parameters (-PipelineV
     $useTimings = $null
     $releaseOptimized = $false
     $quickCheck = $null
+    $gatesRequested = $false
     $enforceQuality = $true
     $runPostBuildNextest = $true
     $runPostBuildDoctest = $true
@@ -113,8 +114,8 @@ PowerShell resolves '-p' as an ambiguous prefix of common parameters (-PipelineV
         Write-Host '  - project-local target/ output by default' -ForegroundColor Gray
         Write-Host '  - queued top-level cargo execution to prevent contention storms' -ForegroundColor Gray
         Write-Host '  - sccache port: dynamically selected outside Windows excluded ranges' -ForegroundColor Gray
-        Write-Host '  - quality gate enabled (check + clippy + fmt --check, blocking; fixes opt-in)' -ForegroundColor Gray
-        Write-Host '  - post-build validation enabled (nextest + doctests)' -ForegroundColor Gray
+        Write-Host '  - build runs the gates (check + clippy + fmt --check, then nextest + doctests) unless a workflow does on every pull request' -ForegroundColor Gray
+        Write-Host '  - bench and check run the gates (check + clippy + fmt --check) first; fixes are opt-in' -ForegroundColor Gray
         Write-Host ''
         Write-Host 'Passthrough mode:' -ForegroundColor Yellow
         Write-Host '  --raw | --passthrough       Bypass all wrapper behavior (no preflight, no env, no auto-copy)' -ForegroundColor Gray
@@ -129,6 +130,7 @@ PowerShell resolves '-p' as an ambiguous prefix of common parameters (-PipelineV
         Write-Host '  --preflight-mode <check|clippy|fmt|deny|all>' -ForegroundColor Gray
         Write-Host '  --preflight-ra                  Run rust-analyzer diagnostics before build' -ForegroundColor Gray
         Write-Host '  --no-preflight                  Disable all preflight and RA diagnostics; wins over env and other preflight flags (explicit --fix still applies)' -ForegroundColor Gray
+        Write-Host '  --gates                         Run check, clippy, fmt --check and the tests with a build' -ForegroundColor Gray
         Write-Host '  --fix                           Apply clippy --fix + fmt (mutates source; opt-in only)' -ForegroundColor Gray
         Write-Host '  --preflight-strict              Treat warnings as errors for clippy' -ForegroundColor Gray
         Write-Host '  --preflight-blocking            Fail build on preflight errors' -ForegroundColor Gray
@@ -156,10 +158,10 @@ PowerShell resolves '-p' as an ambiguous prefix of common parameters (-PipelineV
         Write-Host '  CARGO_RELEASE_LTO=1             Enable thin LTO for release builds' -ForegroundColor Gray
         Write-Host '  CARGO_VERBOSITY=llm             Enable JSON output for LLM agents' -ForegroundColor Gray
         Write-Host '  CARGOTOOLS_RUST_TOOLCHAIN=<toolchain>  Pin wrapper rustup toolchain' -ForegroundColor Gray
-        Write-Host '  CARGOTOOLS_ENFORCE_QUALITY=1|0  Toggle mandatory quality gate (default: 1; read-only check/clippy/fmt --check, never mutates source)' -ForegroundColor Gray
+        Write-Host '  CARGOTOOLS_ENFORCE_QUALITY=1|0  The gates for every command, or for none (default: not for a plain build that a workflow checks; never mutates source)' -ForegroundColor Gray
         Write-Host '  CARGOTOOLS_AUTO_FIX=1|0         Opt in to automatic clippy --fix + fmt (mutates source; default: 0)' -ForegroundColor Gray
-        Write-Host '  CARGOTOOLS_RUN_TESTS_AFTER_BUILD=1|0  Toggle mandatory post-build nextest (default: 1)' -ForegroundColor Gray
-        Write-Host '  CARGOTOOLS_RUN_DOCTESTS_AFTER_BUILD=1|0 Toggle mandatory post-build doctests (default: 1)' -ForegroundColor Gray
+        Write-Host '  CARGOTOOLS_RUN_TESTS_AFTER_BUILD=1|0  nextest after a build (default: with the gates)' -ForegroundColor Gray
+        Write-Host '  CARGOTOOLS_RUN_DOCTESTS_AFTER_BUILD=1|0 doctests after a build (default: with the gates)' -ForegroundColor Gray
         Write-Host '  RA_DIAGNOSTICS_FLAGS="--disable-build-scripts --disable-proc-macros"' -ForegroundColor Gray
         Write-Host ''
         Write-Host 'Common helpers:' -ForegroundColor Yellow
@@ -370,6 +372,7 @@ PowerShell resolves '-p' as an ambiguous prefix of common parameters (-PipelineV
             '--no-timings' { $useTimings = $false; continue }
             '--release-optimized' { $releaseOptimized = $true; continue }
             '--quick-check' { $quickCheck = $true; continue }
+            '--gates' { $gatesRequested = $true; continue }
             '--fix' { $fix = $true; continue }
             '--no-quick-check' { $quickCheck = $false; continue }
             '--help' { $helpRequested = $true; $passThrough.Add($arg); continue }
@@ -444,11 +447,15 @@ PowerShell resolves '-p' as an ambiguous prefix of common parameters (-PipelineV
         if ($null -ne $arg) { $passThrough.Add([string]$arg) }
     }
 
-    $enforceQuality = if ($env:CARGOTOOLS_ENFORCE_QUALITY) {
-        Test-Truthy $env:CARGOTOOLS_ENFORCE_QUALITY
-    } else {
-        $true
+    # `cargo b` is `cargo build`: one name from here on, so that both get the same gates.
+    $primaryCmd = Get-PrimaryCommand $passThrough.ToArray()
+    if ($primaryCmd -ceq 'b') {
+        $primaryCmd = 'build'
+        $passThrough[$passThrough.IndexOf('b')] = 'build'
     }
+    $isBuild = $primaryCmd -eq 'build'
+    $gate = Resolve-QualityGate -ArgsList $passThrough.ToArray() -Requested $gatesRequested
+    $enforceQuality = $gate.Run
     $runPostBuildNextest = if ($env:CARGOTOOLS_RUN_TESTS_AFTER_BUILD) {
         Test-Truthy $env:CARGOTOOLS_RUN_TESTS_AFTER_BUILD
     } else {
@@ -463,7 +470,6 @@ PowerShell resolves '-p' as an ambiguous prefix of common parameters (-PipelineV
     # $enforceQuality. It stays opt-in — see the CARGOTOOLS_AUTO_FIX / --fix decision
     # below, once $preflight.Enabled is known.
 
-    $primaryCmd = Get-PrimaryCommand $passThrough.ToArray()
     if ($primaryCmd -eq 'test') {
         $env:CARGO_RA_PREFLIGHT = '0'
     }
@@ -476,7 +482,7 @@ PowerShell resolves '-p' as an ambiguous prefix of common parameters (-PipelineV
     foreach ($arg in @($preflightSplit.Remaining)) {
         if ($null -ne $arg) { $passThrough.Add([string]$arg) }
     }
-    $preflight = Apply-PreflightEnvDefaults $preflightSplit.State
+    $preflight = Apply-PreflightEnvDefaults $preflightSplit.State -EnforceQuality $enforceQuality
     $preflight = Apply-PreflightIdeGuard $preflight
 
     # Auto-fix (clippy --fix + fmt) mutates the source tree, so it is opt-in only — never
@@ -606,6 +612,7 @@ PowerShell resolves '-p' as an ambiguous prefix of common parameters (-PipelineV
                     }
                 }
                 # Preflight phase
+                $checked = $false
                 if ($preflight.Enabled) {
                     Write-CargoBuildPhase -Phase 'Preflight' -Starting
                     $preflightOutput = New-Object 'System.Collections.Generic.List[object]'
@@ -620,6 +627,8 @@ PowerShell resolves '-p' as an ambiguous prefix of common parameters (-PipelineV
                         }
                         Write-CargoStatus -Phase 'Preflight' -Message 'Failed (non-blocking, continuing)' -Type 'Warning'
                     } else {
+                        # Only the whole set that can stop a build counts as checked.
+                        $checked = $preflight['Blocking'] -and $preflight['Mode'] -eq 'all'
                         Write-CargoBuildPhase -Phase 'Preflight' -Complete
                     }
                 }
@@ -637,7 +646,8 @@ PowerShell resolves '-p' as an ambiguous prefix of common parameters (-PipelineV
                 }
 
                 # Quick-check: rewrite 'build' -> 'check' for fast validation
-                if ($null -eq $quickCheck -and $env:CARGO_QUICK_CHECK) {
+                # The variable needs the gates turned off by name as well: a plain build must leave a binary.
+                if ($null -eq $quickCheck -and $env:CARGO_QUICK_CHECK -and $env:CARGOTOOLS_ENFORCE_QUALITY) {
                     $quickCheck = Test-Truthy $env:CARGO_QUICK_CHECK
                 }
                 if ($quickCheck -and $primaryCmd -eq 'build' -and -not $enforceQuality) {
@@ -902,9 +912,22 @@ PowerShell resolves '-p' as an ambiguous prefix of common parameters (-PipelineV
                     Write-CargoBuildPhase -Phase 'PostBuild' -Complete
                 }
 
+                # A build says whether the gates ran and why, also with --quiet: then on stderr, where cargo writes its own lines.
+                $judged = @{}
+                if ($isBuild) {
+                    $judged = @{ Checked = [bool]$checked; Tested = [bool]($primaryCmd -eq 'build' -and $runPostBuildNextest) }
+                    $missing = @(if (-not $judged.Checked) { 'clippy and fmt' }; if (-not $judged.Tested) { 'the tests' })
+                    $why = if ($gate.Run -and $missing.Count) { 'switched off by an option or a variable' } else { $gate.Why }
+                    $judged.GateReason = $why; $judged.GateFiles = $gate.Files
+                    $notice = if ($missing.Count) { "Only built: $($missing -join ' and ') did not run ($why). To run them here: cargo build --gates" }
+                    else { "Built, and clippy, fmt and the tests ran ($why)." }
+                    if ((Get-CargoVerbosity) -ge 1) { Write-CargoStatus -Phase 'Build' -Message $notice -Type $(if ($missing.Count) { 'Warning' } else { 'Info' }) }
+                    else { [Console]::Error.WriteLine($notice) }
+                }
+
                 # LLM build summary
                 if ($script:LlmOutputMode) {
-                    Format-LlmBuildSummary -ExitCode $cargoExitCode -Command $primaryCmd -Duration $buildElapsed
+                    Format-LlmBuildSummary -ExitCode $cargoExitCode -Command $primaryCmd -Duration $buildElapsed @judged
                 }
 
                 # Show sccache stats in verbose mode
