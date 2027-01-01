@@ -66,7 +66,7 @@ function Get-EnforcedStatement {
     $lines = @($Script -split "`n" -match '\S')
     # Programs, which cannot change the shell that runs the next line, and the few commands of the shell that leave it as it is.
     # Every other word ends the reading: a list of the harmful ones is never whole.
-    $harmless = 'cargo(\.exe)?|rustup|rustc|echo|printf|true|test|\[|mkdir|cp|ls|cat|git|sudo|apt-get|curl|uv|python3?|npm|node|cmake|' +
+    $harmless = 'cargo(\.exe)?|rustup|rustc|echo|printf|true|test|\[|mkdir|cp|ls|cat|git(?=\s+(config|diff|log|status|rev-parse|ls-files|--version)\b)|sudo|apt-get|curl|uv|python3?|npm|node|cmake|' +
         'Write-Host|set(\s+-([eux]+|[eux]*o\s+pipefail))+(?=\s*$)'
     $sure = New-Object System.Collections.Generic.List[string]
     for ($i = 0; $i -lt $lines.Count; $i++) {
@@ -89,6 +89,26 @@ function Get-EnforcedStatement {
     return $sure.ToArray()
 }
 
+function Test-OwnCheckout {
+    <#
+    .SYNOPSIS
+    False when a step of this action puts other files than those of the pull request where the commands run.
+    .DESCRIPTION
+    actions/checkout takes the pull request unless it is told otherwise, by a ref or a repository. One that goes into a folder of its own
+    leaves the rest alone.
+    #>
+    param([object[]]$Keys)
+    $action = [string]($Keys | Where-Object { $_.Key -ceq 'uses' } | ForEach-Object { $_.Value })
+    if ($action -notmatch '^["'']?actions/checkout@') { return $true }
+    $with = [string]($Keys | Where-Object { $_.Key -ceq 'with' } | ForEach-Object { "$($_.Value)`n$($_.Lines -join "`n")" })
+    if ($with -match '(?m)(^|[\s{,"''])path["'']?:\s*["'']?[\w.-]*[\w-]') { return $true }
+    $known = 'github\.(event\.pull_request\.head\.(sha|ref|repo\.full_name)|sha|ref|head_ref|repository)'
+    foreach ($value in [regex]::Matches($with, '(?m)(?:^|[\s{,"''])(?:ref|repository)["'']?:[ ]*(.*)$')) {
+        if ($value.Groups[1].Value -cnotmatch "^[`"']?\`$\{\{\s*$known(\s*\|\|\s*$known)*\s*\}\}[`"']?\s*$") { return $false }
+    }
+    return $true
+}
+
 function Get-WorkflowGateStep {
     <#
     .SYNOPSIS
@@ -96,7 +116,7 @@ function Get-WorkflowGateStep {
     .DESCRIPTION
     Left out is everything that may not run or may not fail: a trigger with paths or types, a job or step with a condition or
     with continue-on-error, a job that needs such a job, a called workflow, a shell of its own, and a command in a script with
-    control flow, in a pipe, behind ||, or with a value that only the run knows. Two conditions of a job are known to be harmless: one that keeps
+    control flow, in a job that checks out something else, in a pipe, behind ||, or with a value that only the run knows. Two conditions of a job are known to be harmless: one that keeps
     out pull requests from forks, and one that lets it run after a failed job.
     #>
     param([string]$Path)
@@ -149,6 +169,7 @@ function Get-WorkflowGateStep {
             }
             if ($items.Count) { $items[$items.Count - 1].Add($line) }
         }
+        if (@($items | Where-Object { -not (Test-OwnCheckout @(Read-WorkflowBlock $_)) }).Count) { continue }
         foreach ($item in $items) {
             $keys = @(Read-WorkflowBlock $item)
             $run = @($keys | Where-Object { $_.Key -ceq 'run' })
