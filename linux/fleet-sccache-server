@@ -10,6 +10,13 @@ sccache=${FLEET_SCCACHE_PROGRAM:-$HOME/.cargo/bin/sccache}
 # Where the stores are says a file of the host, never this repository, which is public: linux/stores.example.
 redis_hosts=${FLEET_SCCACHE_REDIS:-}
 s3=${FLEET_SCCACHE_S3:-}
+# A host whose compiles are seldom read back sets READ_ONLY: sccache then reads the S3 store and skips it on writes.
+# A misspelled value must not leave a server that writes, so it starts none.
+s3_mode=${FLEET_SCCACHE_S3_RW_MODE:-}
+case $s3_mode in
+  '' | READ_ONLY | READ_WRITE) ;;
+  *) echo "fleet-sccache: FLEET_SCCACHE_S3_RW_MODE is READ_ONLY or READ_WRITE, not '$s3_mode'" >&2; exit 2 ;;
+esac
 unset "${!SCCACHE_REDIS@}" "${!SCCACHE_S3@}" "${!SCCACHE_WEBDAV@}" "${!SCCACHE_GCS@}" "${!SCCACHE_AZURE@}" "${!SCCACHE_GHA@}" "${!AWS_@}"
 unset SCCACHE_BUCKET SCCACHE_REGION SCCACHE_ENDPOINT SCCACHE_CONF SCCACHE_SERVER_UDS
 
@@ -29,13 +36,7 @@ if [ -n "$s3" ] && [ "$(curl -s -o /dev/null -m 3 -w '%{http_code}' "$s3/" 2>/de
   levels=$levels,s3
   export SCCACHE_ENDPOINT=$s3 SCCACHE_S3_USE_SSL=false SCCACHE_BUCKET=${FLEET_SCCACHE_S3_BUCKET:-sccache} SCCACHE_S3_KEY_PREFIX=sccache/ \
     SCCACHE_REGION=${FLEET_SCCACHE_S3_REGION:-auto} AWS_ACCESS_KEY_ID=${FLEET_SCCACHE_S3_KEY_ID:-} AWS_SECRET_ACCESS_KEY=${FLEET_SCCACHE_S3_KEY:-}
-  # A host whose compiles are seldom read back sets READ_ONLY: sccache then reads the store and skips it on writes.
-  # Anything but READ_WRITE means read only, so that a misspelled value does not go on writing.
-  case ${FLEET_SCCACHE_S3_RW_MODE:-} in
-    '') ;;
-    READ_WRITE) export SCCACHE_S3_RW_MODE=READ_WRITE ;;
-    *) export SCCACHE_S3_RW_MODE=READ_ONLY ;;
-  esac
+  [ -z "$s3_mode" ] || export SCCACHE_S3_RW_MODE=$s3_mode
 fi
 [ "$levels" = disk ] || export SCCACHE_MULTILEVEL_CHAIN=$levels
 export SCCACHE_DIR=${FLEET_SCCACHE_DIR:-$HOME/.cache/sccache} SCCACHE_CACHE_SIZE=${FLEET_SCCACHE_SIZE:-20G}

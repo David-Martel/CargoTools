@@ -129,10 +129,19 @@ fresh both; serve "127.0.0.1:$closed 127.0.0.1:$asks 127.0.0.1:$good" "http://12
 check "the first Redis that answers without a password is taken, then S3" 'E SCCACHE_MULTILEVEL_CHAIN=disk,redis,s3 && E "SCCACHE_REDIS_ENDPOINT=redis://127.0.0.1:$good"'
 check "settings of other stores do not get through" '! grep -qE "GHA|PASSWORD|SESSION_TOKEN" "$H/env"'
 check "without the setting the store is written as before" '! grep -q "RW_MODE" "$H/env"'
-# Detects: a host set to read the shared store only, whose server still writes it, also when the value is misspelled.
-for mode in READ_ONLY:READ_ONLY READONLY:READ_ONLY READ_WRITE:READ_WRITE; do
-  fresh "mode-${mode%:*}"; serve "" "http://127.0.0.1:$s3" "FLEET_SCCACHE_S3_RW_MODE=${mode%:*}" SCCACHE_S3_RW_MODE=READ_WRITE
-  check "FLEET_SCCACHE_S3_RW_MODE=${mode%:*} reaches the server as ${mode#*:}" 'E "SCCACHE_S3_RW_MODE=${mode#*:}" && E SCCACHE_MULTILEVEL_CHAIN=disk,s3'
+# Detects: a host set to read the shared store only whose server still writes it, a mode that reaches the server without a
+# store, and a misspelled mode that starts a server which writes.
+for mode in READ_ONLY READ_WRITE; do
+  fresh "mode-$mode"; serve "" "http://127.0.0.1:$s3" "FLEET_SCCACHE_S3_RW_MODE=$mode" SCCACHE_S3_RW_MODE=other
+  check "FLEET_SCCACHE_S3_RW_MODE=$mode reaches the server" 'E "SCCACHE_S3_RW_MODE=$mode" && E SCCACHE_MULTILEVEL_CHAIN=disk,s3'
+done
+for off in "" "http://127.0.0.1:$ill"; do
+  fresh "mode-off-${off##*:}"; serve "127.0.0.1:$good" "$off" FLEET_SCCACHE_S3_RW_MODE=READ_ONLY
+  check "without a serving S3 store (${off:-none set}) the mode changes nothing" '[ $rc = 0 ] && ! grep -qE "RW_MODE|SCCACHE_BUCKET" "$H/env" && E SCCACHE_MULTILEVEL_CHAIN=disk,redis'
+done
+for off in "" "http://127.0.0.1:$s3"; do
+  fresh "mode-bad-${off##*:}"; serve "127.0.0.1:$good" "$off" FLEET_SCCACHE_S3_RW_MODE=READONLY
+  check "an unknown mode is refused and no server starts (${off:-no S3 set})" '[ $rc = 2 ] && [ ! -e "$H/env" ] && grep -q "READ_ONLY or READ_WRITE" <<< "$out"'
 done
 fresh dead; serve "127.0.0.1:$closed 127.0.0.1:$mute" "http://127.0.0.1:$ill"
 check "stores that are closed, silent or ill are left out, and the disk serves alone" '[ $rc = 0 ] && ! grep -qE "MULTILEVEL|REDIS|AWS|ENDPOINT" "$H/env" && E "SCCACHE_DIR=$H/.cache/sccache"'

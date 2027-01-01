@@ -427,7 +427,7 @@ is public, so real addresses stay on the host.
 A host whose compiles are seldom read back sets `FLEET_SCCACHE_S3_RW_MODE=READ_ONLY` in its `stores.env`: sccache
 ([S3 settings](https://github.com/mozilla/sccache/blob/v0.22.0/docs/S3.md)) then reads the S3 store and skips it on writes,
 and what the host compiles stays on its disk and in Redis. Restart the service to apply it; remove the line to undo it.
-Any other value than `READ_WRITE` also means read only.
+Any value but `READ_ONLY` and `READ_WRITE` is refused: the service does not start (its journal says why).
 
 Measured on one Linux host on 2026-12-31 with sccache 0.22.0 and rustc 1.101.0, a small crate with 13 crates to store, each
 run with an empty disk cache and four jobs, on a busy host:
