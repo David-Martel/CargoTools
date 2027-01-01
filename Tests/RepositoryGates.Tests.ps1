@@ -131,6 +131,11 @@ Describe 'Find-RepositoryGate' {
         @{ Case = 'another folder in the script'; Old = 'cargo fmt --check'; New = 'cd tools' }
         @{ Case = 'another folder of the step'; Old = "      - name: clippy`n"; New = "      - name: clippy`n        working-directory: tools`n" }
         @{ Case = 'another folder of the job'; Old = "  lint:`n"; New = "  lint:`n    defaults:`n      run:`n        working-directory: tools`n" }
+        @{ Case = 'another folder of the job, in one line'; Old = "  lint:`n"; New = "  lint:`n    defaults: {run: {working-directory: tools}}`n" }
+        @{ Case = 'another folder of the job, half in one line'; Old = "  lint:`n"; New = "  lint:`n    defaults:`n      run: {working-directory: tools}`n" }
+        @{ Case = 'another folder of the job, its name in quotes'; Old = "  lint:`n"; New = "  lint:`n    defaults:`n      run:`n        'working-directory': tools`n" }
+        @{ Case = 'another folder of the workflow, in one line'; Old = "jobs:`n"; New = "defaults: {run: {working-directory: tools}}`njobs:`n" }
+        @{ Case = 'a needed job in one line'; Old = "  lint:`n"; New = "  first: {if: false, runs-on: ubuntu-latest, steps: [{run: echo}]}`n  lint:`n    needs: first`n" }
         @{ Case = 'another folder of the workflow'; Old = "jobs:`n"; New = "defaults:`n  run:`n    working-directory: tools`njobs:`n" }
         @{ Case = 'another manifest'; Old = 'cargo test --workspace'; New = 'cargo test --workspace --manifest-path tools/Cargo.toml' }
         @{ Case = 'warnings that pass'; Old = '-- -D warnings'; New = '-- -W warnings' }

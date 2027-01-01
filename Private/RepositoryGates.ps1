@@ -108,6 +108,26 @@ function Test-OwnCheckout {
     return $true
 }
 
+function Get-RunDefault {
+    <#
+    .SYNOPSIS
+    The shell and the working-directory that a workflow or a job sets for all its steps. What stands in one line ends the reading.
+    #>
+    param([object[]]$Keys)
+    $found = @{}
+    foreach ($default in $Keys | Where-Object { $_.Key -ceq 'defaults' }) {
+        if ($default.Value) { throw 'not understood: defaults' }
+        foreach ($run in Read-WorkflowBlock $default.Lines) {
+            if ($run.Value) { throw 'not understood: defaults' }
+            foreach ($setting in Read-WorkflowBlock $run.Lines) {
+                if (@($setting.Lines -match '\S').Count) { throw "not understood: $($setting.Key)" }
+                $found[$setting.Key] = $setting.Value
+            }
+        }
+    }
+    return $found
+}
+
 function Get-WorkflowGateStep {
     <#
     .SYNOPSIS
@@ -140,25 +160,24 @@ function Get-WorkflowGateStep {
         }
     }
 
-    $defaults = @($workflow | Where-Object { $_.Key -ceq 'defaults' } | ForEach-Object { $_.Lines })
+    $defaults = Get-RunDefault $workflow
     $ownPullRequest = "github.event_name!='pull_request'||github.event.pull_request.head.repo.full_name==github.repository"
     $sure = @{}; $needs = @{}; $steps = @{}; $folders = @{}; $shells = @{}; $linux = @{}
     foreach ($job in Read-WorkflowBlock $jobs[0].Lines) {
+        # A job in one line: its condition would go unseen, and so would the jobs that need it.
+        if ($job.Value) { return }
         $keys = @(Read-WorkflowBlock $job.Lines)
         $when = [string]($keys | Where-Object { $_.Key -ceq 'if' } | ForEach-Object { "$($_.Value)$($_.Lines -join ' ')" -replace '^\$\{\{|\}\}$|\s', '' })
         $always = $when -cin 'always()', '!cancelled()'
         $sure[$job.Key] = ($always -or -not $when -or $when -ceq $ownPullRequest) -and -not @($keys | Where-Object { $_.Key -cin 'continue-on-error', 'uses', 'environment' }).Count
         $needs[$job.Key] = @($keys | Where-Object { $_.Key -ceq 'needs' -and -not $always } | ForEach-Object { "$($_.Value) $($_.Lines -join ' ')" -split '[^\w-]+' -ne '' -ne '-' })
         $steps[$job.Key] = @($keys | Where-Object { $_.Key -ceq 'steps' } | ForEach-Object { $_.Lines })
-        $own = @($keys | Where-Object { $_.Key -ceq 'defaults' } | ForEach-Object { $_.Lines })
-        $set = @(@($own) + @($defaults) -match '^ *working-directory: ')
-        $set = @(@($own) + @($defaults) -match '^ *shell: ') + $set
-        $shells[$job.Key] = if ($set.Count -and $set[0] -match '^ *shell: *(.*)$') { $Matches[1] } else { '' }
-        $set = @($set -match '^ *working-directory: ')
+        $own = Get-RunDefault $keys
+        $shells[$job.Key] = @($own['shell'], $defaults['shell'], '' -ne $null)[0]
         # GitHub takes bash -e where nothing else is said, but PowerShell on Windows, which goes on after a failed program.
         $on = [string]($keys | Where-Object { $_.Key -ceq 'runs-on' } | ForEach-Object { "$($_.Value) $($_.Lines -join ' ')" })
         $linux[$job.Key] = $on -match '\b(ubuntu|linux)\b' -and $on -notmatch '\$|windows'
-        $folders[$job.Key] = if ($set.Count) { $set[0] -replace '^ *working-directory: *', '' } else { '.' }
+        $folders[$job.Key] = @($own['working-directory'], $defaults['working-directory'], '.' -ne $null)[0]
     }
     do {
         $dropped = @($sure.Keys | Where-Object { $sure[$_] -and @($needs[$_] | Where-Object { -not $sure[$_] }).Count })
