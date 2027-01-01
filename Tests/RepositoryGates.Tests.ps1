@@ -109,6 +109,7 @@ Describe 'Find-RepositoryGate' {
         @{ Case = 'a job that checks out the fork without naming the commit'; Old = '      - uses: actions/checkout@v7'; New = "      - uses: actions/checkout@v7`n        with:`n          repository: `${{ github.event.pull_request.head.repo.full_name }}" }
         @{ Case = 'inputs of the checkout that stand elsewhere'; Old = '      - uses: actions/checkout@v7'; New = "      - uses: actions/checkout@v7`n        env: &other { ref: main }`n        with: *other" }
         @{ Case = 'a script that checks out main'; Old = 'cargo fmt --check'; New = 'git checkout origin/main' }
+        @{ Case = 'flags that only the run knows'; Old = "jobs:`n"; New = "env:`n  RUSTFLAGS: `${{ vars.CI_RUSTFLAGS }}`njobs:`n" }
         @{ Case = 'flags in a block below their name'; Old = "jobs:`n"; New = "env:`n  RUSTFLAGS: >-`n    --cap-lints allow`njobs:`n" }
         @{ Case = 'flags that go on in the next line'; Old = "jobs:`n"; New = "env:`n  RUSTFLAGS: -C debuginfo=0`n    -A warnings`njobs:`n" }
         @{ Case = 'the command behind an escaped semicolon'; Old = 'cargo test --workspace --locked'; New = 'echo example\; cargo test --workspace' }
