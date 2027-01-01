@@ -728,6 +728,7 @@ Describe 'A build only builds' {
         @{ Project = 'plain'; Line = 'b -r'; Gates = $true }
         @{ Project = 'plain'; Line = 'build --profile dist'; Gates = $true }
         @{ Project = 'plain'; Line = 'build --profile=release'; Gates = $true }
+        @{ Project = 'off'; Line = 'build -rj1'; Gates = $true }
         @{ Project = 'plain'; Line = 'build --release'; Variable = '0'; Gates = $false }
         @{ Project = 'workspace'; Line = 'build'; Gates = $true }
         @{ Project = 'workspace/member'; Line = 'build'; Gates = $true }

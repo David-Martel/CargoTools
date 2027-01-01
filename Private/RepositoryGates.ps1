@@ -64,6 +64,8 @@ function Get-EnforcedStatement {
     for ($i = 0; $i -lt $lines.Count; $i++) {
         # Text over several lines, a document in the script, a function, a block.
         if (@($lines[$i] -split '"').Count % 2 -eq 0 -or @($lines[$i] -split "'").Count % 2 -eq 0 -or $lines[$i] -match '<<|@["'']|[{}()]') { return }
+        # A ; or && inside quotes parts nothing, and behind an escaped quote nobody here knows what is inside.
+        if ($lines[$i] -match '[\\`]["'']' -or @([regex]::Matches($lines[$i], '"[^"]*"|''[^'']*''') -match '[;&|]').Count) { return }
         $statements = @($lines[$i] -split ';' -match '\S')
         for ($j = 0; $j -lt $statements.Count; $j++) {
             foreach ($part in $statements[$j] -split '&&|\|\|') {

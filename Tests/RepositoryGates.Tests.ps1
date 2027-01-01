@@ -61,6 +61,7 @@ Describe 'Find-RepositoryGate' {
         @{ Case = 'the condition that keeps out forks'; Old = "  lint:`n"; New = "  lint:`n    if: `${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}`n" }
         @{ Case = 'a toolchain and nextest'; Old = 'cargo test --workspace --locked'; New = 'cargo +1.101.0 nextest run --workspace --profile ci' }
         @{ Case = 'single lints allowed'; Old = '-- -D warnings'; New = '-- -D warnings -A clippy::unwrap_used' }
+        @{ Case = 'a printed text beside it'; Old = 'cargo fmt --check'; New = 'echo "format, then test"' }
         @{ Case = 'a comment behind the command'; Old = '-- -D warnings'; New = '-- -D warnings # as before a build' }
         @{ Case = 'a command in two lines'; Old = 'cargo test --workspace'; New = "cargo test \`n            --workspace" }
         @{ Case = 'a chain as the last command'; Old = "          cargo fmt --check`n          cargo test"; New = '          test -d tests && cargo test' }
@@ -89,6 +90,8 @@ Describe 'Find-RepositoryGate' {
         @{ Case = 'a step that may fail'; Old = "      - name: clippy`n"; New = "      - name: clippy`n        continue-on-error: true`n" }
         @{ Case = 'the command in a comment'; Old = 'cargo test --workspace'; New = '# cargo test --workspace' }
         @{ Case = 'the command only in a name'; Old = 'run: cargo clippy --workspace --all-targets -- -D warnings'; New = "run: 'true'`n      - name: cargo clippy --workspace -- -D warnings" }
+        @{ Case = 'the command in a printed text'; Old = 'cargo test --workspace --locked'; New = 'echo "example; cargo test --workspace; done"' }
+        @{ Case = 'the command in a text with an escaped quote'; Old = 'cargo test --workspace --locked'; New = 'echo "a \"; cargo test --workspace; echo \" b"' }
         @{ Case = 'the command only printed'; Old = 'cargo test --workspace'; New = 'echo cargo test --workspace' }
         @{ Case = 'a failure that is swallowed'; Old = 'cargo test --workspace --locked'; New = 'cargo test --workspace --locked || true' }
         @{ Case = 'a failure that is swallowed behind a chain'; Old = 'cargo test --workspace --locked'; New = 'cargo test --workspace && echo passed || true' }

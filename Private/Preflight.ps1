@@ -57,13 +57,13 @@ function Test-ReleaseBuild {
     .SYNOPSIS
     True when these cargo arguments build with a profile that is meant to be shipped.
     .DESCRIPTION
-    --release, -r, and every --profile except dev, test and names that end in -dev: an unknown profile counts as a release,
+    --release, -r, also with other letters as in -rj1, and every --profile except dev, test and names that end in -dev: an unknown profile counts as a release,
     so that a mistake costs time and not a check.
     #>
     param([string[]]$ArgsList)
     [string[]]$list = Normalize-ArgsList (Strip-ArgsAfterDoubleDash $ArgsList)
     for ($i = 0; $i -lt $list.Count; $i++) {
-        if ($list[$i] -ceq '--release' -or $list[$i] -cmatch '^-[qv]*r[qv]*$') { return $true }
+        if ($list[$i] -ceq '--release' -or $list[$i] -cmatch '^-[qv]*r') { return $true }
         $name = if ($list[$i] -ceq '--profile') { if ($i + 1 -lt $list.Count) { $list[$i + 1] } else { '' } }
         elseif ($list[$i] -clike '--profile=*') { $list[$i].Substring(10) }
         else { continue }
