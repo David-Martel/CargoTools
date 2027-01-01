@@ -27,7 +27,7 @@ done
 # A store refuses the unsigned request with 403, which shows that it serves.
 if [ -n "$s3" ] && [ "$(curl -s -o /dev/null -m 3 -w '%{http_code}' "$s3/" 2>/dev/null)" = 403 ]; then
   levels=$levels,s3
-  export SCCACHE_ENDPOINT=$s3 SCCACHE_S3_USE_SSL=false SCCACHE_BUCKET=${FLEET_SCCACHE_S3_BUCKET:-sccache} SCCACHE_S3_KEY_PREFIX=sccache/ \
+  export SCCACHE_ENDPOINT=$s3 SCCACHE_S3_USE_SSL=false SCCACHE_BUCKET=${FLEET_SCCACHE_S3_BUCKET:-sccache} SCCACHE_S3_KEY_PREFIX=${FLEET_SCCACHE_S3_KEY_PREFIX:-sccache/g1/} \
     SCCACHE_REGION=${FLEET_SCCACHE_S3_REGION:-auto} AWS_ACCESS_KEY_ID=${FLEET_SCCACHE_S3_KEY_ID:-} AWS_SECRET_ACCESS_KEY=${FLEET_SCCACHE_S3_KEY:-}
 fi
 [ "$levels" = disk ] || export SCCACHE_MULTILEVEL_CHAIN=$levels

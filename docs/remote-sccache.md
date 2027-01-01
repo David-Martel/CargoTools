@@ -444,9 +444,13 @@ run with an empty disk cache and four jobs, on a busy host:
   fleet-sccache` ends that.
 - **A store that comes back** is used after the next start of the service, not before.
 - A build with a wrapper or a server port of its own, such as a CI runner's or a push relay's, is not touched.
-- The key prefix is `sccache/`. For the reason to use one prefix everywhere see [One prefix](#one-prefix).
+- Redis keys are under `sccache/`; for the reason to use one prefix everywhere see [One prefix](#one-prefix).
+- S3 objects are under `sccache/g1/`, the fleet's generation (`FLEET_SCCACHE_S3_KEY_PREFIX` in `stores.env` names
+  another). Nothing in the S3 store expires, so space is freed by retiring a whole generation once nothing has written
+  it for a week; the rule and the daily usage report are in sentinel-utils `ci-runners/qnap`. A running server keeps
+  its prefix until `systemctl --user restart fleet-sccache`.
 
-Tests: [Tests/linux/install.test.sh](../Tests/linux/install.test.sh), 42 cases with home folders and programs of their own.
+Tests: [Tests/linux/install.test.sh](../Tests/linux/install.test.sh), 44 cases with home folders and programs of their own.
 
 ## One prefix
 
