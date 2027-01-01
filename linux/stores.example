@@ -4,6 +4,9 @@ FLEET_SCCACHE_REDIS="192.0.2.10:6390 cache-store.example.invalid:6390"
 # An S3 store, or leave these out.
 FLEET_SCCACHE_S3=http://objects.example.invalid:3900
 FLEET_SCCACHE_S3_BUCKET=sccache
+# S3 objects go under the fleet's generation, sccache/g1/, unless this names another (nothing in the store expires, so
+# space is freed by retiring a whole generation).
+# FLEET_SCCACHE_S3_KEY_PREFIX=sccache/g2/
 FLEET_SCCACHE_S3_REGION=auto
 FLEET_SCCACHE_S3_KEY_ID=
 FLEET_SCCACHE_S3_KEY=

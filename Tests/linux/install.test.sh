@@ -111,6 +111,9 @@ check "the slice of the compilers has no parent of its own, and the service name
 serve() { # REDIS S3: the server script with a stand-in sccache; what the shell held of other stores must not get through
   out=$(env -i HOME="$H" PATH=/usr/bin:/bin FLEET_SCCACHE_REDIS="$1" FLEET_SCCACHE_S3="$2" SCCACHE_GHA_ENABLED=true SCCACHE_REDIS_PASSWORD=x AWS_SESSION_TOKEN=x \
     timeout 20 bash "$root/linux/fleet-sccache-server" 2>&1); rc=$?; }
+serve_prefixed() { # as serve, with the S3 key prefix of the host file
+  out=$(env -i HOME="$H" PATH=/usr/bin:/bin FLEET_SCCACHE_REDIS="$1" FLEET_SCCACHE_S3="$2" FLEET_SCCACHE_S3_KEY_PREFIX="$FLEET_SCCACHE_S3_KEY_PREFIX" \
+    timeout 20 bash "$root/linux/fleet-sccache-server" 2>&1); rc=$?; }
 free() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
 store() { # PORT ANSWER: answers every request with ANSWER, or never when it is empty
   python3 - "$1" "$2" <<'P' &
@@ -128,6 +131,11 @@ E() { grep -q "^$1\$" "$H/env"; }
 fresh both; serve "127.0.0.1:$closed 127.0.0.1:$asks 127.0.0.1:$good" "http://127.0.0.1:$s3"
 check "the first Redis that answers without a password is taken, then S3" 'E SCCACHE_MULTILEVEL_CHAIN=disk,redis,s3 && E "SCCACHE_REDIS_ENDPOINT=redis://127.0.0.1:$good"'
 check "settings of other stores do not get through" '! grep -qE "GHA|PASSWORD|SESSION_TOKEN" "$H/env"'
+# Detects: S3 objects written straight under sccache/, which nothing expires and which can only be retired as a whole
+# generation; and Redis keys moved along, whose server refuses other prefixes.
+check "S3 objects go under the fleet generation, Redis keys stay" 'E "SCCACHE_S3_KEY_PREFIX=sccache/g1/" && E "SCCACHE_REDIS_KEY_PREFIX=sccache/"'
+fresh next; FLEET_SCCACHE_S3_KEY_PREFIX=sccache/g2/ serve_prefixed "127.0.0.1:$good" "http://127.0.0.1:$s3"
+check "the host file can name the next generation" 'E "SCCACHE_S3_KEY_PREFIX=sccache/g2/"'
 fresh dead; serve "127.0.0.1:$closed 127.0.0.1:$mute" "http://127.0.0.1:$ill"
 check "stores that are closed, silent or ill are left out, and the disk serves alone" '[ $rc = 0 ] && ! grep -qE "MULTILEVEL|REDIS|AWS|ENDPOINT" "$H/env" && E "SCCACHE_DIR=$H/.cache/sccache"'
 kill $stores 2>/dev/null; wait 2>/dev/null
