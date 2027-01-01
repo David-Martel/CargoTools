@@ -63,7 +63,6 @@ Describe 'Find-RepositoryGate' {
         @{ Case = 'single lints allowed'; Old = '-- -D warnings'; New = '-- -D warnings -A clippy::unwrap_used' }
         @{ Case = 'errors that end the script'; Old = 'cargo fmt --check'; New = 'set -euo pipefail' }
         @{ Case = 'the head checked out by name'; Old = '      - uses: actions/checkout@v7'; New = "      - uses: actions/checkout@v7`n        with:`n          ref: `${{ github.event.pull_request.head.sha || github.sha }}`n          fetch-depth: 0" }
-        @{ Case = 'another repository in a folder of its own'; Old = '      - uses: actions/checkout@v7'; New = "      - uses: actions/checkout@v7`n      - uses: actions/checkout@v7`n        with:`n          repository: some/other`n          path: other" }
         @{ Case = 'flags in one line, and another value below'; Old = "jobs:`n"; New = "env:`n  RUSTFLAGS: -C debuginfo=0`n  CARGO_TERM_COLOR: always`njobs:`n" }
         @{ Case = 'a printed text beside it'; Old = 'cargo fmt --check'; New = 'echo "format, then test"' }
         @{ Case = 'a comment behind the command'; Old = '-- -D warnings'; New = '-- -D warnings # as before a build' }
@@ -101,6 +100,7 @@ Describe 'Find-RepositoryGate' {
         @{ Case = 'a job that checks out main'; Old = '      - uses: actions/checkout@v7'; New = "      - uses: actions/checkout@v7`n        with: { ref: main }" }
         @{ Case = 'a job that checks out the base'; Old = '      - uses: actions/checkout@v7'; New = "      - uses: actions/checkout@v7`n        with:`n          ref: `${{ github.event.pull_request.base.sha || github.sha }}" }
         @{ Case = 'a job that checks out another repository'; Old = '      - uses: actions/checkout@v7'; New = "      - uses: actions/checkout@v7`n        with:`n          repository: some/other" }
+        @{ Case = 'a job that checks out another repository beside its own'; Old = '      - uses: actions/checkout@v7'; New = "      - uses: actions/checkout@v7`n      - uses: actions/checkout@v7`n        with:`n          repository: some/other`n          path: other" }
         @{ Case = 'a script that checks out main'; Old = 'cargo fmt --check'; New = 'git checkout origin/main' }
         @{ Case = 'flags in a block below their name'; Old = "jobs:`n"; New = "env:`n  RUSTFLAGS: >-`n    --cap-lints allow`njobs:`n" }
         @{ Case = 'flags that go on in the next line'; Old = "jobs:`n"; New = "env:`n  RUSTFLAGS: -C debuginfo=0`n    -A warnings`njobs:`n" }

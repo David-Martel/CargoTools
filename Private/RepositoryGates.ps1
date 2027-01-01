@@ -92,16 +92,15 @@ function Get-EnforcedStatement {
 function Test-OwnCheckout {
     <#
     .SYNOPSIS
-    False when a step of this action puts other files than those of the pull request where the commands run.
+    False when a step of this action puts other files than those of the pull request on the machine.
     .DESCRIPTION
-    actions/checkout takes the pull request unless it is told otherwise, by a ref or a repository. One that goes into a folder of its own
-    leaves the rest alone.
+    actions/checkout takes the pull request unless it is told otherwise, by a ref or a repository. A folder of its own for the other files
+    is no excuse: it can be the folder of the workspace.
     #>
     param([object[]]$Keys)
     $action = [string]($Keys | Where-Object { $_.Key -ceq 'uses' } | ForEach-Object { $_.Value })
     if ($action -notmatch '^["'']?actions/checkout@') { return $true }
     $with = [string]($Keys | Where-Object { $_.Key -ceq 'with' } | ForEach-Object { "$($_.Value)`n$($_.Lines -join "`n")" })
-    if ($with -match '(?m)(^|[\s{,"''])path["'']?:\s*["'']?[\w.-]*[\w-]') { return $true }
     $known = 'github\.(event\.pull_request\.head\.(sha|ref|repo\.full_name)|sha|ref|head_ref|repository)'
     foreach ($value in [regex]::Matches($with, '(?m)(?:^|[\s{,"''])(?:ref|repository)["'']?:[ ]*(.*)$')) {
         if ($value.Groups[1].Value -cnotmatch "^[`"']?\`$\{\{\s*$known(\s*\|\|\s*$known)*\s*\}\}[`"']?\s*$") { return $false }
