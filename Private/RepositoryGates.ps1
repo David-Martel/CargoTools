@@ -60,16 +60,20 @@ function Get-EnforcedStatement {
     #>
     param([string]$Script, [bool]$StopsAtError)
     $lines = @($Script -split "`n" -match '\S')
+    # Programs, which cannot change the shell that runs the next line, and the few commands of the shell that leave it as it is.
+    # Every other word ends the reading: a list of the harmful ones is never whole.
+    $harmless = 'cargo(\.exe)?|rustup|rustc|echo|printf|true|test|\[|mkdir|cp|ls|cat|git|sudo|apt-get|curl|uv|python3?|npm|node|cmake|' +
+        'Write-Host|set(\s+-([eux]+|[eux]*o\s+pipefail))+(?=\s*$)'
     $sure = New-Object System.Collections.Generic.List[string]
     for ($i = 0; $i -lt $lines.Count; $i++) {
         # Text over several lines, a document in the script, a function, a block.
         if (@($lines[$i] -split '"').Count % 2 -eq 0 -or @($lines[$i] -split "'").Count % 2 -eq 0 -or $lines[$i] -match '<<|@["'']|[{}()]') { return }
-        # A ; or && inside quotes parts nothing, and behind an escaped quote nobody here knows what is inside.
-        if ($lines[$i] -match '[\\`]["'']' -or @([regex]::Matches($lines[$i], '"[^"]*"|''[^'']*''') -match '[;&|]').Count) { return }
+        # A ; or && inside quotes parts nothing, and nobody here knows what an escape makes of the sign behind it.
+        if ($lines[$i] -match '[\\`]' -or @([regex]::Matches($lines[$i], '"[^"]*"|''[^'']*''') -match '[;&|]').Count) { return }
         $statements = @($lines[$i] -split ';' -match '\S')
         for ($j = 0; $j -lt $statements.Count; $j++) {
             foreach ($part in $statements[$j] -split '&&|\|\|') {
-                if ($part -match '^\s*(\.|source|exec|eval|alias|if|then|else|fi|for|foreach|do|while|until|case|switch|function|try|trap|cd|chdir|pushd|popd|sl|Set-Location|exit|return|break|kill|set\s+\+\S*|\$\w*(ErrorAction|LASTEXITCODE)\w*)(\s|$)') { return }
+                if ($part -cnotmatch "^\s*($harmless)(\s|$)") { return }
             }
             $last = $i -eq $lines.Count - 1 -and $j -eq $statements.Count - 1
             # Behind || a failure is forgiven, and behind a single & it is never seen.
@@ -103,7 +107,7 @@ function Get-WorkflowGateStep {
         $trigger = @((Read-WorkflowBlock $on[0].Lines) | Where-Object { $_.Key -ceq 'pull_request' })
         if ($trigger.Count -ne 1 -or $trigger[0].Value) { return }
         foreach ($filter in Read-WorkflowBlock $trigger[0].Lines) {
-            if ($filter.Key -cne 'branches') { return }
+            if ($filter.Key -cne 'branches' -or "$($filter.Value) $($filter.Lines -join ' ')" -match '!') { return }
             if ("$($filter.Value) $($filter.Lines -join ' ')" -cnotmatch '(^|[\s\[,"''])(main|master|\*\*?)($|[\s\],"''])') { return }
         }
     }

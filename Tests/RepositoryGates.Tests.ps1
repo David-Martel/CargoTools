@@ -61,6 +61,7 @@ Describe 'Find-RepositoryGate' {
         @{ Case = 'the condition that keeps out forks'; Old = "  lint:`n"; New = "  lint:`n    if: `${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}`n" }
         @{ Case = 'a toolchain and nextest'; Old = 'cargo test --workspace --locked'; New = 'cargo +1.101.0 nextest run --workspace --profile ci' }
         @{ Case = 'single lints allowed'; Old = '-- -D warnings'; New = '-- -D warnings -A clippy::unwrap_used' }
+        @{ Case = 'errors that end the script'; Old = 'cargo fmt --check'; New = 'set -euo pipefail' }
         @{ Case = 'a printed text beside it'; Old = 'cargo fmt --check'; New = 'echo "format, then test"' }
         @{ Case = 'a comment behind the command'; Old = '-- -D warnings'; New = '-- -D warnings # as before a build' }
         @{ Case = 'a command in two lines'; Old = 'cargo test --workspace'; New = "cargo test \`n            --workspace" }
@@ -92,6 +93,11 @@ Describe 'Find-RepositoryGate' {
         @{ Case = 'the command only in a name'; Old = 'run: cargo clippy --workspace --all-targets -- -D warnings'; New = "run: 'true'`n      - name: cargo clippy --workspace -- -D warnings" }
         @{ Case = 'the command in a printed text'; Old = 'cargo test --workspace --locked'; New = 'echo "example; cargo test --workspace; done"' }
         @{ Case = 'the command in a text with an escaped quote'; Old = 'cargo test --workspace --locked'; New = 'echo "a \"; cargo test --workspace; echo \" b"' }
+        @{ Case = 'the command behind an escaped semicolon'; Old = 'cargo test --workspace --locked'; New = 'echo example\; cargo test --workspace' }
+        @{ Case = 'a shell that only reads'; Old = 'cargo fmt --check'; New = 'set -n' }
+        @{ Case = 'a shell that only reads, by name'; Old = 'cargo fmt --check'; New = 'set -eo noexec' }
+        @{ Case = 'a command that nobody here knows'; Old = 'cargo fmt --check'; New = 'shopt -s expand_aliases' }
+        @{ Case = 'a branch that is taken out again'; Old = "  pull_request:`n    branches: [main]"; New = "  pull_request:`n    branches: ['**', '!main']" }
         @{ Case = 'the command only printed'; Old = 'cargo test --workspace'; New = 'echo cargo test --workspace' }
         @{ Case = 'a failure that is swallowed'; Old = 'cargo test --workspace --locked'; New = 'cargo test --workspace --locked || true' }
         @{ Case = 'a failure that is swallowed behind a chain'; Old = 'cargo test --workspace --locked'; New = 'cargo test --workspace && echo passed || true' }
