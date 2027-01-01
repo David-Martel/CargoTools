@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+- **Fix: the format and licence checks of a build look at the manifest that it names.** `cargo build --manifest-path
+  crates/Cargo.toml` from the root of a repository passed check and clippy, and then failed, because `cargo fmt` looked for a
+  `Cargo.toml` in the folder of the call. The same counts for `cargo deny` and for the format step of `--fix`.
 - **Changed: `cargo build` only builds where a workflow checks each pull request.** It also ran check, clippy, fmt and all
   tests, which took 3.5 to 6 times the processor time of the build. Now a plain build leaves them out when an active GitHub
   workflow of the repository runs clippy and the tests on every pull request. In doubt they run, and they always run with

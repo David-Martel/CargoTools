@@ -256,6 +256,10 @@ function Invoke-PreflightLocal {
     if (-not $primary -or @('build','test','bench','run','check') -notcontains $primary) { return 0 }
     if ($primary -in @('test','run')) { return 0 }
 
+    # fmt and deny get none of the build's other arguments, but without this one they look for a Cargo.toml here.
+    $named = Get-CargoManifestArg $preflightArgs
+    $manifest = @(if ($named) { '--manifest-path', $named })
+
     $preArgs = Normalize-ArgsList $preflightArgs
     if ($preArgs -isnot [System.Array]) { $preArgs = @($preArgs) }
     for ($j = 0; $j -lt $preArgs.Count; $j++) {
@@ -286,7 +290,7 @@ function Invoke-PreflightLocal {
             }
         }
         'fmt' {
-            & $RustupPath run $Toolchain cargo fmt --all -- --check |
+            & $RustupPath run $Toolchain cargo fmt --all @manifest -- --check |
                 ForEach-Object { if ($null -ne $OutputBuffer) { [void]$OutputBuffer.Add($_) } }
             if ($LASTEXITCODE -ne 0) {
                 if ($State.Blocking) { return $LASTEXITCODE }
@@ -298,7 +302,7 @@ function Invoke-PreflightLocal {
                 Write-Warning 'cargo-deny not found; skipping. Install: cargo install cargo-deny'
                 return 0
             }
-            & $RustupPath run $Toolchain cargo deny check 2>&1 |
+            & $RustupPath run $Toolchain cargo deny @manifest check 2>&1 |
                 ForEach-Object { if ($null -ne $OutputBuffer) { [void]$OutputBuffer.Add($_) } }
             if ($LASTEXITCODE -ne 0) {
                 if ($State.Blocking) { return $LASTEXITCODE }
@@ -339,7 +343,7 @@ function Invoke-PreflightLocal {
                 Write-Warning 'Preflight clippy failed (non-blocking).'
             }
 
-            & $RustupPath run $Toolchain cargo fmt --all -- --check |
+            & $RustupPath run $Toolchain cargo fmt --all @manifest -- --check |
                 ForEach-Object { if ($null -ne $OutputBuffer) { [void]$OutputBuffer.Add($_) } }
             if ($LASTEXITCODE -ne 0) {
                 if ($State.Blocking) { return $LASTEXITCODE }
@@ -349,7 +353,7 @@ function Invoke-PreflightLocal {
             # Optional deny check in 'all' mode (off by default).
             if ($env:CARGOTOOLS_ENABLE_DENY -and (Test-Truthy $env:CARGOTOOLS_ENABLE_DENY)) {
                 if (Test-CargoCommand -Name 'cargo-deny') {
-                    & $RustupPath run $Toolchain cargo deny check 2>&1 |
+                    & $RustupPath run $Toolchain cargo deny @manifest check 2>&1 |
                         ForEach-Object { if ($null -ne $OutputBuffer) { [void]$OutputBuffer.Add($_) } }
                     if ($LASTEXITCODE -ne 0) {
                         if ($State.Blocking) { return $LASTEXITCODE }

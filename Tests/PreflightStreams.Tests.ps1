@@ -120,6 +120,26 @@ Describe 'Preflight native output and integer status are independent' -Tag 'Unit
         foreach ($frame in $frames) { $frame.code | Should -Be $Code }
     }
 
+    It 'checks the format and the licences of the manifest that the build names (<Label>)' -ForEach @(
+        @{Label='none';Given=@();Expected=''}
+        @{Label='two words';Given=@('--manifest-path','crates/Cargo.toml');Expected=' --manifest-path crates/Cargo.toml'}
+        @{Label='one word';Given=@('--manifest-path=crates/Cargo.toml');Expected=' --manifest-path crates/Cargo.toml'}
+    ) {
+        # Without it cargo fmt looked for a Cargo.toml in the folder of the call and failed, and a build that had passed was
+        # reported as failed: `cargo build --manifest-path crates/Cargo.toml` from the root of a repository.
+        $env:CARGOTOOLS_ENABLE_DENY='1'
+        foreach ($mode in 'fmt','deny','all') {
+            $state=@{Enabled=$true;Mode=$mode;Strict=$false;Blocking=$true}
+            $null=& $script:StreamModule {
+                param($child,$state,$given)
+                Invoke-PreflightLocal -RustupPath $child -Toolchain stable -PassThroughArgs (@('build')+$given) -State $state
+            } $script:StreamChild $state $Given
+        }
+        $calls=@(Get-Content -LiteralPath $env:PCAI_STREAM_ARGV_LOG | ForEach-Object { $_.Trim() })
+        @($calls -like '*cargo fmt*') | Should -Be (@("run stable cargo fmt --all$Expected -- --check") * 2)
+        @($calls -like '*cargo deny*') | Should -Be (@("run stable cargo deny$Expected check") * 2)
+    }
+
     It 'keeps RA code <Code> blocking <Blocking> JSON <Json> scalar with the declared output route' -ForEach $raCases {
         $env:PCAI_STREAM_EXIT=[string]$Code
         $buffer=[Collections.Generic.List[object]]::new()
