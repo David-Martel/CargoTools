@@ -538,11 +538,15 @@ gates run. It counts a `cargo clippy ... -- -D warnings` and a `cargo test` or `
 
 - run in the folder of this workspace and judge all of it: a filter, `-p` or `--no-run` does not count, nor does an option that the
   wrapper does not know, a variable, or a nextest with a `default-filter`;
-- run on `pull_request` without `paths` or `types`, with `main`, `master` or a wildcard if there is a list of branches;
+- run on `pull_request` without `paths` or `types`, with `main`, `master` or a wildcard if there is a list of branches, and no branch taken out with `!`;
 - stand in a job and a step without a condition and without `continue-on-error`. Only the condition that keeps out forks,
   `always()` and `!cancelled()` are taken. The jobs that it needs must meet the same;
-- stand in the workflow itself. The wrapper does not follow a script, an action or a called workflow, and it leaves out a
-  step with an `if`, a loop or a `cd`, a pipe, `||` or a variable;
+- judge the pull request: a job that checks out another `ref` or `repository` counts only when that one is the pull request's own, or
+  when it goes into a folder of its own (`path`);
+- stand in the workflow itself. The wrapper does not follow a script, an action or a called workflow. In a step's script it takes only
+  commands that it knows to be harmless beside the check, such as `echo`, `mkdir`, `git config` and `set -euo pipefail`. Any other
+  one, an `if`, a loop, a `cd`, a backslash, a pipe, `||` or a variable leaves the step out, and a plain value that goes on in the next
+  line the whole file;
 - can fail the step: as its last command, or in a shell that stops at the first error, which is `bash`, `sh` or the default on
   Linux. PowerShell goes on after a failed program, so there only the last command counts. A shell of its own
   (`bash {0}`) counts never;
