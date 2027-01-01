@@ -64,6 +64,7 @@ Describe 'Find-RepositoryGate' {
         @{ Case = 'errors that end the script'; Old = 'cargo fmt --check'; New = 'set -euo pipefail' }
         @{ Case = 'the head checked out by name'; Old = '      - uses: actions/checkout@v7'; New = "      - uses: actions/checkout@v7`n        with:`n          ref: `${{ github.event.pull_request.head.sha || github.sha }}`n          fetch-depth: 0" }
         @{ Case = 'flags in one line, and another value below'; Old = "jobs:`n"; New = "env:`n  RUSTFLAGS: -C debuginfo=0`n  CARGO_TERM_COLOR: always`njobs:`n" }
+        @{ Case = 'a step before it that only looks with git'; Old = "      - name: clippy`n"; New = "      - name: look with git first`n        run: git fetch origin main && git diff --stat`n      - name: clippy`n" }
         @{ Case = 'a printed text beside it'; Old = 'cargo fmt --check'; New = 'echo "format, then test"' }
         @{ Case = 'a comment behind the command'; Old = '-- -D warnings'; New = '-- -D warnings # as before a build' }
         @{ Case = 'a command in two lines'; Old = 'cargo test --workspace'; New = "cargo test \`n            --workspace" }
@@ -101,6 +102,8 @@ Describe 'Find-RepositoryGate' {
         @{ Case = 'a job that checks out the base'; Old = '      - uses: actions/checkout@v7'; New = "      - uses: actions/checkout@v7`n        with:`n          ref: `${{ github.event.pull_request.base.sha || github.sha }}" }
         @{ Case = 'a job that checks out another repository'; Old = '      - uses: actions/checkout@v7'; New = "      - uses: actions/checkout@v7`n        with:`n          repository: some/other" }
         @{ Case = 'a job that checks out another repository beside its own'; Old = '      - uses: actions/checkout@v7'; New = "      - uses: actions/checkout@v7`n      - uses: actions/checkout@v7`n        with:`n          repository: some/other`n          path: other" }
+        @{ Case = 'a step before it that goes to main'; Old = "      - name: clippy`n"; New = "      - run: git checkout --detach origin/main`n      - name: clippy`n" }
+        @{ Case = 'a step before it that goes to main in a longer script'; Old = "      - name: clippy`n"; New = "      - run: |`n          if true; then`n            git -C . reset --hard origin/main`n          fi`n      - name: clippy`n" }
         @{ Case = 'a script that checks out main'; Old = 'cargo fmt --check'; New = 'git checkout origin/main' }
         @{ Case = 'flags in a block below their name'; Old = "jobs:`n"; New = "env:`n  RUSTFLAGS: >-`n    --cap-lints allow`njobs:`n" }
         @{ Case = 'flags that go on in the next line'; Old = "jobs:`n"; New = "env:`n  RUSTFLAGS: -C debuginfo=0`n    -A warnings`njobs:`n" }

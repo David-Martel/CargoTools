@@ -193,6 +193,8 @@ function Get-WorkflowGateStep {
             if ($items.Count) { $items[$items.Count - 1].Add($line) }
         }
         if (@($items | Where-Object { -not (Test-OwnCheckout @(Read-WorkflowBlock $_)) }).Count) { continue }
+        # A script of any step can put other files there for the ones behind it: every git in the job is one that only looks.
+        if (@($steps[$name] -cnotmatch '^ *(- +)?name: ' -cmatch '(^|[^\w./-])git(\.exe)?(?=["'']?(\s|$))(?!\s+(config|diff|log|status|rev-parse|ls-files|fetch|--version)\b)').Count) { continue }
         foreach ($item in $items) {
             $keys = @(Read-WorkflowBlock $item)
             $run = @($keys | Where-Object { $_.Key -ceq 'run' })
