@@ -29,10 +29,17 @@ if [ -n "$s3" ] && [ "$(curl -s -o /dev/null -m 3 -w '%{http_code}' "$s3/" 2>/de
   levels=$levels,s3
   export SCCACHE_ENDPOINT=$s3 SCCACHE_S3_USE_SSL=false SCCACHE_BUCKET=${FLEET_SCCACHE_S3_BUCKET:-sccache} SCCACHE_S3_KEY_PREFIX=sccache/ \
     SCCACHE_REGION=${FLEET_SCCACHE_S3_REGION:-auto} AWS_ACCESS_KEY_ID=${FLEET_SCCACHE_S3_KEY_ID:-} AWS_SECRET_ACCESS_KEY=${FLEET_SCCACHE_S3_KEY:-}
+  # A host whose compiles are seldom read back sets READ_ONLY: sccache then reads the store and skips it on writes.
+  # Anything but READ_WRITE means read only, so that a misspelled value does not go on writing.
+  case ${FLEET_SCCACHE_S3_RW_MODE:-} in
+    '') ;;
+    READ_WRITE) export SCCACHE_S3_RW_MODE=READ_WRITE ;;
+    *) export SCCACHE_S3_RW_MODE=READ_ONLY ;;
+  esac
 fi
 [ "$levels" = disk ] || export SCCACHE_MULTILEVEL_CHAIN=$levels
 export SCCACHE_DIR=${FLEET_SCCACHE_DIR:-$HOME/.cache/sccache} SCCACHE_CACHE_SIZE=${FLEET_SCCACHE_SIZE:-20G}
 export SCCACHE_SERVER_PORT=${FLEET_SCCACHE_PORT:-4226} SCCACHE_IDLE_TIMEOUT=0
 export SCCACHE_BASEDIRS=${FLEET_CARGO_HOME:-$HOME/.cargo} # the path of a dependency's source is part of its key
-echo "fleet-sccache: port $SCCACHE_SERVER_PORT, levels $levels${SCCACHE_REDIS_ENDPOINT:+, $SCCACHE_REDIS_ENDPOINT}"
+echo "fleet-sccache: port $SCCACHE_SERVER_PORT, levels $levels${SCCACHE_REDIS_ENDPOINT:+, $SCCACHE_REDIS_ENDPOINT}${SCCACHE_S3_RW_MODE:+, s3 $SCCACHE_S3_RW_MODE}"
 SCCACHE_START_SERVER=1 SCCACHE_NO_DAEMON=1 exec "$sccache"
