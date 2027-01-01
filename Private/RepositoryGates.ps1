@@ -8,7 +8,8 @@ function Read-WorkflowBlock {
     .SYNOPSIS
     The keys at the top of a block of YAML lines, in order: Key, Value (behind the colon) and Lines (what is indented below).
     .DESCRIPTION
-    A line in a key's place that is not understood ends the reading of the file: it could be a condition.
+    A line in a key's place that is not understood ends the reading of the file: it could be a condition. So does a value that
+    goes on in the next line, which YAML adds to it: an option there can change what a command does.
     #>
     param([string[]]$Lines)
     $found = New-Object System.Collections.Generic.List[object]
@@ -25,6 +26,9 @@ function Read-WorkflowBlock {
                 $found.Add($entry)
             } elseif ($line -notmatch '^(---|\.\.\.) *$') { throw "not understood: $line" }
         } elseif ($entry) { $entry.Lines.Add($line) }
+    }
+    foreach ($entry in $found) {
+        if ($entry.Value -and $entry.Value -notmatch '^([|>][+\d-]*$|[\[{])' -and @($entry.Lines -match '\S').Count) { throw "not understood: $($entry.Key)" }
     }
     return $found.ToArray()
 }
@@ -225,7 +229,7 @@ function Find-RepositoryGate {
         try { $commands = @(Get-WorkflowGateStep $file) } catch { continue }
         foreach ($step in $commands) {
             $in = [IO.Path]::Combine($Root, $step.Folder)
-            if ($step.Command -match '\s--manifest-path[= ](\S+)') { $in = [IO.Path]::GetDirectoryName([IO.Path]::Combine($in, $Matches[1].Trim('"', "'"))) }
+            if ($step.Command -match '\s--manifest-path(=|\s+)(\S+)') { $in = [IO.Path]::GetDirectoryName([IO.Path]::Combine($in, $Matches[2].Trim('"', "'"))) }
             if ([IO.Path]::GetFullPath($in).TrimEnd('\', '/') -ne $Workspace -or ($all -and $step.Command -notmatch '\s--(workspace|all)(\s|$)')) { continue }
             if ($step.Command -match '\snextest\s' -and $filtered) { continue }
             $name = '.github/workflows/' + [IO.Path]::GetFileName($file)
