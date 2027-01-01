@@ -101,7 +101,8 @@ function Test-OwnCheckout {
     $action = [string]($Keys | Where-Object { $_.Key -ceq 'uses' } | ForEach-Object { $_.Value })
     if ($action -notmatch '^["'']?actions/checkout@') { return $true }
     $with = [string]($Keys | Where-Object { $_.Key -ceq 'with' } | ForEach-Object { "$($_.Value)`n$($_.Lines -join "`n")" })
-    $known = 'github\.(event\.pull_request\.head\.(sha|ref|repo\.full_name)|sha|ref|head_ref|repository)'
+    # No name of a branch: the base repository can have one of the same name, and a pull request from a fork then checks that.
+    $known = 'github\.(event\.pull_request\.head\.(sha|repo\.full_name)|sha|ref|repository)'
     foreach ($value in [regex]::Matches($with, '(?m)(?:^|[\s{,"''])(?:ref|repository)["'']?\s*:[ ]*(.*)$')) {
         if ($value.Groups[1].Value -cnotmatch "^[`"']?\`$\{\{\s*$known(\s*\|\|\s*$known)*\s*\}\}[`"']?\s*$") { return $false }
     }
