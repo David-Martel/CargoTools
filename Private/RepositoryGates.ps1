@@ -102,7 +102,7 @@ function Test-OwnCheckout {
     if ($action -notmatch '^["'']?actions/checkout@') { return $true }
     $with = [string]($Keys | Where-Object { $_.Key -ceq 'with' } | ForEach-Object { "$($_.Value)`n$($_.Lines -join "`n")" })
     $known = 'github\.(event\.pull_request\.head\.(sha|ref|repo\.full_name)|sha|ref|head_ref|repository)'
-    foreach ($value in [regex]::Matches($with, '(?m)(?:^|[\s{,"''])(?:ref|repository)["'']?:[ ]*(.*)$')) {
+    foreach ($value in [regex]::Matches($with, '(?m)(?:^|[\s{,"''])(?:ref|repository)["'']?\s*:[ ]*(.*)$')) {
         if ($value.Groups[1].Value -cnotmatch "^[`"']?\`$\{\{\s*$known(\s*\|\|\s*$known)*\s*\}\}[`"']?\s*$") { return $false }
     }
     return $true

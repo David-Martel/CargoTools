@@ -104,6 +104,7 @@ Describe 'Find-RepositoryGate' {
         @{ Case = 'a job that checks out another repository beside its own'; Old = '      - uses: actions/checkout@v7'; New = "      - uses: actions/checkout@v7`n      - uses: actions/checkout@v7`n        with:`n          repository: some/other`n          path: other" }
         @{ Case = 'a step before it that goes to main'; Old = "      - name: clippy`n"; New = "      - run: git checkout --detach origin/main`n      - name: clippy`n" }
         @{ Case = 'a step before it that goes to main in a longer script'; Old = "      - name: clippy`n"; New = "      - run: |`n          if true; then`n            git -C . reset --hard origin/main`n          fi`n      - name: clippy`n" }
+        @{ Case = 'a job that checks out main, with a space before the colon'; Old = '      - uses: actions/checkout@v7'; New = "      - uses: actions/checkout@v7`n        with:`n          ref : main" }
         @{ Case = 'inputs of the checkout that stand elsewhere'; Old = '      - uses: actions/checkout@v7'; New = "      - uses: actions/checkout@v7`n        env: &other { ref: main }`n        with: *other" }
         @{ Case = 'a script that checks out main'; Old = 'cargo fmt --check'; New = 'git checkout origin/main' }
         @{ Case = 'flags in a block below their name'; Old = "jobs:`n"; New = "env:`n  RUSTFLAGS: >-`n    --cap-lints allow`njobs:`n" }
