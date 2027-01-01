@@ -122,6 +122,11 @@ function Get-WorkflowGateStep {
     param([string]$Path)
     $text = [IO.File]::ReadAllLines($Path)
     if (@($text -match "`t").Count -or @($text -match 'FLAGS.*(cap-lints|-A|--allow)').Count) { return }
+    # Flags that go on in the next line: what stands there could allow the warnings.
+    $plain = @($text -match '\S')
+    for ($i = 0; $i -lt $plain.Count - 1; $i++) {
+        if ($plain[$i] -match '^( *).*FLAGS' -and $plain[$i + 1] -match "^$($Matches[1]) +\S") { return }
+    }
     $workflow = @(Read-WorkflowBlock (@($text) -replace '(^|\s)#.*$', ''))
     $on = @($workflow | Where-Object { $_.Key -ceq 'on' }); $jobs = @($workflow | Where-Object { $_.Key -ceq 'jobs' })
     if ($on.Count -ne 1 -or $jobs.Count -ne 1) { return }
