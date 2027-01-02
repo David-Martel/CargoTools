@@ -7,3 +7,5 @@ FLEET_SCCACHE_S3_BUCKET=sccache
 FLEET_SCCACHE_S3_REGION=auto
 FLEET_SCCACHE_S3_KEY_ID=
 FLEET_SCCACHE_S3_KEY=
+# READ_ONLY: this host reads the S3 store and never writes it (its compiles stay on its disk and in Redis).
+# FLEET_SCCACHE_S3_RW_MODE=READ_ONLY
